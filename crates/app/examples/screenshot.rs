@@ -14,6 +14,7 @@
 //!   --palette        open the command palette
 //!   --query TEXT     type TEXT into the command palette
 //!   --goto TEXT      open the GoTo bar with TEXT typed ("" shows recent folders)
+//!   --inspector      show the inspector dock for the cursor row
 
 use file_explorer::Workspace;
 use gpui_kit::component::{Theme, ThemeMode};
@@ -35,11 +36,12 @@ struct Options {
     visit: Vec<PathBuf>,
     palette: Option<String>,
     goto: Option<String>,
+    inspector: bool,
 }
 
 fn parse_options() -> Options {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: screenshot <dir> <out.png> [--size WxH] [--scale F] [--light] [--select N] [--filter TEXT] [--split] [--rename] [--visit DIR]... [--palette] [--query TEXT] [--goto TEXT]";
+    let usage = "usage: screenshot <dir> <out.png> [--size WxH] [--scale F] [--light] [--select N] [--filter TEXT] [--split] [--rename] [--visit DIR]... [--palette] [--query TEXT] [--goto TEXT] [--inspector]";
     let dir = PathBuf::from(args.next().expect(usage));
     let out = PathBuf::from(args.next().expect(usage));
     let mut options = Options {
@@ -56,6 +58,7 @@ fn parse_options() -> Options {
         visit: Vec::new(),
         palette: None,
         goto: None,
+        inspector: false,
     };
     while let Some(flag) = args.next() {
         let mut value = || args.next().expect(usage);
@@ -76,6 +79,7 @@ fn parse_options() -> Options {
             "--palette" => options.palette = Some(options.palette.unwrap_or_default()),
             "--query" => options.palette = Some(value()),
             "--goto" => options.goto = Some(value()),
+            "--inspector" => options.inspector = true,
             _ => panic!("{usage}"),
         }
     }
@@ -139,6 +143,13 @@ fn main() -> anyhow::Result<()> {
         });
     })?;
     cx.run_until_parked();
+
+    if options.inspector {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.dispatch_action(Box::new(file_explorer::actions::ShowInspector), cx);
+        })?;
+        cx.run_until_parked();
+    }
 
     if options.rename {
         cx.update_window(window.into(), |_, window, cx| {

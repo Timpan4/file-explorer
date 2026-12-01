@@ -5,6 +5,7 @@ pub mod actions;
 mod file_list;
 mod format;
 mod goto;
+pub mod inspector;
 mod overlay;
 mod palette;
 pub mod pane;
