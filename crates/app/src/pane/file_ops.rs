@@ -3,6 +3,7 @@
 use super::{Pane, PaneEvent};
 use file_explorer_fs::{self as fs, FsError};
 use gpui_kit::{AppContext as _, Context, Task, Window};
+use std::ffi::OsString;
 
 impl Pane {
     /// Creates a folder in the current folder, selects it once listed, and starts
@@ -22,8 +23,9 @@ impl Pane {
             };
             this.update(cx, |pane, cx| {
                 if pane.dir() == dir {
-                    pane.select_after_load = Some(name.clone());
-                    pane.rename_after_load = Some((name.clone(), window));
+                    let raw_name = OsString::from(&name);
+                    pane.select_after_load = Some(raw_name.clone());
+                    pane.rename_after_load = Some((raw_name, window));
                     pane.refresh(cx);
                 }
             })
@@ -46,7 +48,7 @@ impl Pane {
                     .iter()
                     .find(|entry| !self.selection.is_selected(**entry))
             })
-            .map(|&entry| self.listing.entries[entry as usize].name.clone());
+            .map(|&entry| self.listing.entries[entry as usize].raw_name.clone());
         cx.spawn(async move |this, cx| {
             let result = cx.background_spawn(async move { fs::trash(&paths) }).await;
             this.update(cx, |pane, cx| {

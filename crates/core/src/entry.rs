@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::ops::Range;
 use std::time::SystemTime;
 
@@ -26,10 +28,15 @@ pub struct Metadata {
     pub modified: Option<SystemTime>,
 }
 
-/// One child of a listed directory. `name` is unique within its listing, so it is the
-/// entry's identity across refreshes.
+/// One child of a listed directory.
+///
+/// `raw_name` is the name exactly as the filesystem returned it. It is unique within
+/// its listing, so it is the entry's identity across refreshes and the only name that
+/// may build a path. `name` is its lossy UTF-8 form for display, sorting, and
+/// filtering; two different raw names can share it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
+    pub raw_name: OsString,
     pub name: String,
     pub kind: EntryKind,
     pub hidden: bool,
@@ -38,10 +45,22 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// An entry whose name is valid UTF-8.
     pub fn new(name: impl Into<String>, kind: EntryKind) -> Self {
         let name = name.into();
+        Self::with_names(OsString::from(&name), name, kind)
+    }
+
+    /// An entry named exactly as the filesystem returned it.
+    pub fn from_raw(raw_name: OsString, kind: EntryKind) -> Self {
+        let name = raw_name.to_string_lossy().into_owned();
+        Self::with_names(raw_name, name, kind)
+    }
+
+    fn with_names(raw_name: OsString, name: String, kind: EntryKind) -> Self {
         let hidden = name.starts_with('.');
         Self {
+            raw_name,
             name,
             kind,
             hidden,
@@ -57,12 +76,12 @@ impl Entry {
     /// Fills missing metadata in `next` from same-named entries of `previous`, so a
     /// refresh keeps showing sizes and dates until the new metadata pass lands.
     pub fn carry_metadata(previous: &[Entry], next: &mut [Entry]) {
-        let by_name: std::collections::HashMap<&str, Metadata> = previous
+        let by_name: HashMap<&OsStr, Metadata> = previous
             .iter()
-            .filter_map(|entry| Some((entry.name.as_str(), entry.metadata?)))
+            .filter_map(|entry| Some((entry.raw_name.as_os_str(), entry.metadata?)))
             .collect();
         for entry in next.iter_mut().filter(|entry| entry.metadata.is_none()) {
-            entry.metadata = by_name.get(entry.name.as_str()).copied();
+            entry.metadata = by_name.get(entry.raw_name.as_os_str()).copied();
         }
     }
 

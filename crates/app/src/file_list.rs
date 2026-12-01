@@ -7,7 +7,7 @@ use file_explorer_fs::icons::{IconCatalog, IconNames};
 use gpui_kit::component::input::{Escape, Input};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
-    AnyElement, App, Asset, ClickEvent, Entity, ImageCacheError, ImgResourceLoader,
+    AnyElement, App, Asset, ClickEvent, ElementId, Entity, ImageCacheError, ImgResourceLoader,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels, SharedString,
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div, img,
     prelude::FluentBuilder as _, px, uniform_list,
@@ -213,7 +213,7 @@ fn row(
     };
 
     div()
-        .id(SharedString::from(format!("row-{}", entry.name)))
+        .id(ElementId::Path(Path::new(&entry.raw_name).into()))
         .flex()
         .items_center()
         .w_full()
@@ -341,7 +341,7 @@ fn row_icon(pane: &Entity<Pane>, index: u32, entry: &Entry, cx: &App) -> impl In
 
 /// The entry name, or the inline rename editor while that entry is being renamed.
 fn name_cell(pane: &Entity<Pane>, entry: &Entry, cx: &App) -> AnyElement {
-    let Some(input) = pane.read(cx).rename_input(&entry.name) else {
+    let Some(input) = pane.read(cx).rename_input(&entry.raw_name) else {
         return div()
             .truncate()
             .child(entry.name.clone())

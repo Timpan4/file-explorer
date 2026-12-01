@@ -108,7 +108,10 @@ fn compare(left: &Entry, right: &Entry, sort: SortSpec) -> Ordering {
         SortField::Modified => modified(left).cmp(&modified(right)),
         SortField::Size => size(left).cmp(&size(right)),
     };
-    let ordering = by_field.then_with(|| natural_cmp(&left.name, &right.name));
+    // Different raw names can share a display name; order those deterministically.
+    let ordering = by_field
+        .then_with(|| natural_cmp(&left.name, &right.name))
+        .then_with(|| left.raw_name.cmp(&right.raw_name));
 
     match sort.direction {
         SortDirection::Ascending => ordering,
@@ -207,6 +210,24 @@ mod tests {
             names(&entries, &rows),
             ["Makefile", "a.md", "b.TXT", "c.txt"]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn names_that_display_alike_sort_by_raw_name() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt as _;
+        let invalid = Entry::from_raw(OsString::from_vec(b"bad\xff".to_vec()), EntryKind::File);
+        let replacement = Entry::new("bad\u{FFFD}", EntryKind::File);
+        // "\xff" sorts after the UTF-8 lead byte of U+FFFD ("\xef").
+        for entries in [
+            vec![invalid.clone(), replacement.clone()],
+            vec![replacement.clone(), invalid.clone()],
+        ] {
+            let rows = project(&entries, "", false, SortSpec::default());
+            let raw: Vec<_> = rows.iter().map(|&row| &entries[row as usize]).collect();
+            assert_eq!(raw, [&replacement, &invalid]);
+        }
     }
 
     #[test]

@@ -27,7 +27,7 @@ impl Pane {
         let view = self.view.clone();
         self.in_flight = true;
         self.refresh_pending = false;
-        cx.notify();
+        self.changed(cx);
 
         // Sorting a large folder takes tens of milliseconds, so rows are projected
         // here with the listing and with the metadata, never on the UI thread.
@@ -132,7 +132,11 @@ impl Pane {
             .is_some_and(|name| self.selection.select_name(&self.listing.entries, &name));
         if let Some(rename) = &self.rename
             && !rename.committing
-            && !self.listing.entries.iter().any(|e| e.name == rename.name)
+            && !self
+                .listing
+                .entries
+                .iter()
+                .any(|e| e.raw_name == rename.raw_name)
         {
             // The entry vanished underneath the editor.
             self.abandon_rename(cx);
@@ -148,7 +152,7 @@ impl Pane {
         self.load = LoadState::Ready {
             took: started.elapsed(),
         };
-        cx.notify();
+        self.changed(cx);
         true
     }
 
@@ -178,7 +182,7 @@ impl Pane {
         if self.refresh_pending {
             self.load(cx);
         } else {
-            cx.notify();
+            self.changed(cx);
         }
     }
 

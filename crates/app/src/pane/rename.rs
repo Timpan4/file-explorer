@@ -6,15 +6,19 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Context, Entity, Focusable as _, Subscription, Window,
 };
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
-/// An inline rename in progress. Keyed by entry name, not row, so a refresh that
+/// An inline rename in progress. Keyed by raw entry name, not row, so a refresh that
 /// reorders rows keeps the editor on the same entry.
 pub(super) struct Rename {
     /// Folder the entry lives in. Commits use it, not the pane's current folder,
     /// because a blur can arrive after the pane navigated away.
     dir: PathBuf,
-    pub(super) name: String,
+    /// The entry's name on disk; the rename targets exactly this.
+    pub(super) raw_name: OsString,
+    /// The entry's display name: the editor's starting text.
+    name: String,
     input: Entity<InputState>,
     window: AnyWindowHandle,
     /// The filesystem rename is running. Enter is followed by the blur its own
@@ -26,23 +30,21 @@ pub(super) struct Rename {
 /// One filesystem rename started from the editor `input`.
 struct RenameRequest {
     dir: PathBuf,
-    old_name: String,
+    old_name: OsString,
     new_name: String,
     input: Entity<InputState>,
 }
 
 impl Pane {
-    // Inline rename
-
-    /// The editor for entry `name`, when that entry is being renamed.
-    pub fn rename_input(&self, name: &str) -> Option<&Entity<InputState>> {
+    /// The editor for the entry whose raw name is `name`, when it is being renamed.
+    pub fn rename_input(&self, name: impl AsRef<OsStr>) -> Option<&Entity<InputState>> {
         self.rename
             .as_ref()
-            .filter(|rename| rename.name == name)
+            .filter(|rename| rename.raw_name == name.as_ref())
             .map(|rename| &rename.input)
     }
 
-    /// Name of the entry being renamed.
+    /// Display name of the entry being renamed.
     pub fn renaming(&self) -> Option<&str> {
         self.rename.as_ref().map(|rename| rename.name.as_str())
     }
@@ -53,27 +55,28 @@ impl Pane {
         let Some(position) = self.selection.cursor_position(&self.rows) else {
             return;
         };
-        let name = self.listing.entries[self.rows[position] as usize]
-            .name
+        let raw_name = self.listing.entries[self.rows[position] as usize]
+            .raw_name
             .clone();
-        self.begin_rename(name, window, cx);
+        self.begin_rename(raw_name, window, cx);
     }
 
     pub(super) fn begin_rename(
         &mut self,
-        name: String,
+        raw_name: OsString,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.is_showing_previous_folder() {
             return;
         }
-        let Some(entry) = self.listing.entries.iter().find(|e| e.name == name) else {
+        let Some(entry) = self.listing.entries.iter().find(|e| e.raw_name == raw_name) else {
             return;
         };
+        let name = entry.name.clone();
         let selection = entry.rename_selection();
         if let Some(rename) = &self.rename {
-            if rename.name == name {
+            if rename.raw_name == raw_name {
                 let input = rename.input.clone();
                 input.update(cx, |input, cx| input.focus(window, cx));
                 return;
@@ -96,13 +99,14 @@ impl Pane {
             });
         self.rename = Some(Rename {
             dir: self.listing.dir.clone(),
+            raw_name,
             name,
             input,
             window: window.window_handle(),
             committing: false,
             _subscription: subscription,
         });
-        cx.notify();
+        self.changed(cx);
     }
 
     /// Applies the typed name (Enter, or focus leaving the editor). Empty or
@@ -122,7 +126,7 @@ impl Pane {
         if rename.input.read(cx).focus_handle(cx).is_focused(window) {
             window.focus(&self.focus, cx);
         }
-        cx.notify();
+        self.changed(cx);
     }
 
     /// Starts the filesystem rename for the typed name. Returns false when there is
@@ -144,7 +148,7 @@ impl Pane {
         rename.committing = true;
         let request = RenameRequest {
             dir: rename.dir.clone(),
-            old_name: rename.name.clone(),
+            old_name: rename.raw_name.clone(),
             new_name,
             input: rename.input.clone(),
         };
@@ -195,11 +199,9 @@ impl Pane {
                         .selection
                         .cursor()
                         .and_then(|entry| self.listing.entries.get(entry as usize))
-                        .is_some_and(|entry| entry.name == request.old_name);
+                        .is_some_and(|entry| entry.raw_name == request.old_name);
                     if cursor_on_entry {
-                        self.select_after_load = target
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned());
+                        self.select_after_load = target.file_name().map(OsStr::to_os_string);
                     }
                     self.refresh(cx);
                 }
@@ -219,7 +221,7 @@ impl Pane {
                         input.update(cx, |input, cx| input.focus(window, cx));
                     }
                 }
-                cx.notify();
+                self.changed(cx);
             }
         }
     }
@@ -250,6 +252,6 @@ impl Pane {
                 .ok();
         })
         .detach();
-        cx.notify();
+        self.changed(cx);
     }
 }

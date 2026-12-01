@@ -8,6 +8,7 @@ use gpui_kit::{
 };
 use load::Watch;
 use rename::Rename;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -49,10 +50,12 @@ pub struct Pane {
     load: LoadState,
     /// Bumped per load; results from an older load are dropped.
     generation: u64,
+    /// Bumped on every observable change; see `revision`.
+    revision: u64,
     cancel: Arc<AtomicBool>,
     /// Name to select once the next listing arrives (the folder we came up from, a
     /// newly created folder).
-    select_after_load: Option<String>,
+    select_after_load: Option<OsString>,
     /// Folder and file totals, recomputed with the rows.
     counts: Counts,
     /// A load (listing or metadata pass) is running.
@@ -63,7 +66,7 @@ pub struct Pane {
     /// manual refresh still works.
     watcher: Option<Watch>,
     /// Entry to start renaming once the next listing arrives (a newly created folder).
-    rename_after_load: Option<(String, AnyWindowHandle)>,
+    rename_after_load: Option<(OsString, AnyWindowHandle)>,
     rename: Option<Rename>,
     _load_task: Option<Task<()>>,
     pub scroll: UniformListScrollHandle,
@@ -103,6 +106,7 @@ impl Pane {
                 since: Instant::now(),
             },
             generation: 0,
+            revision: 0,
             cancel: Arc::default(),
             select_after_load: None,
             counts: Counts::default(),
@@ -178,7 +182,7 @@ impl Pane {
     pub fn entry_path(&self, entry: u32) -> PathBuf {
         self.listing
             .dir
-            .join(&self.listing.entries[entry as usize].name)
+            .join(&self.listing.entries[entry as usize].raw_name)
     }
 
     pub fn selected_paths(&self) -> Vec<PathBuf> {
@@ -187,6 +191,26 @@ impl Pane {
             .into_iter()
             .map(|entry| self.entry_path(entry))
             .collect()
+    }
+
+    /// The single entry an inspector shows: the cursor row while it is visible.
+    pub fn active_target_path(&self) -> Option<PathBuf> {
+        let position = self.selection.cursor_position(&self.rows)?;
+        Some(self.entry_path(self.rows[position]))
+    }
+
+    /// Increases whenever anything this pane renders changes: listing, metadata,
+    /// rows, selection, load state, or the rename editor. Observers compare it to skip
+    /// work when nothing moved.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Records an observable change and re-renders. Every state change that views
+    /// can see goes through here, so `revision` stays exact.
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        self.revision += 1;
+        cx.notify();
     }
 
     // Navigation
@@ -213,9 +237,7 @@ impl Pane {
         let Some(parent) = current.parent() else {
             return;
         };
-        let child = current
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned());
+        let child = current.file_name().map(OsStr::to_os_string);
         self.history.visit(parent.to_path_buf());
         self.after_navigation(cx);
         self.select_after_load = child;
@@ -263,7 +285,7 @@ impl Pane {
         self.view.filter = filter.to_string();
         self.reproject();
         self.scroll_to_cursor();
-        cx.notify();
+        self.changed(cx);
     }
 
     pub fn filter(&self) -> &str {
@@ -274,13 +296,13 @@ impl Pane {
         self.view.sort = self.view.sort.clicked(field);
         self.reproject();
         self.scroll_to_cursor();
-        cx.notify();
+        self.changed(cx);
     }
 
     pub fn toggle_hidden(&mut self, cx: &mut Context<Self>) {
         self.view.show_hidden = !self.view.show_hidden;
         self.reproject();
-        cx.notify();
+        self.changed(cx);
     }
 
     pub(super) fn reproject(&mut self) {
@@ -323,7 +345,7 @@ impl Pane {
     pub fn move_cursor(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
         if self.selection.move_by(&self.rows, delta, extend).is_some() {
             self.scroll_to_cursor();
-            cx.notify();
+            self.changed(cx);
         }
     }
 
@@ -334,7 +356,7 @@ impl Pane {
             .is_some()
         {
             self.scroll_to_cursor();
-            cx.notify();
+            self.changed(cx);
         }
     }
 
@@ -346,7 +368,7 @@ impl Pane {
         };
         if !self.selection.is_selected(entry) {
             self.selection.select_only(entry);
-            cx.notify();
+            self.changed(cx);
         }
     }
 
@@ -358,18 +380,18 @@ impl Pane {
         cx: &mut Context<Self>,
     ) {
         self.selection.click(&self.rows, position, toggle, extend);
-        cx.notify();
+        self.changed(cx);
     }
 
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
         self.selection.select_all(&self.rows);
-        cx.notify();
+        self.changed(cx);
     }
 
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
         if !self.selection.is_empty() || self.selection.cursor().is_some() {
             self.selection.clear();
-            cx.notify();
+            self.changed(cx);
         }
     }
 
