@@ -7,10 +7,13 @@ use super::breadcrumb::{
 };
 use super::{BAR_HEIGHT, Panel};
 use crate::actions::*;
+use file_explorer_core::display_path;
 use gpui_kit::assets::IconName as AssetIcon;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
     Context, Div, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
     Stateful, StatefulInteractiveElement as _, Styled as _, Window, container_query, div,
@@ -149,6 +152,7 @@ impl Panel {
                 cx,
                 |this, _, cx| this.with_pane(cx, |pane, cx| pane.go_forward(cx)),
             ))
+            .child(self.history_menu(cx))
             .child(tool_button(
                 "up",
                 IconName::ArrowUp,
@@ -192,6 +196,71 @@ impl Panel {
                         .when(show_toggles, |row| row.child(toggles))
                 },
             )))
+    }
+}
+
+/// Where a history menu row leads, relative to the current folder.
+#[derive(Clone, Copy)]
+enum Hop {
+    Back(usize),
+    Forward(usize),
+}
+
+impl Panel {
+    /// A caret beside Back/Forward listing the tab's history: forward folders
+    /// (furthest first), the current folder checked, then back folders (nearest
+    /// first). Picking one jumps there in a single navigation.
+    fn history_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pane_entity = self.active_pane().downgrade();
+        let history = self.active_pane().read(cx).history();
+        let home = file_explorer_fs::home_dir();
+        let label = |path: &Path| display_path(path, &home);
+        let forward = history.forward_entries();
+        let back = history.back_entries();
+        let rows: Vec<(String, Option<Hop>)> = forward
+            .iter()
+            .enumerate()
+            .map(|(index, path)| (label(path), Some(Hop::Forward(forward.len() - index))))
+            .chain([(label(history.current()), None)])
+            .chain(
+                back.iter()
+                    .rev()
+                    .enumerate()
+                    .map(|(index, path)| (label(path), Some(Hop::Back(index + 1)))),
+            )
+            .collect();
+        let enabled = rows.len() > 1;
+        let panel = cx.weak_entity();
+        Button::new("history-menu")
+            .debug_selector(|| "history-menu".into())
+            .ghost()
+            .xsmall()
+            .flex_none()
+            .icon(IconName::ChevronDown)
+            .accessibility_label("Recent folders in this tab")
+            .tooltip("Recent folders")
+            .disabled(!enabled)
+            .dropdown_menu(move |menu, _, _| {
+                rows.iter()
+                    .fold(menu.scrollable(true), |menu, (label, hop)| {
+                        let item = PopupMenuItem::new(label.clone());
+                        let Some(hop) = *hop else {
+                            return menu.item(item.checked(true));
+                        };
+                        let (panel, pane) = (panel.clone(), pane_entity.clone());
+                        menu.item(item.on_click(move |_, window, cx| {
+                            pane.update(cx, |pane, cx| match hop {
+                                Hop::Back(steps) => pane.jump_history_back(steps, cx),
+                                Hop::Forward(steps) => pane.jump_history_forward(steps, cx),
+                            })
+                            .ok();
+                            panel
+                                .update(cx, |panel, cx| panel.focus_list(window, cx))
+                                .ok();
+                        }))
+                    })
+                    .accessibility_label("Recent folders")
+            })
     }
 }
 

@@ -71,6 +71,8 @@ pub struct Pane {
     /// Entry to start renaming once the next listing arrives.
     rename_after_load: Option<(OsString, AnyWindowHandle)>,
     rename: Option<Rename>,
+    /// A locked tab ignores every close request until it is unlocked.
+    locked: bool,
     _load_task: Option<Task<()>>,
     pub scroll: UniformListScrollHandle,
     pub focus: FocusHandle,
@@ -118,6 +120,7 @@ impl Pane {
             watcher: None,
             rename_after_load: None,
             rename: None,
+            locked: false,
             _load_task: None,
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
@@ -176,6 +179,19 @@ impl Pane {
         self.history.can_go_forward()
     }
 
+    pub fn history(&self) -> &History {
+        &self.history
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.locked
+    }
+
+    pub fn toggle_lock(&mut self, cx: &mut Context<Self>) {
+        self.locked = !self.locked;
+        self.changed(cx);
+    }
+
     /// True when the visible list belongs to a folder other than the current one,
     /// which happens while the first load of a newly visited folder runs.
     pub fn is_showing_previous_folder(&self) -> bool {
@@ -224,13 +240,23 @@ impl Pane {
     }
 
     pub fn go_back(&mut self, cx: &mut Context<Self>) {
-        if self.history.back().is_some() {
+        self.jump_history_back(1, cx);
+    }
+
+    pub fn go_forward(&mut self, cx: &mut Context<Self>) {
+        self.jump_history_forward(1, cx);
+    }
+
+    /// Goes back `steps` folders in one navigation. Out-of-range steps do nothing.
+    pub fn jump_history_back(&mut self, steps: usize, cx: &mut Context<Self>) {
+        if self.history.jump_back(steps).is_some() {
             self.after_navigation(cx);
         }
     }
 
-    pub fn go_forward(&mut self, cx: &mut Context<Self>) {
-        if self.history.forward().is_some() {
+    /// Goes forward `steps` folders in one navigation. Out-of-range steps do nothing.
+    pub fn jump_history_forward(&mut self, steps: usize, cx: &mut Context<Self>) {
+        if self.history.jump_forward(steps).is_some() {
             self.after_navigation(cx);
         }
     }
