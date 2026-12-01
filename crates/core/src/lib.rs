@@ -16,5 +16,5 @@ pub use goto::{
 };
 pub use history::History;
 pub use natural::natural_cmp;
-pub use projection::{SortDirection, SortField, SortSpec, project};
+pub use projection::{SortDirection, SortField, SortSpec, View, project};
 pub use selection::Selection;

@@ -134,14 +134,27 @@ impl Selection {
 
     /// Carries the selection to a new listing of the same folder by entry name.
     pub fn remap(&self, old: &[Entry], new: &[Entry]) -> Self {
-        let by_name: HashMap<&str, u32> = new
+        if self.selected.is_empty() && self.cursor.is_none() && self.anchor.is_none() {
+            return Self::default();
+        }
+        // Map only the names this selection uses; folders can hold far more entries
+        // than are selected, and this runs on every refresh.
+        let mut by_name: HashMap<&str, Option<u32>> = self
+            .selected
             .iter()
-            .enumerate()
-            .map(|(index, entry)| (entry.name.as_str(), index as u32))
+            .chain(self.cursor.iter())
+            .chain(self.anchor.iter())
+            .filter_map(|&entry| old.get(entry as usize))
+            .map(|entry| (entry.name.as_str(), None))
             .collect();
+        for (index, entry) in new.iter().enumerate() {
+            if let Some(slot) = by_name.get_mut(entry.name.as_str()) {
+                *slot = Some(index as u32);
+            }
+        }
         let translate = |entry: u32| {
             old.get(entry as usize)
-                .and_then(|entry| by_name.get(entry.name.as_str()).copied())
+                .and_then(|entry| by_name.get(entry.name.as_str()).copied().flatten())
         };
         Self {
             selected: self.selected.iter().filter_map(|&e| translate(e)).collect(),

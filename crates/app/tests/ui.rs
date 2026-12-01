@@ -107,3 +107,48 @@ fn typing_in_the_list_filters_and_escape_clears(cx: &mut TestAppContext) {
     press(cx, window, "escape");
     assert_eq!(view(cx, &workspace).0.len(), 3);
 }
+
+/// Loads project rows in the background with the view they started with. A filter
+/// typed while one runs must win over those rows.
+#[gpui_kit::test]
+fn filter_typed_during_a_load_applies_to_its_rows(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["apple", "banana", "cherry"] {
+        std::fs::write(dir.path().join(name), b"").unwrap();
+    }
+    let (_window, workspace) = open(cx, dir.path());
+
+    cx.update(|cx| {
+        let pane = workspace.read(cx).active_pane(cx);
+        pane.update(cx, |pane, cx| {
+            pane.refresh(cx);
+            pane.set_filter("an", cx);
+        });
+    });
+    cx.run_until_parked();
+
+    assert_eq!(view(cx, &workspace).0, ["banana"]);
+}
+
+/// Size order needs the metadata pass; its rows must land once sizes are known.
+#[gpui_kit::test]
+fn size_sort_orders_a_newly_opened_folder(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let inner = dir.path().join("inner");
+    std::fs::create_dir(&inner).unwrap();
+    for (name, size) in [("big", 30), ("small", 10), ("medium", 20)] {
+        std::fs::write(inner.join(name), vec![0; size]).unwrap();
+    }
+    let (_window, workspace) = open(cx, dir.path());
+
+    cx.update(|cx| {
+        let pane = workspace.read(cx).active_pane(cx);
+        pane.update(cx, |pane, cx| {
+            pane.sort_by(file_explorer_core::SortField::Size, cx);
+            pane.navigate(inner.clone(), cx);
+        });
+    });
+    cx.run_until_parked();
+
+    assert_eq!(view(cx, &workspace).0, ["small", "medium", "big"]);
+}

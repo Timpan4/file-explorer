@@ -49,6 +49,25 @@ impl SortSpec {
     }
 }
 
+/// Everything besides the entries that decides which rows show and in what order.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct View {
+    pub filter: String,
+    pub show_hidden: bool,
+    pub sort: SortSpec,
+}
+
+impl View {
+    pub fn project(&self, entries: &[Entry]) -> Vec<u32> {
+        project(entries, &self.filter, self.show_hidden, self.sort)
+    }
+
+    /// Whether metadata (size, modified time) can change the row order.
+    pub fn orders_by_metadata(&self) -> bool {
+        matches!(self.sort.field, SortField::Size | SortField::Modified)
+    }
+}
+
 /// Computes the visible rows: indices into `entries`, filtered and sorted.
 ///
 /// Folders always group first regardless of direction. The filter is a

@@ -1,7 +1,7 @@
 //! One tab's folder view: what is listed, how it is projected, what is selected, and
 //! the background load that keeps it current.
 
-use file_explorer_core::{Entry, History, Metadata, Selection, SortField, SortSpec, project};
+use file_explorer_core::{Entry, History, Selection, SortField, SortSpec, View};
 use file_explorer_fs::{self as fs, FsError};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
@@ -62,9 +62,8 @@ pub struct Pane {
     listing: Listing,
     /// Visible rows: indices into `listing.entries` in display order.
     rows: Vec<u32>,
-    filter: String,
-    sort: SortSpec,
-    show_hidden: bool,
+    /// Filter, sort, and hidden-file setting that decide `rows`.
+    view: View,
     selection: Selection,
     load: LoadState,
     /// Bumped per load; results from an older load are dropped.
@@ -108,7 +107,7 @@ impl gpui_kit::Global for LiveRefresh {}
 
 struct Watch {
     dir: PathBuf,
-    _watcher: fs::DirWatcher,
+    /// Owns the `DirWatcher` once registered; dropping it stops watching.
     _task: Task<()>,
 }
 
@@ -123,9 +122,7 @@ impl Pane {
                 entries: Arc::default(),
             },
             rows: Vec::new(),
-            filter: String::new(),
-            sort: SortSpec::default(),
-            show_hidden: false,
+            view: View::default(),
             selection: Selection::default(),
             load: LoadState::Loading {
                 since: Instant::now(),
@@ -178,7 +175,7 @@ impl Pane {
     }
 
     pub fn sort(&self) -> SortSpec {
-        self.sort
+        self.view.sort
     }
 
     pub fn load_state(&self) -> &LoadState {
@@ -186,7 +183,7 @@ impl Pane {
     }
 
     pub fn show_hidden(&self) -> bool {
-        self.show_hidden
+        self.view.show_hidden
     }
 
     pub fn can_go_back(&self) -> bool {
@@ -251,7 +248,7 @@ impl Pane {
 
     fn after_navigation(&mut self, cx: &mut Context<Self>) {
         self.leave_rename(cx);
-        self.filter.clear();
+        self.view.filter.clear();
         self.select_after_load = None;
         self.rename_after_load = None;
         self.load(cx);
@@ -298,10 +295,13 @@ impl Pane {
         let cancel = self.cancel.clone();
         let dir = self.dir().to_path_buf();
         let previous = (self.listing.dir == dir).then(|| self.listing.entries.clone());
+        let view = self.view.clone();
         self.in_flight = true;
         self.refresh_pending = false;
         cx.notify();
 
+        // Sorting a large folder takes tens of milliseconds, so rows are projected
+        // here with the listing and with the metadata, never on the UI thread.
         self._load_task = Some(cx.spawn(async move |this, cx| {
             let started = Instant::now();
             let listing = {
@@ -311,12 +311,13 @@ impl Pane {
                     if let Some(previous) = previous {
                         Entry::carry_metadata(&previous, &mut entries);
                     }
-                    Ok::<_, FsError>(entries)
+                    let rows = view.project(&entries);
+                    Ok::<_, FsError>((entries, (view, rows)))
                 })
                 .await
             };
-            let entries = match listing {
-                Ok(entries) => Arc::new(entries),
+            let (entries, projected) = match listing {
+                Ok((entries, projected)) => (Arc::new(entries), projected),
                 Err(FsError::Cancelled) => return,
                 Err(error) => {
                     this.update(cx, |pane, cx| pane.fail_load(generation, &error, cx))
@@ -325,7 +326,14 @@ impl Pane {
                 }
             };
             let applied = this.update(cx, |pane, cx| {
-                pane.apply_listing(generation, dir.clone(), entries.clone(), started, cx)
+                pane.apply_listing(
+                    generation,
+                    dir.clone(),
+                    entries.clone(),
+                    projected,
+                    started,
+                    cx,
+                )
             });
             if !matches!(applied, Ok(true)) {
                 return;
@@ -341,12 +349,28 @@ impl Pane {
                     })
                     .ok();
             }
-            let metadata = cx
-                .background_spawn(async move { fs::read_metadata(&dir, &entries, &cancel) })
+            let Ok(view) = this.update(cx, |pane, _| pane.view.clone()) else {
+                return;
+            };
+            let enriched = cx
+                .background_spawn(async move {
+                    let metadata = fs::read_metadata(&dir, &entries, &cancel)?;
+                    let mut entries = Vec::clone(&entries);
+                    for (entry, metadata) in entries.iter_mut().zip(metadata) {
+                        entry.metadata = metadata;
+                    }
+                    let projected = view.orders_by_metadata().then(|| {
+                        let rows = view.project(&entries);
+                        (view, rows)
+                    });
+                    Ok::<_, FsError>((Arc::new(entries), projected))
+                })
                 .await;
-            if let Ok(metadata) = metadata {
-                this.update(cx, |pane, cx| pane.apply_metadata(generation, metadata, cx))
-                    .ok();
+            if let Ok((entries, projected)) = enriched {
+                this.update(cx, |pane, cx| {
+                    pane.apply_metadata(generation, entries, projected, cx)
+                })
+                .ok();
             }
         }));
     }
@@ -356,6 +380,7 @@ impl Pane {
         generation: u64,
         dir: PathBuf,
         entries: Arc<Vec<Entry>>,
+        projected: (View, Vec<u32>),
         started: Instant,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -383,7 +408,7 @@ impl Pane {
             // The entry vanished underneath the editor.
             self.abandon_rename(cx);
         }
-        self.reproject();
+        self.apply_rows(projected);
         if !same_folder {
             self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
@@ -401,18 +426,20 @@ impl Pane {
     fn apply_metadata(
         &mut self,
         generation: u64,
-        metadata: Vec<Option<Metadata>>,
+        entries: Arc<Vec<Entry>>,
+        projected: Option<(View, Vec<u32>)>,
         cx: &mut Context<Self>,
     ) {
         if generation != self.generation {
             return;
         }
-        let entries = Arc::make_mut(&mut self.listing.entries);
-        for (entry, metadata) in entries.iter_mut().zip(metadata) {
-            entry.metadata = metadata;
-        }
-        if matches!(self.sort.field, SortField::Size | SortField::Modified) {
-            self.reproject();
+        // Same entries in the same order, now with metadata, so selection indices hold.
+        self.listing.entries = entries;
+        match projected {
+            Some(projected) => self.apply_rows(projected),
+            // The sort changed to size or date while metadata loaded.
+            None if self.view.orders_by_metadata() => self.reproject(),
+            None => {}
         }
         self.finish_load(cx);
     }
@@ -429,6 +456,9 @@ impl Pane {
     /// Replaces the watcher with one for `dir`. Change signals coalesce: the watcher
     /// thread sends one wake-up and stays quiet until this side re-arms it, so an
     /// event storm (an archive extracting) costs one refresh per completed load.
+    ///
+    /// Registering the watch blocks for longer in larger folders, so it runs on the
+    /// background executor; the watcher then lives in this task.
     fn watch(&mut self, dir: &Path, cx: &mut Context<Self>) {
         self.watcher = None;
         if cx.try_global::<LiveRefresh>().is_some_and(|live| !live.0) {
@@ -436,19 +466,25 @@ impl Pane {
         }
         let (sender, mut receiver) = futures::channel::mpsc::unbounded::<()>();
         let armed = Arc::new(AtomicBool::new(true));
-        let watcher = fs::watch_directory(dir, {
+        let on_change = {
             let armed = armed.clone();
             move || {
                 if armed.swap(false, Ordering::AcqRel) {
                     sender.unbounded_send(()).ok();
                 }
             }
-        });
-        let Ok(watcher) = watcher else {
-            return;
         };
+        let watched = dir.to_path_buf();
         let task = cx.spawn(async move |this, cx| {
             use futures::StreamExt as _;
+            let watcher = cx
+                .background_spawn(async move { fs::watch_directory(&watched, on_change) })
+                .await;
+            let Ok(_watcher) = watcher else {
+                // Unwatched; the next refresh of this folder tries again.
+                this.update(cx, |pane, _| pane.watcher = None).ok();
+                return;
+            };
             while receiver.next().await.is_some() {
                 armed.store(true, Ordering::Release);
                 let alive = this.update(cx, |pane, cx| pane.on_disk_change(cx));
@@ -459,7 +495,6 @@ impl Pane {
         });
         self.watcher = Some(Watch {
             dir: dir.to_path_buf(),
-            _watcher: watcher,
             _task: task,
         });
     }
@@ -500,39 +535,49 @@ impl Pane {
     // Projection
 
     pub fn set_filter(&mut self, filter: &str, cx: &mut Context<Self>) {
-        if self.filter == filter {
+        if self.view.filter == filter {
             return;
         }
-        self.filter = filter.to_string();
+        self.view.filter = filter.to_string();
         self.reproject();
         self.scroll_to_cursor();
         cx.notify();
     }
 
     pub fn filter(&self) -> &str {
-        &self.filter
+        &self.view.filter
     }
 
     pub fn sort_by(&mut self, field: SortField, cx: &mut Context<Self>) {
-        self.sort = self.sort.clicked(field);
+        self.view.sort = self.view.sort.clicked(field);
         self.reproject();
         self.scroll_to_cursor();
         cx.notify();
     }
 
     pub fn toggle_hidden(&mut self, cx: &mut Context<Self>) {
-        self.show_hidden = !self.show_hidden;
+        self.view.show_hidden = !self.view.show_hidden;
         self.reproject();
         cx.notify();
     }
 
     fn reproject(&mut self) {
-        self.rows = project(
-            &self.listing.entries,
-            &self.filter,
-            self.show_hidden,
-            self.sort,
-        );
+        let rows = self.view.project(&self.listing.entries);
+        self.set_rows(rows);
+    }
+
+    /// Takes rows a background task projected for `view`, or projects again here
+    /// when the filter, sort, or hidden setting changed while that task ran.
+    fn apply_rows(&mut self, (view, rows): (View, Vec<u32>)) {
+        if view == self.view {
+            self.set_rows(rows);
+        } else {
+            self.reproject();
+        }
+    }
+
+    fn set_rows(&mut self, rows: Vec<u32>) {
+        self.rows = rows;
         self.selection.retain_visible(&self.rows);
 
         let entries = &self.listing.entries;
