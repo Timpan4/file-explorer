@@ -1,12 +1,16 @@
-//! What the command palette and GoTo bar share: the events they send the workspace
-//! and the frame they float in.
+//! What the command palette, the GoTo bar and the search share: the events they send
+//! the workspace, the frame they float in, and the rows, keycaps and footer inside it.
 
 use crate::glass::{Glass, GlassStyled as _};
 use crate::motion::{self, Enter, Speed};
-use gpui_kit::component::{ActiveTheme as _, ThemeStyled as _};
+use crate::panel::BAR_HEIGHT;
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::{ActiveTheme as _, Icon, ThemeStyled as _, h_flex};
 use gpui_kit::{
-    Action, App, Context, Div, ElementId, EventEmitter, FocusHandle, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement as _, Stateful, Styled, Subscription, Window, div, px,
+    Action, App, Context, Div, ElementId, Entity, EventEmitter, FocusHandle, Hsla,
+    InteractiveElement as _, IntoElement, Keystroke, ParentElement as _, Pixels, Rems,
+    SharedString, Stateful, Styled, Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 use std::path::PathBuf;
 
@@ -39,11 +43,49 @@ pub fn dismiss_on_focus_out<V: EventEmitter<OverlayEvent>>(
 }
 
 const PANEL_WIDTH: f32 = 560.0;
-/// Clears the tab bar and toolbar so the address stays readable.
-pub const PANEL_TOP: f32 = 84.0;
+/// Clears the tab strip and the toolbar, with a 10px gap, so the address stays
+/// readable.
+pub const PANEL_TOP: f32 = BAR_HEIGHT * 2.0 + 10.0;
+const PANEL_RADIUS: Pixels = px(10.0);
+/// Rows of the GoTo bar and the search.
+pub const ROW_HEIGHT: f32 = 28.0;
+/// Rows visible before a list scrolls.
+pub const VISIBLE_ROWS: usize = 10;
+/// Row label size: 13px at a 16px rem.
+pub const ROW_TEXT: Rems = Rems(0.8125);
+/// Row corner radius, concentric with the panel's across the list's `m_1`.
+pub const ROW_RADIUS: Pixels = px(6.0);
+/// `h_7`, the footer's height.
+pub const FOOTER_REMS: f32 = 1.75;
 
 pub fn surface(cx: &App) -> Hsla {
     Glass::of(cx).floating
+}
+
+/// Fill and label color of the row the keyboard is on.
+#[derive(Clone, Copy)]
+pub struct ActiveRow {
+    pub fill: Hsla,
+    pub text: Hsla,
+}
+
+/// The accent, opaque over the floating surface. The dark theme's accent is a
+/// light blue, so it is laid on at half strength to keep the light label above
+/// WCAG AA (4.5:1); the light theme's accent already carries a white label.
+pub fn active_row(cx: &App) -> ActiveRow {
+    let theme = cx.theme();
+    let glass = Glass::of(cx);
+    if theme.is_dark() {
+        ActiveRow {
+            fill: glass.floating.blend(glass.accent.opacity(0.5)),
+            text: theme.foreground,
+        }
+    } else {
+        ActiveRow {
+            fill: glass.accent,
+            text: theme.background,
+        }
+    }
 }
 
 /// The floating surface. Callers add their key context, focus tracking and content.
@@ -62,7 +104,81 @@ pub fn panel(cx: &App) -> Div {
         .glass_floating(cx)
         .border_1()
         .border_color(Glass::of(cx).specular)
-        .rounded(cx.theme().radius_lg)
+        .rounded(PANEL_RADIUS)
+}
+
+/// The query field at the top of an overlay, above a hairline.
+pub fn query(input: &Entity<InputState>, icon: impl Into<Icon>, cx: &App) -> Div {
+    div()
+        .flex_none()
+        .px_3()
+        .border_b_1()
+        .border_color(Glass::of(cx).hairline)
+        .child(
+            Input::new(input)
+                .prefix(Icon::new(icon).text_color(cx.theme().muted_foreground))
+                .appearance(false)
+                .p_0(),
+        )
+}
+
+/// One row of an overlay list: accent-filled when the keyboard is on it, hover-lit
+/// otherwise.
+pub fn row(id: impl Into<ElementId>, active: bool, cx: &App) -> Stateful<Div> {
+    let hover = Glass::of(cx).hover;
+    let highlight = active_row(cx);
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_2()
+        .w_full()
+        .h(px(ROW_HEIGHT))
+        .px_2()
+        .rounded(ROW_RADIUS)
+        .text_size(ROW_TEXT)
+        .cursor_pointer()
+        .when(active, |el| {
+            el.bg(highlight.fill).text_color(highlight.text)
+        })
+        .when(!active, |el| el.hover(|style| style.bg(hover)))
+}
+
+fn keycap_style(kbd: Kbd, cx: &App) -> Kbd {
+    let glass = Glass::of(cx);
+    kbd.outline()
+        .rounded(px(4.0))
+        .bg(glass.raised)
+        .border_color(glass.edge)
+        .text_color(cx.theme().muted_foreground)
+}
+
+/// A keycap badge showing `label` as written.
+pub fn keycap(label: impl Into<SharedString>, cx: &App) -> Kbd {
+    keycap_style(Kbd::label(label), cx)
+}
+
+/// A keycap badge for a bound keystroke.
+pub fn keycap_for(keystroke: Keystroke, cx: &App) -> Kbd {
+    keycap_style(Kbd::new(keystroke), cx)
+}
+
+/// The strip under an overlay's list that names its keys.
+pub fn footer(cx: &App) -> Div {
+    h_flex()
+        .flex_none()
+        .h_7()
+        .gap_3()
+        .px_3()
+        .border_t_1()
+        .border_color(Glass::of(cx).hairline)
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+}
+
+/// A keycap and what the key does, for the footer.
+pub fn hint(key: &'static str, label: &'static str, cx: &App) -> Div {
+    h_flex().gap_1p5().child(keycap(key, cx)).child(label)
 }
 
 /// A dimmed layer over the window, like the kit's dialogs, that blocks pointer input to the list

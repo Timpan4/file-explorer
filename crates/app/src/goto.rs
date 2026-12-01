@@ -1,17 +1,15 @@
 //! The GoTo bar: recent folders when empty, child-folder completion while a path
 //! is typed. Folder reads run in the background and stale results are dropped.
 
-use crate::glass::Glass;
-use crate::overlay::{self, OverlayEvent};
+use crate::overlay::{self, OverlayEvent, ROW_HEIGHT, VISIBLE_ROWS};
 use file_explorer_core::{
     accept_completion, display_path, fuzzy_rank, parse_path_query, rank_completions,
 };
 use file_explorer_fs::{self as fs, FsError};
 use gpui_kit::component::input::{
-    Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, OutdentInline,
+    Escape, IndentInline, InputEvent, InputState, MoveDown, MoveUp, OutdentInline,
 };
-use gpui_kit::component::kbd::Kbd;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, Focusable as _, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, ScrollStrategy, SharedString,
@@ -21,10 +19,6 @@ use gpui_kit::{
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-
-const ROW_HEIGHT: f32 = 28.0;
-/// Rows visible before the list scrolls.
-const VISIBLE_ROWS: usize = 10;
 
 #[derive(Clone)]
 enum CandidateKind {
@@ -321,7 +315,7 @@ impl GoTo {
                 .h(px(ROW_HEIGHT))
                 .m_1()
                 .px_2()
-                .text_sm()
+                .text_size(overlay::ROW_TEXT)
                 .truncate()
                 .text_color(if failed {
                     theme.danger
@@ -360,33 +354,22 @@ impl GoTo {
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
         let theme = cx.theme();
-        let glass = Glass::of(cx);
         let highlighted = self.highlight == Some(index);
         let detail = match &candidate.kind {
             CandidateKind::Parent => Some("open this folder"),
             CandidateKind::Recent | CandidateKind::Child(_) => None,
         };
-        div()
-            .id(SharedString::from(format!(
-                "goto-{}",
-                candidate.path.display()
-            )))
-            .flex()
-            .items_center()
-            .gap_2()
-            .w_full()
-            .h(px(ROW_HEIGHT))
-            .px_2()
-            .rounded(theme.radius)
-            .text_sm()
-            .cursor_pointer()
-            .when(highlighted, |el| {
-                el.bg(theme.accent).text_color(theme.accent_foreground)
-            })
-            .when(!highlighted, |el| el.hover(|style| style.bg(glass.hover)))
+        let detail_color = if highlighted {
+            overlay::active_row(cx).text.opacity(0.8)
+        } else {
+            theme.muted_foreground
+        };
+        let id = SharedString::from(format!("goto-{}", candidate.path.display()));
+        overlay::row(id, highlighted, cx)
             .child(
                 Icon::new(IconName::Folder)
                     .small()
+                    .flex_none()
                     .text_color(theme.warning),
             )
             .child(
@@ -401,7 +384,7 @@ impl GoTo {
                     div()
                         .flex_none()
                         .text_xs()
-                        .text_color(theme.muted_foreground)
+                        .text_color(detail_color)
                         .child(detail),
                 )
             })
@@ -416,14 +399,6 @@ impl GoTo {
 impl Render for GoTo {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let list = self.render_list(cx);
-        let theme = cx.theme();
-        let glass = Glass::of(cx);
-        let hint = |key: &'static str, label: &'static str| {
-            h_flex()
-                .gap_1()
-                .child(Kbd::label(key).outline())
-                .child(label)
-        };
         overlay::frame(
             "goto",
             overlay::panel(cx)
@@ -445,36 +420,13 @@ impl Render for GoTo {
                 .capture_action(|_: &OutdentInline, _, cx| cx.stop_propagation())
                 .capture_action(cx.listener(|this, _: &Escape, _, cx| this.dismiss(cx)))
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| this.dismiss(cx)))
-                .child(
-                    div()
-                        .flex_none()
-                        .px_3()
-                        .border_b_1()
-                        .border_color(glass.hairline)
-                        .child(
-                            Input::new(&self.input)
-                                .prefix(
-                                    Icon::new(IconName::FolderOpen)
-                                        .text_color(theme.muted_foreground),
-                                )
-                                .appearance(false)
-                                .p_0(),
-                        ),
-                )
+                .child(overlay::query(&self.input, IconName::FolderOpen, cx))
                 .child(list)
                 .child(
-                    h_flex()
-                        .flex_none()
-                        .gap_3()
-                        .px_3()
-                        .py_1p5()
-                        .border_t_1()
-                        .border_color(glass.hairline)
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(hint("Enter", "open"))
-                        .child(hint("Tab", "complete"))
-                        .child(hint("Esc", "close")),
+                    overlay::footer(cx)
+                        .child(overlay::hint("Enter", "Open", cx))
+                        .child(overlay::hint("Tab", "Complete", cx))
+                        .child(overlay::hint("Esc", "Close", cx)),
                 ),
             cx,
         )
