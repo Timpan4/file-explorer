@@ -21,13 +21,25 @@ use std::sync::Arc;
 pub const ROW_HEIGHT: f32 = 26.0;
 const ICON_SIZE: u16 = 16;
 const MODIFIED_WIDTH: f32 = 140.0;
-const TYPE_WIDTH: f32 = 90.0;
+/// Fits the longest built-in type label (16 characters, enforced by a test in
+/// `file_explorer_core::file_type`) at `text_xs` plus the cell padding.
+const TYPE_WIDTH: f32 = 120.0;
 const SIZE_WIDTH: f32 = 90.0;
 /// Narrowest the name column may get before secondary columns are dropped.
 const NAME_MIN_WIDTH: f32 = 200.0;
-/// Horizontal space a row spends outside its columns: list and row padding, the
-/// row border, and the icon with its gap.
-const ROW_CHROME_WIDTH: f32 = 4.0 * 2.0 + 5.0 * 2.0 + 8.0 * 2.0 + 16.0 + 8.0;
+const BORDER_WIDTH: f32 = 1.0;
+const LIST_PADDING: f32 = 4.0;
+const ROW_PADDING: f32 = 4.0;
+const CELL_PADDING: f32 = 8.0;
+const ICON_GAP: f32 = 8.0;
+/// Distance from the list's edge to a row's first and last cell: the body border,
+/// list padding, row border, and row padding. The header uses it as its own
+/// padding so header labels line up with the cells below them.
+const ROW_INSET: f32 = BORDER_WIDTH + LIST_PADDING + BORDER_WIDTH + ROW_PADDING;
+/// Where the name text starts inside the name cell: past the icon and its gap.
+const NAME_TEXT_INSET: f32 = CELL_PADDING + ICON_SIZE as f32 + ICON_GAP;
+/// Horizontal space a row spends outside its columns.
+const ROW_CHROME_WIDTH: f32 = ROW_INSET * 2.0 + NAME_TEXT_INSET + CELL_PADDING;
 
 /// Which secondary columns fit next to the name column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,7 +100,7 @@ pub fn header(pane: &Entity<Pane>, columns: Columns, cx: &App) -> impl IntoEleme
             .items_center()
             .gap_1()
             .h_full()
-            .px_2()
+            .px(px(CELL_PADDING))
             .cursor_pointer()
             .hover(|style| style.text_color(theme.foreground))
             .when(active, |el| el.text_color(theme.foreground))
@@ -101,7 +113,7 @@ pub fn header(pane: &Entity<Pane>, columns: Columns, cx: &App) -> impl IntoEleme
         .flex()
         .flex_none()
         .h(px(ROW_HEIGHT))
-        .px_1()
+        .px(px(ROW_INSET))
         .text_xs()
         .text_color(theme.muted_foreground)
         .border_b_1()
@@ -109,7 +121,8 @@ pub fn header(pane: &Entity<Pane>, columns: Columns, cx: &App) -> impl IntoEleme
         .child(
             column("col-name", "Name", SortField::Name)
                 .flex_1()
-                .pl(px(30.0)),
+                .min_w_0()
+                .pl(px(NAME_TEXT_INSET)),
         )
         .when(columns.modified, |el| {
             el.child(
@@ -189,13 +202,13 @@ pub(crate) fn body(
             })
             .track_scroll(&scroll)
             .size_full()
-            .px_1()
+            .px(px(LIST_PADDING))
             .into_any_element()
         };
 
     div()
         .size_full()
-        .border_1()
+        .border(px(BORDER_WIDTH))
         .border_color(cx.theme().border.opacity(0.0))
         .when(!show_previous, |el| target.bind(el))
         .child(contents)
@@ -246,16 +259,7 @@ fn row(
         ),
         None => (String::new(), String::new()),
     };
-    let kind = match entry.kind {
-        EntryKind::Directory => "Folder".to_string(),
-        EntryKind::SymlinkToDirectory => "Folder link".to_string(),
-        EntryKind::Symlink => "Link".to_string(),
-        EntryKind::Other => "Special".to_string(),
-        EntryKind::File => entry
-            .extension()
-            .map(|extension| extension.to_uppercase())
-            .unwrap_or_else(|| "File".to_string()),
-    };
+    let kind = format::entry_type(entry.kind, &entry.name);
 
     div()
         .id(ElementId::Path(Path::new(&entry.raw_name).into()))
@@ -264,10 +268,10 @@ fn row(
         .items_center()
         .w_full()
         .h(px(ROW_HEIGHT))
-        .px_1()
+        .px(px(ROW_PADDING))
         .rounded(px(4.0))
         .text_sm()
-        .border_1()
+        .border(px(BORDER_WIDTH))
         .border_color(theme.border.opacity(0.0))
         .when(selected, |el| el.bg(selection_fill(theme)))
         .when(!selected, |el| el.hover(|style| style.bg(theme.list_hover)))
@@ -320,8 +324,8 @@ fn row(
                 .flex_1()
                 .min_w_0()
                 .items_center()
-                .gap_2()
-                .px_2()
+                .gap(px(ICON_GAP))
+                .px(px(CELL_PADDING))
                 .when(cut, |el| {
                     el.opacity(0.5)
                         .debug_selector(|| format!("cut-file-row-{}", entry.name))
@@ -449,16 +453,16 @@ fn name_cell(pane: &Entity<Pane>, entry: &Entry, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-fn cell(text: String, width: f32, color: gpui_kit::Hsla) -> gpui_kit::Div {
+fn cell(text: impl Into<SharedString>, width: f32, color: gpui_kit::Hsla) -> gpui_kit::Div {
     div()
         .flex()
         .flex_none()
         .w(px(width))
-        .px_2()
+        .px(px(CELL_PADDING))
         .text_xs()
         .text_color(color)
         .truncate()
-        .child(text)
+        .child(text.into())
 }
 
 /// Selected rows tint with the accent blue. Folder icons are blue too, so light mode
@@ -467,4 +471,28 @@ fn selection_fill(theme: &Theme) -> gpui_kit::Hsla {
     theme
         .blue
         .opacity(if theme.is_dark() { 0.35 } else { 0.18 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fit(width: f32) -> (bool, bool, bool) {
+        let columns = Columns::fit(px(width));
+        (columns.modified, columns.kind, columns.size)
+    }
+
+    #[test]
+    fn columns_drop_type_then_size_then_modified() {
+        let all = ROW_CHROME_WIDTH + NAME_MIN_WIDTH + MODIFIED_WIDTH + TYPE_WIDTH + SIZE_WIDTH;
+        assert_eq!(fit(1600.0), (true, true, true));
+        assert_eq!(fit(960.0), (true, true, true));
+        assert_eq!(fit(all), (true, true, true));
+        assert_eq!(fit(all - 1.0), (true, false, true));
+        assert_eq!(fit(all - TYPE_WIDTH - 1.0), (true, false, false));
+        assert_eq!(
+            fit(all - TYPE_WIDTH - SIZE_WIDTH - 1.0),
+            (false, false, false)
+        );
+    }
 }

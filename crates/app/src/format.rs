@@ -1,5 +1,17 @@
 use chrono::{DateTime, Local};
+use file_explorer_core::{EntryKind, describe_entry_type};
+use gpui_kit::SharedString;
+use std::borrow::Cow;
 use std::time::SystemTime;
+
+/// Descriptive type label ("Folder", "Rust source", "PNG image") for the Type
+/// column and other views that name an entry's kind. Known types do not allocate.
+pub fn entry_type(kind: EntryKind, name: &str) -> SharedString {
+    match describe_entry_type(kind, name) {
+        Cow::Borrowed(label) => SharedString::new_static(label),
+        Cow::Owned(label) => label.into(),
+    }
+}
 
 /// Decimal units, matching how desktop file managers on Linux report sizes.
 pub fn size(bytes: u64) -> String {
