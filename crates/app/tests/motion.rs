@@ -6,8 +6,8 @@ use file_explorer::motion::{self, Speed};
 use gpui_kit::base::Root;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{
-    AppContext as _, Bounds, Context, Entity, IntoElement, Pixels, Render, TestAppContext,
-    VisualTestContext, Window, div, px,
+    AppContext as _, Bounds, Context, Entity, IntoElement, Modifiers, Pixels, Render,
+    TestAppContext, VisualTestContext, Window, div, px, size,
 };
 use std::cell::Cell;
 use std::fs;
@@ -199,6 +199,82 @@ fn the_inspector_content_slides_in_while_the_dock_keeps_its_place(cx: &mut TestA
     cx.simulate_keystrokes("down");
     cx.run_until_parked();
     assert_eq!(bounds(cx, "inspector-content"), settled);
+}
+
+fn write_png(path: &Path, width: u32, height: u32) {
+    image::RgbImage::from_pixel(width, height, image::Rgb([32, 96, 160]))
+        .save(path)
+        .expect("write PNG");
+}
+
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    let center = bounds(cx, selector).center();
+    cx.simulate_click(center, Modifiers::none());
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn an_image_preview_keeps_its_layout_while_it_fades_in(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    write_png(&dir.path().join("landscape.png"), 600, 300);
+    let (_workspace, cx) = open(cx, dir.path());
+    cx.simulate_resize(size(px(960.0), px(720.0)));
+    let tokens = tokens(cx);
+    cx.simulate_keystrokes("down");
+    toggle_inspector(cx);
+    let frame = bounds(cx, "inspector-image-frame");
+    let fitted = bounds(cx, "inspector-image");
+    assert_eq!(fitted, frame);
+    click(cx, "inspector-zoom-in");
+    let actual = bounds(cx, "inspector-image");
+    assert_ne!(actual.size, fitted.size);
+    toggle_inspector(cx);
+    cx.update(|_, cx| motion::enable(cx));
+
+    // Zoom while the dock and the picture are still arriving: the picture is
+    // offset with the dock content but already has its zoomed size.
+    toggle_inspector(cx);
+    assert_eq!(bounds(cx, "inspector-image").size, fitted.size);
+    click(cx, "inspector-zoom-in");
+    assert_eq!(bounds(cx, "inspector-image").size, actual.size);
+    assert_eq!(bounds(cx, "inspector-image-frame").size, frame.size);
+
+    play(cx, tokens.normal * 2);
+    assert_eq!(bounds(cx, "inspector-image-frame"), frame);
+    assert_eq!(bounds(cx, "inspector-image"), actual);
+
+    click(cx, "inspector-zoom-fit");
+    assert_eq!(bounds(cx, "inspector-image-frame"), frame);
+    assert_eq!(bounds(cx, "inspector-image"), fitted);
+}
+
+#[gpui_kit::test]
+async fn the_queue_bar_settles_where_it_sits_without_motion(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path().canonicalize().expect("canonical temp dir");
+    fs::write(root.join("file.txt"), "file").expect("write");
+    // The transfer runs on a real thread.
+    cx.executor().allow_parking();
+    let (workspace, cx) = open(cx, &root);
+    let tokens = tokens(cx);
+    let queue = cx.update(|_, cx| workspace.read(cx).file_operations().clone());
+
+    cx.simulate_keystrokes("ctrl-a ctrl-d");
+    cx.condition(&queue, |queue, _| !queue.is_busy()).await;
+    cx.run_until_parked();
+    let settled = bounds(cx, "file-ops-bar");
+    click(cx, "file-ops-dismiss");
+    assert!(cx.debug_bounds("file-ops-bar").is_none());
+    cx.update(|_, cx| motion::enable(cx));
+
+    cx.simulate_keystrokes("ctrl-a ctrl-d");
+    cx.condition(&queue, |queue, _| !queue.is_busy()).await;
+    cx.run_until_parked();
+    // Waiting on the transfer moves the clock by real time, so only the end
+    // state is deterministic here.
+    play(cx, tokens.fast * 2);
+
+    assert_eq!(bounds(cx, "file-ops-bar"), settled);
 }
 
 /// Samples one transition on every render and keeps the latest value.
