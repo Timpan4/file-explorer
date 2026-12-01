@@ -1,10 +1,11 @@
-use super::Panel;
+use super::{Panel, PanelEvent};
 use crate::actions::*;
 use crate::desktop_actions::{self, DesktopLaunch, OpenWithApp};
+use crate::file_grid::GridLayout;
 use crate::file_list::ROW_HEIGHT;
 use crate::file_ops::{ClipboardMode, FileCommand};
 use crate::pane::Pane;
-use file_explorer_core::{EntryKind, TransferKind};
+use file_explorer_core::{EntryKind, TransferKind, ViewMode};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::{
     Action, App, AppContext as _, ClipboardItem, Context, DismissEvent, Entity, EntityId,
@@ -35,7 +36,11 @@ impl ContextMenu {
                         anchored()
                             .position(self.position)
                             .snap_to_window_with_margin(px(8.))
-                            .child(self.view.clone()),
+                            .child(
+                                div()
+                                    .debug_selector(|| "context-menu".into())
+                                    .child(self.view.clone()),
+                            ),
                     ),
             ),
         )
@@ -56,6 +61,11 @@ struct Target {
 }
 
 impl RowTarget {
+    /// Folder commands (new tab, other panel, bookmark) need one folder row to act on.
+    fn is_single_folder(&self) -> bool {
+        self.kind.is_navigable() && self.selection.len() == 1
+    }
+
     fn position_in(&self, pane: &Pane) -> Option<usize> {
         if pane.is_showing_previous_folder() {
             return None;
@@ -69,6 +79,9 @@ impl RowTarget {
 
 enum MenuAction {
     Open,
+    OpenInNewTab,
+    OpenInOtherPanel,
+    ToggleBookmark,
     OpenWith(OpenWithApp),
     Properties,
     Copy,
@@ -95,22 +108,46 @@ impl Panel {
         let position = (!pane.is_showing_previous_folder())
             .then(|| pane.selection().cursor_position(pane.rows()))
             .flatten();
-        let at = {
-            let scroll = &pane.scroll.0.borrow().base_handle;
-            let bounds = scroll.bounds();
-            if bounds.size.height > px(0.) {
-                let y = position.map_or(bounds.top(), |index| {
-                    let row_bottom =
-                        bounds.top() + scroll.offset().y + px(ROW_HEIGHT) * (index + 1);
-                    row_bottom.clamp(bounds.top(), bounds.bottom())
-                });
-                point(bounds.left(), y)
-            } else {
-                let size = window.viewport_size();
-                point(size.width / 2.0, size.height / 2.0)
+        let at = self.keyboard_anchor(pane, position).unwrap_or_else(|| {
+            let size = window.viewport_size();
+            point(size.width / 2.0, size.height / 2.0)
+        });
+        let pane_id = entity.entity_id();
+        self.open_context_menu(pane_id, position, at, window, cx);
+    }
+
+    /// Below the cursor row in the details view, or the bottom middle of the cursor
+    /// tile in the grid; the top of the list without a cursor. `None` before the list
+    /// is laid out.
+    fn keyboard_anchor(&self, pane: &Pane, position: Option<usize>) -> Option<Point<Pixels>> {
+        let (scroll, row_height) = match self.view_mode {
+            ViewMode::Details => (pane.scroll.0.borrow().base_handle.clone(), ROW_HEIGHT),
+            ViewMode::Grid(density) => (
+                self.grid.scroll.0.borrow().base_handle.clone(),
+                GridLayout::fit(px(0.), density).row_height(),
+            ),
+        };
+        let bounds = scroll.bounds();
+        if bounds.size.height <= px(0.) {
+            return None;
+        }
+        let Some(position) = position else {
+            return Some(bounds.origin);
+        };
+        let (row, x) = match self.view_mode {
+            ViewMode::Details => (position, bounds.left()),
+            // The grid's padding and gaps stay private to `file_grid`, so x steps by the
+            // tile alone and lands left of the tile middle by the padding plus one gap
+            // per column.
+            ViewMode::Grid(density) => {
+                let cols = self.grid.columns();
+                let tile = px(f32::from(density.tile_px()));
+                let x = bounds.left() + tile * (position % cols) as f32 + tile / 2.0;
+                (position / cols, x.min(bounds.right()))
             }
         };
-        self.open_context_menu(entity.entity_id(), position, at, window, cx);
+        let y = bounds.top() + scroll.offset().y + px(row_height) * (row + 1);
+        Some(point(x, y.clamp(bounds.top(), bounds.bottom())))
     }
 
     pub(super) fn open_context_menu(
@@ -246,6 +283,23 @@ impl Panel {
                     self.with_pane(cx, |pane, cx| pane.open_row(position, cx));
                 }
             }
+            MenuAction::OpenInNewTab => {
+                if let Some(row) = &target.row {
+                    self.open_tab(target.dir.join(&row.name), window, cx);
+                }
+            }
+            MenuAction::OpenInOtherPanel => {
+                if let Some(row) = &target.row {
+                    cx.emit(PanelEvent::OpenInOtherPanel(target.dir.join(&row.name)));
+                }
+            }
+            MenuAction::ToggleBookmark => {
+                let path = match &target.row {
+                    Some(row) => target.dir.join(&row.name),
+                    None => target.dir.clone(),
+                };
+                cx.emit(PanelEvent::ToggleBookmarkPath(path));
+            }
             MenuAction::OpenWith(app) => {
                 if let Some(row) = &target.row {
                     let path = target.dir.join(&row.name);
@@ -371,8 +425,24 @@ fn menu_items(
     let item = |label: &str, action, hint: Box<dyn Action>| {
         menu_item(label, action, panel, target).action(hint)
     };
+    let single_folder = target.row.as_ref().is_some_and(RowTarget::is_single_folder);
     if target.row.is_some() {
         menu = menu.item(item("Open", MenuAction::Open, Box::new(OpenSelected)));
+        if single_folder {
+            menu = menu
+                .item(menu_item(
+                    "Open in new tab",
+                    MenuAction::OpenInNewTab,
+                    panel,
+                    target,
+                ))
+                .item(menu_item(
+                    "Open in other panel",
+                    MenuAction::OpenInOtherPanel,
+                    panel,
+                    target,
+                ));
+        }
         if !apps.is_empty() {
             let panel = panel.clone();
             let target = target.clone();
@@ -412,6 +482,14 @@ fn menu_items(
         ))
         .separator();
     if target.row.is_some() {
+        if single_folder {
+            menu = menu.item(menu_item(
+                "Toggle bookmark",
+                MenuAction::ToggleBookmark,
+                panel,
+                target,
+            ));
+        }
         menu = menu.item(item(
             "Properties",
             MenuAction::Properties,
@@ -426,7 +504,12 @@ fn menu_items(
                 MenuAction::OpenInTerminal,
                 Box::new(OpenInTerminal),
             ))
-            .item(item("Copy path", MenuAction::CopyPath, Box::new(CopyPath)));
+            .item(item("Copy path", MenuAction::CopyPath, Box::new(CopyPath)))
+            .item(item(
+                "Toggle bookmark",
+                MenuAction::ToggleBookmark,
+                Box::new(ToggleBookmark),
+            ));
     }
     menu
 }

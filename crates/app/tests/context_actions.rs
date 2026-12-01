@@ -1,9 +1,12 @@
 use file_explorer::inspector::Status;
+use file_explorer::persistence::{AppLocations, StartupState};
 use file_explorer::{DesktopLaunch, DesktopLauncher, LaunchRecorder, Workspace, pane::LiveRefresh};
+use file_explorer_core::state::Bookmark;
+use file_explorer_fs::state_store::{Locations, load_bookmarks};
 use gpui_kit::component::input::InputState;
 use gpui_kit::{
-    ClipboardItem, Entity, Focusable as _, Modifiers, MouseButton, Pixels, Point, TestAppContext,
-    VisualTestContext, point, px, size,
+    ClipboardItem, Entity, EntityId, Focusable as _, Modifiers, MouseButton, Pixels, Point,
+    TestAppContext, VisualTestContext, point, px, size,
 };
 use std::path::{Path, PathBuf};
 
@@ -146,8 +149,9 @@ fn row_and_empty_space_menus_keep_their_own_targets(cx: &mut TestAppContext) {
     assert_eq!(copied(cx).unwrap(), dir.path().display().to_string());
     assert_eq!(selected(&workspace, cx), [alpha.clone(), beta.clone()]);
 
+    // A single folder row adds "Open in new tab" and "Open in other panel" after Open.
     right_click(cx, gamma_row);
-    keys(cx, "down down down down down down enter");
+    keys(cx, "down down down down down down down down enter");
     assert_eq!(copied(cx).unwrap(), gamma.display().to_string());
     assert_eq!(selected(&workspace, cx), [gamma]);
 
@@ -170,7 +174,10 @@ fn shift_f10_uses_the_cursor_or_the_folder_and_rejects_a_stale_row(cx: &mut Test
 
     keys(cx, "shift-f10 down down down down down enter");
     assert_eq!(copied(cx).unwrap(), dir.path().display().to_string());
-    keys(cx, "end shift-f10 down down down down down down enter");
+    keys(
+        cx,
+        "end shift-f10 down down down down down down down down enter",
+    );
     assert_eq!(copied(cx).unwrap(), beta.display().to_string());
 
     keys(cx, "home shift-f10");
@@ -290,4 +297,161 @@ fn menu_launches_are_recorded_instead_of_started(cx: &mut TestAppContext) {
     workspace.read_with(cx, |workspace, cx| {
         assert_eq!(workspace.active_pane(cx).read(cx).dir(), dir.path());
     });
+}
+
+fn active_dir(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> PathBuf {
+    workspace.read_with(cx, |workspace, cx| {
+        workspace.active_pane(cx).read(cx).dir().to_path_buf()
+    })
+}
+
+fn active_panel(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> EntityId {
+    workspace.read_with(cx, |workspace, _| workspace.active_panel().entity_id())
+}
+
+fn assert_list_focused(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    cx.update(|window, cx| {
+        let pane = workspace.read(cx).active_pane(cx);
+        assert!(pane.read(cx).focus.is_focused(window), "list lost focus");
+    });
+}
+
+fn row(cx: &mut VisualTestContext, selector: &'static str) -> Point<Pixels> {
+    cx.debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} is not rendered"))
+        .center()
+}
+
+#[gpui_kit::test]
+fn folder_row_opens_in_a_new_tab(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let alpha = dir.path().join("alpha");
+    std::fs::create_dir(&alpha).unwrap();
+    let (workspace, cx) = open(cx, dir.path());
+    let panel = active_panel(&workspace, cx);
+
+    let alpha_row = row(cx, "file-row-alpha");
+    right_click(cx, alpha_row);
+    keys(cx, "down down enter");
+
+    assert_eq!(active_panel(&workspace, cx), panel);
+    workspace.read_with(cx, |workspace, cx| {
+        let panel = workspace.active_panel().read(cx);
+        assert_eq!((panel.tab_count(), panel.active_tab_index()), (2, 1));
+    });
+    assert_eq!(active_dir(&workspace, cx), alpha);
+    assert_list_focused(&workspace, cx);
+    keys(cx, "ctrl-shift-tab");
+    assert_eq!(active_dir(&workspace, cx), dir.path());
+}
+
+#[gpui_kit::test]
+fn folder_row_opens_in_the_other_panel_splitting_once(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let alpha = dir.path().join("alpha");
+    let inner = alpha.join("inner");
+    std::fs::create_dir_all(&inner).unwrap();
+    let (workspace, cx) = open(cx, dir.path());
+    let first = active_panel(&workspace, cx);
+
+    let alpha_row = row(cx, "file-row-alpha");
+    right_click(cx, alpha_row);
+    keys(cx, "down down down enter");
+    let second = active_panel(&workspace, cx);
+    assert_ne!(
+        second, first,
+        "the window splits and the new panel takes focus"
+    );
+    assert_eq!(active_dir(&workspace, cx), alpha);
+    assert_list_focused(&workspace, cx);
+
+    // Already split: the first panel follows and nothing splits again.
+    let inner_row = row(cx, "file-row-inner");
+    right_click(cx, inner_row);
+    keys(cx, "down down down enter");
+    assert_eq!(active_panel(&workspace, cx), first);
+    assert_eq!(active_dir(&workspace, cx), inner);
+    assert_list_focused(&workspace, cx);
+    keys(cx, "tab");
+    assert_eq!(active_panel(&workspace, cx), second);
+    assert_eq!(active_dir(&workspace, cx), alpha);
+    keys(cx, "tab");
+    assert_eq!(active_panel(&workspace, cx), first);
+}
+
+#[gpui_kit::test]
+fn menus_pin_and_unpin_folder_bookmarks(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let locations = Locations::new(root.path().join("config"), root.path().join("state"));
+    let home = root.path().join("home");
+    let alpha = home.join("alpha");
+    std::fs::create_dir_all(&alpha).unwrap();
+    cx.update(|cx| {
+        file_explorer::init(cx);
+        cx.set_global(LiveRefresh(false));
+        cx.set_global(AppLocations(locations.clone()));
+        LaunchRecorder::install(cx);
+    });
+    let startup = cx.update(|cx| StartupState::load(home.clone(), None, cx));
+    let startup = cx.foreground_executor().block_test(startup);
+    let (_, cx) = cx.add_window_view(|window, cx| Workspace::with_startup(startup, window, cx));
+    cx.update(|window, _| window.activate_window());
+    cx.simulate_resize(size(px(960.0), px(640.0)));
+    cx.run_until_parked();
+    let bookmark = |path: &Path| Bookmark {
+        path: path.to_path_buf(),
+        label: path.file_name().unwrap().to_string_lossy().into_owned(),
+    };
+    let alpha_bounds = cx.debug_bounds("file-row-alpha").unwrap();
+    let empty_space = point(
+        alpha_bounds.center().x,
+        alpha_bounds.bottom() + alpha_bounds.size.height,
+    );
+
+    // Toggle bookmark sits above Properties on a folder row and last on empty space.
+    right_click(cx, alpha_bounds.center());
+    keys(cx, "up up enter");
+    assert_eq!(load_bookmarks(&locations).value, [bookmark(&alpha)]);
+    assert!(cx.debug_bounds("bookmark-open-0").is_some());
+
+    right_click(cx, empty_space);
+    keys(cx, "up enter");
+    assert_eq!(
+        load_bookmarks(&locations).value,
+        [bookmark(&alpha), bookmark(&home)]
+    );
+
+    right_click(cx, alpha_bounds.center());
+    keys(cx, "up up enter");
+    assert_eq!(load_bookmarks(&locations).value, [bookmark(&home)]);
+    assert!(cx.debug_bounds("bookmark-open-1").is_none());
+}
+
+#[gpui_kit::test]
+fn shift_f10_in_the_grid_opens_beside_the_cursor_tile(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a", "b", "c"] {
+        std::fs::create_dir(dir.path().join(name)).unwrap();
+    }
+    let (workspace, cx) = open(cx, dir.path());
+    cx.simulate_resize(size(px(1200.0), px(1400.0)));
+    keys(cx, "ctrl-2 home right");
+    let cols = workspace.read_with(cx, |workspace, cx| {
+        workspace.active_panel().read(cx).grid_columns()
+    });
+    assert!(cols >= 3, "all tiles share the first row");
+    assert_eq!(selected(&workspace, cx), [dir.path().join("b")]);
+
+    keys(cx, "shift-f10");
+    let tile = cx.debug_bounds("grid-tile-b").unwrap();
+    let menu = cx.debug_bounds("context-menu").unwrap();
+    assert!(tile.left() < menu.left() && menu.left() < tile.right());
+    assert!(tile.top() < menu.top() && menu.top() <= tile.bottom());
+
+    keys(cx, "down down down down down down down down enter");
+    assert_eq!(
+        copied(cx).unwrap(),
+        dir.path().join("b").display().to_string()
+    );
+    assert!(cx.debug_bounds("context-menu").is_none());
 }
