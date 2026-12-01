@@ -75,10 +75,17 @@ fn compare(left: &Entry, right: &Entry, sort: SortSpec) -> Ordering {
 
     let by_field = match sort.field {
         SortField::Name => Ordering::Equal,
-        SortField::Type => left
-            .extension()
-            .map(str::to_lowercase)
-            .cmp(&right.extension().map(str::to_lowercase)),
+        SortField::Type => match (left.extension(), right.extension()) {
+            (Some(l), Some(r)) if l.is_ascii() && r.is_ascii() => l
+                .bytes()
+                .map(|byte| byte.to_ascii_lowercase())
+                .cmp(r.bytes().map(|byte| byte.to_ascii_lowercase())),
+            (Some(l), Some(r)) => l
+                .chars()
+                .flat_map(char::to_lowercase)
+                .cmp(r.chars().flat_map(char::to_lowercase)),
+            (l, r) => l.is_some().cmp(&r.is_some()),
+        },
         SortField::Modified => modified(left).cmp(&modified(right)),
         SortField::Size => size(left).cmp(&size(right)),
     };
@@ -162,6 +169,25 @@ mod tests {
         };
         let rows = project(&entries, "", false, sort);
         assert_eq!(names(&entries, &rows), ["c", "a", "b"]);
+    }
+
+    #[test]
+    fn type_sort_ignores_extension_case_and_puts_bare_names_first() {
+        let entries = vec![
+            file("b.TXT", 1),
+            file("Makefile", 1),
+            file("a.md", 1),
+            file("c.txt", 1),
+        ];
+        let sort = SortSpec {
+            field: SortField::Type,
+            direction: SortDirection::Ascending,
+        };
+        let rows = project(&entries, "", false, sort);
+        assert_eq!(
+            names(&entries, &rows),
+            ["Makefile", "a.md", "b.TXT", "c.txt"]
+        );
     }
 
     #[test]
