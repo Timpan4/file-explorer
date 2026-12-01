@@ -5,11 +5,13 @@ pub mod icons;
 mod listing;
 mod ops;
 mod places;
+pub mod transfer;
 mod watch;
 
 pub use listing::{list_directory, read_metadata};
 pub use ops::{create_folder, rename, trash};
 pub use places::{Place, PlaceKind, Usage, home_dir, places, usage};
+pub use transfer::execute_transfer;
 pub use watch::{DirWatcher, watch_directory};
 
 /// Set by the owner when a newer request supersedes this one.

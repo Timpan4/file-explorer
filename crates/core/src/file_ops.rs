@@ -1,0 +1,229 @@
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransferKind {
+    Copy,
+    Move,
+    Duplicate,
+    Trash,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TransferRequest {
+    pub id: u64,
+    pub kind: TransferKind,
+    pub sources: Vec<PathBuf>,
+    /// Target folder for Copy and Move. Duplicate uses each source's parent.
+    pub destination: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConflictChoice {
+    Skip,
+    KeepBoth,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConflictResolution {
+    pub choice: ConflictChoice,
+    pub apply_to_remaining: bool,
+}
+
+impl From<ConflictChoice> for ConflictResolution {
+    fn from(choice: ConflictChoice) -> Self {
+        Self {
+            choice,
+            apply_to_remaining: false,
+        }
+    }
+}
+
+/// Remembers a job-wide conflict choice. Duplicate starts with Keep Both.
+#[derive(Debug)]
+pub struct ConflictPolicy(Option<ConflictChoice>);
+
+impl ConflictPolicy {
+    pub fn new(kind: TransferKind) -> Self {
+        Self((kind == TransferKind::Duplicate).then_some(ConflictChoice::KeepBoth))
+    }
+
+    pub fn choose(&mut self, prompt: impl FnOnce() -> ConflictResolution) -> ConflictChoice {
+        if let Some(choice) = self.0 {
+            return choice;
+        }
+        let resolution = prompt();
+        if resolution.apply_to_remaining {
+            self.0 = Some(resolution.choice);
+        }
+        resolution.choice
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ItemOutcome {
+    Completed {
+        dest: Option<PathBuf>,
+    },
+    Skipped,
+    CopiedSourceRetained {
+        source: PathBuf,
+        dest: PathBuf,
+        reason: String,
+    },
+    Cancelled,
+    Failed {
+        message: String,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ItemReport {
+    pub source: PathBuf,
+    pub outcome: ItemOutcome,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TransferProgress {
+    pub job_id: u64,
+    pub kind: TransferKind,
+    pub current_item: Option<PathBuf>,
+    /// Number of items with a terminal outcome, including skips and cancellations.
+    pub completed_items: usize,
+    pub total_items: usize,
+    pub bytes_copied: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TransferSummary {
+    pub completed: usize,
+    pub skipped: usize,
+    pub copied_source_retained: usize,
+    pub cancelled: usize,
+    pub failed: usize,
+}
+
+impl TransferSummary {
+    pub fn from_reports(reports: &[ItemReport]) -> Self {
+        let mut summary = Self::default();
+        for report in reports {
+            match report.outcome {
+                ItemOutcome::Completed { .. } => summary.completed += 1,
+                ItemOutcome::Skipped => summary.skipped += 1,
+                ItemOutcome::CopiedSourceRetained { .. } => summary.copied_source_retained += 1,
+                ItemOutcome::Cancelled => summary.cancelled += 1,
+                ItemOutcome::Failed { .. } => summary.failed += 1,
+            }
+        }
+        summary
+    }
+}
+
+/// Builds the sibling filename for a Keep Both attempt. Numbering starts at 2.
+pub fn keep_both_name(name: &OsStr, is_directory: bool, index: usize) -> OsString {
+    let path = Path::new(name);
+    let mut sibling = if is_directory {
+        name.to_owned()
+    } else {
+        path.file_stem().unwrap_or(name).to_owned()
+    };
+    sibling.push(format!(" ({index})"));
+    if let Some(extension) = path.extension().filter(|_| !is_directory) {
+        sibling.push(".");
+        sibling.push(extension);
+    }
+    sibling
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keep_both_preserves_the_final_extension_and_directory_names() {
+        for (original, is_directory, expected) in [
+            ("file.txt", false, "file (2).txt"),
+            ("report.tar.gz", false, "report.tar (2).gz"),
+            ("dir", true, "dir (2)"),
+            ("dir.with.dots", true, "dir.with.dots (2)"),
+            (".env", false, ".env (2)"),
+            ("name.", false, "name (2)."),
+        ] {
+            assert_eq!(
+                keep_both_name(OsStr::new(original), is_directory, 2),
+                expected
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keep_both_preserves_non_utf8_names() {
+        use std::os::unix::ffi::OsStrExt;
+        let sibling = keep_both_name(OsStr::from_bytes(b"file-\xff.txt"), false, 3);
+        assert_eq!(sibling.as_bytes(), b"file-\xff (3).txt");
+    }
+
+    #[test]
+    fn conflict_policy_remembers_only_choices_applied_to_the_job() {
+        use ConflictChoice::{KeepBoth, Skip};
+        let mut policy = ConflictPolicy::new(TransferKind::Copy);
+        assert_eq!(policy.choose(|| Skip.into()), Skip);
+        assert_eq!(
+            policy.choose(|| ConflictResolution {
+                choice: KeepBoth,
+                apply_to_remaining: true,
+            }),
+            KeepBoth
+        );
+        assert_eq!(
+            policy.choose(|| panic!("job choice is already set")),
+            KeepBoth
+        );
+        assert_eq!(
+            ConflictPolicy::new(TransferKind::Duplicate)
+                .choose(|| panic!("duplicate never prompts")),
+            KeepBoth
+        );
+    }
+
+    #[test]
+    fn summary_counts_each_terminal_outcome_separately() {
+        let source = PathBuf::from("source");
+        let dest = PathBuf::from("destination");
+        let reports = [
+            ItemOutcome::Completed { dest: None },
+            ItemOutcome::Completed {
+                dest: Some(dest.clone()),
+            },
+            ItemOutcome::Skipped,
+            ItemOutcome::CopiedSourceRetained {
+                source: source.clone(),
+                dest,
+                reason: "changed".into(),
+            },
+            ItemOutcome::Cancelled,
+            ItemOutcome::Failed {
+                message: "missing".into(),
+            },
+        ]
+        .map(|outcome| ItemReport {
+            source: source.clone(),
+            outcome,
+        });
+        assert_eq!(
+            TransferSummary::from_reports(&reports),
+            TransferSummary {
+                completed: 2,
+                skipped: 1,
+                copied_source_retained: 1,
+                cancelled: 1,
+                failed: 1
+            }
+        );
+        assert_eq!(
+            TransferSummary::from_reports(&[]),
+            TransferSummary::default()
+        );
+    }
+}

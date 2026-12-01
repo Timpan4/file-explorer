@@ -1,4 +1,5 @@
 use crate::FsError;
+use crate::transfer::publish::rename_noreplace;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -33,28 +34,13 @@ pub fn rename(dir: &Path, old_name: &str, new_name: &str) -> Result<PathBuf, FsE
         return Ok(target);
     }
     let source = dir.join(old_name);
-    // On a case-insensitive filesystem a case-only rename finds the source itself at
-    // the target path; that is not a collision.
-    if fs::symlink_metadata(&target).is_ok() && !same_entry(&source, &target) {
-        return Err(FsError::AlreadyExists(new_name.to_string()));
+    match rename_noreplace(&source, &target) {
+        Ok(()) => Ok(target),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            Err(FsError::AlreadyExists(new_name.to_string()))
+        }
+        Err(error) => Err(error.into()),
     }
-    fs::rename(source, &target)?;
-    Ok(target)
-}
-
-#[cfg(unix)]
-fn same_entry(left: &Path, right: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (fs::symlink_metadata(left), fs::symlink_metadata(right)) {
-        (Ok(left), Ok(right)) => left.dev() == right.dev() && left.ino() == right.ino(),
-        _ => false,
-    }
-}
-
-// TODO(windows): compare file IDs (GetFileInformationByHandle) for the Windows port.
-#[cfg(not(unix))]
-fn same_entry(_left: &Path, _right: &Path) -> bool {
-    false
 }
 
 fn validate_name(name: &str) -> Result<&str, FsError> {
@@ -88,6 +74,7 @@ mod tests {
         assert!(dir.path().join("New folder 2").is_dir());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn rename_validates_and_never_overwrites() {
         let dir = tempfile::tempdir().unwrap();
@@ -115,5 +102,34 @@ mod tests {
         let target = rename(dir.path(), "a", " c ").unwrap();
         assert_eq!(target, dir.path().join("c"));
         assert_eq!(fs::read(target).unwrap(), b"a");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn concurrent_renames_to_one_name_have_one_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("first"), b"first").unwrap();
+        fs::write(dir.path().join("second"), b"second").unwrap();
+        let start = std::sync::Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            let rename_from = |name| {
+                start.wait();
+                rename(dir.path(), name, "winner")
+            };
+            let first = scope.spawn(move || rename_from("first"));
+            let second = scope.spawn(move || rename_from("second"));
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+        let [first, second] = results;
+        let (winner, loser) = match (first, second) {
+            (Ok(_), Err(FsError::AlreadyExists(_))) => ("first", "second"),
+            (Err(FsError::AlreadyExists(_)), Ok(_)) => ("second", "first"),
+            other => panic!("expected one atomic winner, got {other:?}"),
+        };
+        assert_eq!(
+            fs::read(dir.path().join("winner")).unwrap(),
+            winner.as_bytes()
+        );
+        assert_eq!(fs::read(dir.path().join(loser)).unwrap(), loser.as_bytes());
     }
 }
