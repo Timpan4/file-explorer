@@ -144,6 +144,16 @@ fn next_frame_after(cx: &mut VisualTestContext, elapsed: Duration) {
 }
 
 #[gpui_kit::test]
+fn the_sidebar_filter_divider_meets_the_toolbar_divider(cx: &mut TestAppContext) {
+    init(cx);
+    let (_dir, cx) = open(cx);
+    let filter = bounds(cx, "sidebar-filter");
+    let toolbar = bounds(cx, "toolbar");
+    assert_eq!(filter.top(), toolbar.top());
+    assert_eq!(filter.bottom(), toolbar.bottom());
+}
+
+#[gpui_kit::test]
 fn collapsing_the_sidebar_hands_its_width_to_the_panel_at_once(cx: &mut TestAppContext) {
     init(cx);
     let (_dir, cx) = open(cx);

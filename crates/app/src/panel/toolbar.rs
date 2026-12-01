@@ -195,6 +195,7 @@ impl Panel {
             .into_any_element();
 
         div()
+            .debug_selector(|| "toolbar".into())
             .flex()
             .flex_none()
             .items_center()

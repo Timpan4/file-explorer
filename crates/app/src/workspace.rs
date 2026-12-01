@@ -42,7 +42,7 @@ const SIDEBAR_LABEL: f32 = 12.5;
 const SIDEBAR_INDENT: f32 = 22.0;
 /// Height of the sidebar filter row. Equal to the panel toolbar's, so the two
 /// dividers meet in one line.
-const SIDEBAR_FILTER_ROW: f32 = BAR_HEIGHT + 2.0;
+const SIDEBAR_FILTER_ROW: f32 = BAR_HEIGHT;
 /// Corner radius of a sidebar row.
 const ITEM_RADIUS: f32 = 4.0;
 /// How far the content fill covers the panel that does not hold focus in a split.
