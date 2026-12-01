@@ -7,6 +7,7 @@
 //!   --light          light theme (default dark)
 //!   --select N       select N rows starting at the second row
 //!   --filter TEXT    type TEXT into the filter
+//!   --split          open a second panel
 
 use file_explorer::Workspace;
 use gpui_kit::component::{Theme, ThemeMode};
@@ -23,11 +24,12 @@ struct Options {
     mode: ThemeMode,
     select: usize,
     filter: Option<String>,
+    split: bool,
 }
 
 fn parse_options() -> Options {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: screenshot <dir> <out.png> [--size WxH] [--scale F] [--light] [--select N] [--filter TEXT]";
+    let usage = "usage: screenshot <dir> <out.png> [--size WxH] [--scale F] [--light] [--select N] [--filter TEXT] [--split]";
     let dir = PathBuf::from(args.next().expect(usage));
     let out = PathBuf::from(args.next().expect(usage));
     let mut options = Options {
@@ -39,6 +41,7 @@ fn parse_options() -> Options {
         mode: ThemeMode::Dark,
         select: 0,
         filter: None,
+        split: false,
     };
     while let Some(flag) = args.next() {
         let mut value = || args.next().expect(usage);
@@ -53,6 +56,7 @@ fn parse_options() -> Options {
             "--light" => options.mode = ThemeMode::Light,
             "--select" => options.select = value().parse().expect(usage),
             "--filter" => options.filter = Some(value()),
+            "--split" => options.split = true,
             _ => panic!("{usage}"),
         }
     }
@@ -86,8 +90,15 @@ fn main() -> anyhow::Result<()> {
     }
     cx.run_until_parked();
 
+    if options.split {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.dispatch_action(Box::new(file_explorer::actions::ToggleSplit), cx);
+        })?;
+        cx.run_until_parked();
+    }
+
     cx.update(|cx| {
-        let pane = workspace.read(cx).active_pane().clone();
+        let pane = workspace.read(cx).active_pane(cx);
         pane.update(cx, |pane, cx| {
             if let Some(filter) = &options.filter {
                 pane.set_filter(filter, cx);

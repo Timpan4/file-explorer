@@ -1,0 +1,681 @@
+//! One panel: its tab strip, toolbar (navigation and breadcrumb/address), the active
+//! tab's file list, and a bottom bar with the filter and counts. The window shows one
+//! panel or two side by side.
+
+use crate::actions::*;
+use crate::file_list::{self, ROW_HEIGHT};
+use crate::pane::{LoadState, Pane, PaneEvent};
+use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
+use gpui_kit::{
+    AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
+};
+use std::path::{Path, PathBuf};
+
+pub const BAR_HEIGHT: f32 = 36.0;
+
+pub enum PanelEvent {
+    /// The panel's last tab was closed.
+    Closed,
+}
+
+struct Tab {
+    pane: Entity<Pane>,
+    _subscription: Subscription,
+}
+
+pub struct Panel {
+    tabs: Vec<Tab>,
+    active: usize,
+    address: Entity<InputState>,
+    /// The toolbar shows a clickable breadcrumb until the user asks to type a path.
+    editing_address: bool,
+    filter: Entity<InputState>,
+    /// Last failed action, shown in the bottom bar until the next navigation.
+    error: Option<String>,
+    focus: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<PanelEvent> for Panel {}
+
+impl Panel {
+    pub fn new(start: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let address = cx.new(|cx| InputState::new(window, cx));
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
+        let subscriptions = vec![
+            cx.subscribe_in(&address, window, Self::on_address_event),
+            cx.subscribe_in(&filter, window, Self::on_filter_event),
+        ];
+        let mut panel = Self {
+            tabs: Vec::new(),
+            active: 0,
+            address,
+            editing_address: false,
+            filter,
+            error: None,
+            focus: cx.focus_handle(),
+            _subscriptions: subscriptions,
+        };
+        panel.open_tab(start, window, cx);
+        panel
+    }
+
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus
+    }
+
+    pub fn active_pane(&self) -> &Entity<Pane> {
+        &self.tabs[self.active].pane
+    }
+
+    pub fn open_tab(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = cx.new(|cx| Pane::new(dir, cx));
+        let subscription = cx.subscribe_in(&pane, window, Self::on_pane_event);
+        self.tabs.push(Tab {
+            pane,
+            _subscription: subscription,
+        });
+        self.activate(self.tabs.len() - 1, window, cx);
+    }
+
+    fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.active = index;
+        self.editing_address = false;
+        self.sync_filter(window, cx);
+        self.focus_list(window, cx);
+        cx.notify();
+    }
+
+    pub fn navigate(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_pane()
+            .update(cx, |pane, cx| pane.navigate(dir, cx));
+        self.focus_list(window, cx);
+    }
+
+    pub fn focus_list(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.active_pane().read(cx).focus.clone();
+        window.focus(&focus, cx);
+    }
+
+    fn sync_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let filter = self.active_pane().read(cx).filter().to_string();
+        self.filter
+            .update(cx, |input, cx| input.set_value(filter, window, cx));
+    }
+
+    fn with_pane(&self, cx: &mut Context<Self>, f: impl FnOnce(&mut Pane, &mut Context<Pane>)) {
+        self.active_pane().update(cx, f);
+    }
+
+    fn on_pane_event(
+        &mut self,
+        pane: &Entity<Pane>,
+        event: &PaneEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            PaneEvent::Navigated => {
+                self.error = None;
+                if pane == self.active_pane() {
+                    self.editing_address = false;
+                    self.sync_filter(window, cx);
+                }
+            }
+            PaneEvent::Failed(message) => self.error = Some(message.clone()),
+        }
+        cx.notify();
+    }
+
+    fn edit_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dir = self.active_pane().read(cx).dir().display().to_string();
+        self.editing_address = true;
+        self.address.update(cx, |input, cx| {
+            input.set_value(dir, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn stop_editing_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_address = false;
+        self.focus_list(window, cx);
+        cx.notify();
+    }
+
+    fn on_address_event(
+        &mut self,
+        input: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::PressEnter { .. } => {
+                let typed = input.read(cx).value().to_string();
+                let target = expand_home(typed.trim());
+                if target.is_dir() {
+                    self.editing_address = false;
+                    self.navigate(target, window, cx);
+                } else {
+                    self.error = Some(format!("Not a folder: {}", target.display()));
+                }
+                cx.notify();
+            }
+            InputEvent::Blur => {
+                self.editing_address = false;
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    fn on_filter_event(
+        &mut self,
+        input: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Change => {
+                let filter = input.read(cx).value().to_string();
+                self.with_pane(cx, |pane, cx| pane.set_filter(&filter, cx));
+            }
+            InputEvent::PressEnter { .. } => {
+                self.with_pane(cx, |pane, cx| pane.move_cursor_to(0, false, cx));
+                self.focus_list(window, cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.with_pane(cx, |pane, cx| pane.set_filter("", cx));
+        self.focus_list(window, cx);
+    }
+
+    fn new_folder(&mut self, _: &NewFolder, _window: &mut Window, cx: &mut Context<Self>) {
+        let task = self
+            .active_pane()
+            .update(cx, |pane, cx| pane.new_folder(cx));
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = task.await {
+                this.update(cx, |panel, cx| {
+                    panel.error = Some(format!("New folder failed: {error}"));
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.len() == 1 {
+            cx.emit(PanelEvent::Closed);
+            return;
+        }
+        self.tabs.remove(self.active);
+        let index = self.active.min(self.tabs.len() - 1);
+        self.activate(index, window, cx);
+    }
+
+    fn cycle_tab(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.tabs.len() as isize;
+        let index = (self.active as isize + step).rem_euclid(count) as usize;
+        self.activate(index, window, cx);
+    }
+
+    fn page(&self, cx: &mut Context<Self>) -> isize {
+        self.active_pane().read(cx).page_rows(ROW_HEIGHT) as isize
+    }
+
+    // Rendering
+
+    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .id("tabs")
+            .flex()
+            .flex_none()
+            .items_end()
+            .h(px(BAR_HEIGHT))
+            .px_2()
+            .gap_1()
+            .overflow_x_scroll()
+            .bg(theme.tab_bar)
+            .children(self.tabs.iter().enumerate().map(|(index, tab)| {
+                let active = index == self.active;
+                let title = tab.pane.read(cx).title();
+                div()
+                    .id(("tab", tab.pane.entity_id()))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .h(px(30.0))
+                    .px_3()
+                    .max_w(px(220.0))
+                    .rounded_t(px(6.0))
+                    .text_sm()
+                    .cursor_pointer()
+                    .when(active, |el| {
+                        el.bg(theme.background).text_color(theme.foreground)
+                    })
+                    .when(!active, |el| {
+                        el.text_color(theme.muted_foreground)
+                            .hover(|style| style.bg(theme.tab))
+                    })
+                    .child(
+                        Icon::new(IconName::Folder)
+                            .small()
+                            .text_color(theme.warning),
+                    )
+                    .child(div().truncate().child(title))
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.activate(index, window, cx)),
+                    )
+            }))
+            .child(
+                div()
+                    .id("new-tab")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(px(28.0))
+                    .mb(px(1.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .text_color(theme.muted_foreground)
+                    .hover(|style| style.bg(theme.tab))
+                    .child(Icon::new(IconName::Plus).small())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let dir = this.active_pane().read(cx).dir().to_path_buf();
+                        this.open_tab(dir, window, cx);
+                    })),
+            )
+    }
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pane = self.active_pane().read(cx);
+        let (can_back, can_forward) = (pane.can_go_back(), pane.can_go_forward());
+        let dir = pane.dir().to_path_buf();
+        let can_up = dir.parent().is_some();
+        let location =
+            if self.editing_address {
+                div()
+                    .flex_1()
+                    .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                        this.stop_editing_address(window, cx)
+                    }))
+                    .child(Input::new(&self.address).small())
+                    .into_any_element()
+            } else {
+                self.render_breadcrumb(&dir, cx).into_any_element()
+            };
+
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(BAR_HEIGHT + 2.0))
+            .px_2()
+            .gap_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(tool_button(
+                "back",
+                IconName::ArrowLeft,
+                can_back,
+                cx,
+                |this, cx| this.with_pane(cx, |pane, cx| pane.go_back(cx)),
+            ))
+            .child(tool_button(
+                "forward",
+                IconName::ArrowRight,
+                can_forward,
+                cx,
+                |this, cx| this.with_pane(cx, |pane, cx| pane.go_forward(cx)),
+            ))
+            .child(tool_button(
+                "up",
+                IconName::ArrowUp,
+                can_up,
+                cx,
+                |this, cx| this.with_pane(cx, |pane, cx| pane.go_up(cx)),
+            ))
+            .child(tool_button(
+                "refresh",
+                IconName::RefreshCw,
+                true,
+                cx,
+                |this, cx| this.with_pane(cx, |pane, cx| pane.refresh(cx)),
+            ))
+            .child(div().w(px(1.0)).h(px(18.0)).mx_1().bg(cx.theme().border))
+            .child(location)
+    }
+
+    /// Clickable path segments. Clicking empty space switches to the text address.
+    fn render_breadcrumb(&self, dir: &Path, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let segments = breadcrumb_segments(dir);
+        let last = segments.len().saturating_sub(1);
+        div()
+            .id("breadcrumb")
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .h(px(28.0))
+            .items_center()
+            .px_1()
+            .rounded(px(6.0))
+            .cursor_text()
+            .hover(|style| style.bg(theme.secondary))
+            .overflow_hidden()
+            .text_sm()
+            .on_click(cx.listener(|this, _, window, cx| this.edit_address(window, cx)))
+            .children(
+                segments
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (label, path))| {
+                        let current = index == last;
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .when(index > 0, |el| {
+                                el.child(
+                                    Icon::new(IconName::ChevronRight)
+                                        .xsmall()
+                                        .text_color(theme.muted_foreground),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id(("crumb", index))
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .text_color(if current {
+                                        theme.foreground
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .hover(|style| {
+                                        style.bg(theme.secondary_hover).text_color(theme.foreground)
+                                    })
+                                    .child(label)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.navigate(path.clone(), window, cx);
+                                    })),
+                            )
+                    }),
+            )
+    }
+
+    fn render_bottom_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let pane = self.active_pane().read(cx);
+        let counts = pane.counts();
+        let mut status = vec![
+            format!("{}/{} folders", counts.visible_folders, counts.folders),
+            format!("{}/{} files", counts.visible_files, counts.files),
+        ];
+        if counts.selected > 0 {
+            status.push(format!("{} selected", counts.selected));
+        }
+        if pane.show_hidden() {
+            status.push("hidden shown".into());
+        }
+        match pane.load_state() {
+            LoadState::Loading { .. } => status.push("loading".into()),
+            LoadState::Ready { took } => status.push(format!("{} ms", took.as_millis())),
+            LoadState::Failed(_) => {}
+        }
+        let status: SharedString = status.join("  ·  ").into();
+
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(BAR_HEIGHT))
+            .px_2()
+            .gap_3()
+            .border_t_1()
+            .border_color(theme.border)
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(
+                div()
+                    .w(px(240.0))
+                    .flex_none()
+                    .on_action(
+                        cx.listener(|this, _: &Escape, window, cx| this.clear_filter(window, cx)),
+                    )
+                    .child(
+                        Input::new(&self.filter)
+                            .small()
+                            .prefix(Icon::new(IconName::Search).small()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(theme.danger)
+                    .when_some(self.error.clone(), |el, error| el.child(error)),
+            )
+            .child(div().flex_none().child(status))
+    }
+
+    fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pane = self.active_pane().clone();
+        let state = pane.read(cx);
+        let focus = state.focus.clone();
+        let scroll = state.scroll.clone();
+        let dimmed = state.is_showing_previous_folder();
+        div()
+            .id("file-list")
+            .key_context(FILE_LIST)
+            .track_focus(&focus)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .when(dimmed, |el| el.opacity(0.5))
+            .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| {
+                this.with_pane(cx, |p, cx| p.move_cursor(-1, false, cx))
+            }))
+            .on_action(cx.listener(|this, _: &SelectNext, _, cx| {
+                this.with_pane(cx, |p, cx| p.move_cursor(1, false, cx))
+            }))
+            .on_action(cx.listener(|this, _: &ExtendPrevious, _, cx| {
+                this.with_pane(cx, |p, cx| p.move_cursor(-1, true, cx))
+            }))
+            .on_action(cx.listener(|this, _: &ExtendNext, _, cx| {
+                this.with_pane(cx, |p, cx| p.move_cursor(1, true, cx))
+            }))
+            .on_action(cx.listener(|this, _: &SelectPageUp, _, cx| {
+                let page = this.page(cx);
+                this.with_pane(cx, |p, cx| p.move_cursor(-page, false, cx))
+            }))
+            .on_action(cx.listener(|this, _: &SelectPageDown, _, cx| {
+                let page = this.page(cx);
+                this.with_pane(cx, |p, cx| p.move_cursor(page, false, cx))
+            }))
+            .on_action(cx.listener(|this, _: &SelectFirst, _, cx| {
+                this.with_pane(cx, |p, cx| p.move_cursor_to(0, false, cx))
+            }))
+            .on_action(cx.listener(|this, _: &SelectLast, _, cx| {
+                this.with_pane(cx, |p, cx| p.move_cursor_to(usize::MAX, false, cx))
+            }))
+            .on_action(cx.listener(|this, _: &ExtendFirst, _, cx| {
+                this.with_pane(cx, |p, cx| p.move_cursor_to(0, true, cx))
+            }))
+            .on_action(cx.listener(|this, _: &ExtendLast, _, cx| {
+                this.with_pane(cx, |p, cx| p.move_cursor_to(usize::MAX, true, cx))
+            }))
+            .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
+                this.with_pane(cx, |p, cx| p.select_all(cx))
+            }))
+            .on_action(cx.listener(|this, _: &ClearSelection, _, cx| {
+                this.with_pane(cx, |p, cx| p.clear_selection(cx))
+            }))
+            .on_action(cx.listener(|this, _: &OpenSelected, _, cx| {
+                this.with_pane(cx, |p, cx| p.open_cursor(cx))
+            }))
+            .on_action(cx.listener(|this, _: &TrashSelected, _, cx| {
+                this.with_pane(cx, |p, cx| p.trash_selected(cx))
+            }))
+            .child(file_list::header(&pane, cx))
+            .child(
+                div()
+                    .id("file-list-body")
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(file_list::body(&pane, cx))
+                    .vertical_scrollbar(&scroll),
+            )
+    }
+}
+
+impl Render for Panel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("panel")
+            .key_context(PANEL)
+            .track_focus(&self.focus)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .on_action(
+                cx.listener(|this, _: &GoBack, _, cx| this.with_pane(cx, |p, cx| p.go_back(cx))),
+            )
+            .on_action(cx.listener(|this, _: &GoForward, _, cx| {
+                this.with_pane(cx, |p, cx| p.go_forward(cx))
+            }))
+            .on_action(cx.listener(|this, _: &GoUp, _, cx| this.with_pane(cx, |p, cx| p.go_up(cx))))
+            .on_action(
+                cx.listener(|this, _: &Refresh, _, cx| this.with_pane(cx, |p, cx| p.refresh(cx))),
+            )
+            .on_action(cx.listener(|this, _: &ToggleHidden, _, cx| {
+                this.with_pane(cx, |p, cx| p.toggle_hidden(cx))
+            }))
+            .on_action(cx.listener(Self::new_folder))
+            .on_action(cx.listener(|this, _: &NewTab, window, cx| {
+                let dir = this.active_pane().read(cx).dir().to_path_buf();
+                this.open_tab(dir, window, cx);
+            }))
+            .on_action(cx.listener(Self::close_tab))
+            .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle_tab(1, window, cx)))
+            .on_action(
+                cx.listener(|this, _: &PreviousTab, window, cx| this.cycle_tab(-1, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &FocusAddress, window, cx| this.edit_address(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &FocusFilter, window, cx| {
+                this.filter.update(cx, |input, cx| input.focus(window, cx));
+            }))
+            .child(self.render_tabs(cx))
+            .child(self.render_toolbar(cx))
+            .child(self.render_list(cx))
+            .child(self.render_bottom_bar(cx))
+    }
+}
+
+fn tool_button(
+    id: &'static str,
+    icon: IconName,
+    enabled: bool,
+    cx: &mut Context<Panel>,
+    on_click: impl Fn(&mut Panel, &mut Context<Panel>) + 'static,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(28.0))
+        .rounded(px(6.0))
+        .text_color(if enabled {
+            theme.foreground
+        } else {
+            theme.muted_foreground.opacity(0.5)
+        })
+        .when(enabled, |el| {
+            el.cursor_pointer()
+                .hover(|style| style.bg(theme.secondary_hover))
+        })
+        .child(Icon::new(icon).small())
+        .when(enabled, |el| {
+            el.on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
+        })
+}
+
+/// `(label, path)` for each ancestor of `dir`, root first. The home folder collapses
+/// to one "~" segment.
+fn breadcrumb_segments(dir: &Path) -> Vec<(String, PathBuf)> {
+    let home = file_explorer_fs::home_dir();
+    let (mut segments, rest) = match dir.strip_prefix(&home) {
+        Ok(rest) => (vec![("~".to_string(), home.clone())], rest.to_path_buf()),
+        Err(_) => (
+            vec![("/".to_string(), PathBuf::from("/"))],
+            dir.strip_prefix("/").unwrap_or(dir).to_path_buf(),
+        ),
+    };
+    let mut path = segments[0].1.clone();
+    for component in rest.components() {
+        path.push(component);
+        segments.push((
+            component.as_os_str().to_string_lossy().into_owned(),
+            path.clone(),
+        ));
+    }
+    segments
+}
+
+fn expand_home(typed: &str) -> PathBuf {
+    match typed.strip_prefix('~') {
+        Some(rest) => file_explorer_fs::home_dir().join(rest.trim_start_matches('/')),
+        None => Path::new(typed).to_path_buf(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn breadcrumb_collapses_home_and_keeps_root() {
+        let home = file_explorer_fs::home_dir();
+        let labels = |dir: &Path| {
+            breadcrumb_segments(dir)
+                .into_iter()
+                .map(|(label, _)| label)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(labels(&home.join("dev/app")), ["~", "dev", "app"]);
+        assert_eq!(labels(Path::new("/usr/share")), ["/", "usr", "share"]);
+        assert_eq!(labels(Path::new("/")), ["/"]);
+        let last = breadcrumb_segments(&home.join("dev")).pop().unwrap();
+        assert_eq!(last.1, home.join("dev"));
+    }
+}

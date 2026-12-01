@@ -4,6 +4,8 @@ use gpui_kit::{App, KeyBinding, actions};
 pub const FILE_LIST: &str = "FileList";
 /// Key context of the whole window; bindings here work from any focused element.
 pub const WORKSPACE: &str = "Workspace";
+/// Key context of one panel (tabs, toolbar, list, bottom bar).
+pub const PANEL: &str = "Panel";
 
 actions!(
     file_list,
@@ -41,7 +43,8 @@ actions!(
         PreviousTab,
         FocusAddress,
         FocusFilter,
-        FocusList,
+        ToggleSplit,
+        FocusOtherPanel,
     ]
 );
 
@@ -65,6 +68,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("f2", Rename, list),
         KeyBinding::new("delete", TrashSelected, list),
         KeyBinding::new("backspace", GoUp, list),
+        KeyBinding::new("tab", FocusOtherPanel, list),
         KeyBinding::new("alt-left", GoBack, workspace),
         KeyBinding::new("alt-right", GoForward, workspace),
         KeyBinding::new("alt-up", GoUp, workspace),
@@ -78,5 +82,6 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-tab", PreviousTab, workspace),
         KeyBinding::new("ctrl-l", FocusAddress, workspace),
         KeyBinding::new("ctrl-f", FocusFilter, workspace),
+        KeyBinding::new("ctrl-\\", ToggleSplit, workspace),
     ]);
 }

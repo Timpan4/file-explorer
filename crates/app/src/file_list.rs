@@ -5,9 +5,9 @@ use crate::pane::{LoadState, Pane};
 use file_explorer_core::{Entry, EntryKind, SortDirection, SortField};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, Entity, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    div, prelude::FluentBuilder as _, px, uniform_list,
+    AnyElement, App, ClickEvent, Entity, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div,
+    prelude::FluentBuilder as _, px, uniform_list,
 };
 
 pub const ROW_HEIGHT: f32 = 26.0;
@@ -63,7 +63,7 @@ pub fn header(pane: &Entity<Pane>, cx: &App) -> impl IntoElement {
         )
 }
 
-pub fn body(pane: &Entity<Pane>, cx: &mut Context<crate::workspace::Workspace>) -> AnyElement {
+pub fn body(pane: &Entity<Pane>, cx: &App) -> AnyElement {
     let state = pane.read(cx);
     if let LoadState::Failed(message) = state.load_state() {
         return empty_message(message.clone(), cx);

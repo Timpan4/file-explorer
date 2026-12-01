@@ -49,9 +49,21 @@ pub struct Pane {
     /// Name to select once the next listing arrives (the folder we came up from, a
     /// newly created folder).
     select_after_load: Option<String>,
+    /// Folder and file totals, recomputed with the rows.
+    counts: Counts,
     _load_task: Option<Task<()>>,
     pub scroll: UniformListScrollHandle,
     pub focus: FocusHandle,
+}
+
+/// Status bar numbers for the current listing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub folders: usize,
+    pub files: usize,
+    pub visible_folders: usize,
+    pub visible_files: usize,
+    pub selected: usize,
 }
 
 impl EventEmitter<PaneEvent> for Pane {}
@@ -75,6 +87,7 @@ impl Pane {
             generation: 0,
             cancel: Arc::default(),
             select_after_load: None,
+            counts: Counts::default(),
             _load_task: None,
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
@@ -104,6 +117,13 @@ impl Pane {
 
     pub fn selection(&self) -> &Selection {
         &self.selection
+    }
+
+    pub fn counts(&self) -> Counts {
+        Counts {
+            selected: self.selection.len(),
+            ..self.counts
+        }
     }
 
     pub fn sort(&self) -> SortSpec {
@@ -320,6 +340,7 @@ impl Pane {
             entries: Arc::default(),
         };
         self.rows.clear();
+        self.counts = Counts::default();
         self.selection.clear();
         self.load = LoadState::Failed(message);
         cx.notify();
@@ -362,6 +383,21 @@ impl Pane {
             self.sort,
         );
         self.selection.retain_visible(&self.rows);
+
+        let entries = &self.listing.entries;
+        let folders = entries.iter().filter(|e| e.kind.is_navigable()).count();
+        let visible_folders = self
+            .rows
+            .iter()
+            .filter(|&&row| entries[row as usize].kind.is_navigable())
+            .count();
+        self.counts = Counts {
+            folders,
+            files: entries.len() - folders,
+            visible_folders,
+            visible_files: self.rows.len() - visible_folders,
+            selected: 0,
+        };
     }
 
     // Selection

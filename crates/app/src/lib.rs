@@ -5,6 +5,7 @@ pub mod actions;
 mod file_list;
 mod format;
 pub mod pane;
+mod panel;
 pub mod workspace;
 
 pub use workspace::Workspace;
