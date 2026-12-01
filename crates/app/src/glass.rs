@@ -84,8 +84,8 @@ impl Glass {
             },
             scrim: theme.overlay.alpha(if dark { 0.32 } else { 0.16 }),
             hover: theme.list_hover,
-            selected: theme.blue.opacity(if dark { 0.35 } else { 0.18 }),
-            selected_edge: theme.blue.opacity(0.55),
+            selected: theme.blue.opacity(if dark { 0.26 } else { 0.14 }),
+            selected_edge: theme.blue.opacity(0.60),
             accent: theme.blue,
         }
     }
