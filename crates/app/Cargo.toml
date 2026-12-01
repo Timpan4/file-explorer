@@ -17,6 +17,7 @@ path = "src/main.rs"
 file-explorer-core.workspace = true
 file-explorer-fs.workspace = true
 gpui-kit.workspace = true
+gio = "0.22.11"
 futures = "0.3.34"
 # Same release GPUI builds `RenderImage` frames from; only the buffer types are used.
 image = { version = "0.25.10", default-features = false }

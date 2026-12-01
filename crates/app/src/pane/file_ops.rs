@@ -2,9 +2,8 @@
 
 use super::Pane;
 use file_explorer_fs::{self as fs, FsError};
-use gpui_kit::{AppContext as _, Context, Task, Window};
+use gpui_kit::{Context, Task, Window};
 use std::collections::HashSet;
-use std::ffi::OsString;
 use std::path::PathBuf;
 
 impl Pane {
@@ -15,25 +14,7 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<String, FsError>> {
-        let dir = self.dir().to_path_buf();
-        let window = window.window_handle();
-        cx.spawn(async move |this, cx| {
-            let name = {
-                let dir = dir.clone();
-                cx.background_spawn(async move { fs::create_folder(&dir) })
-                    .await?
-            };
-            this.update(cx, |pane, cx| {
-                if pane.dir() == dir {
-                    let raw_name = OsString::from(&name);
-                    pane.select_after_load = Some(raw_name.clone());
-                    pane.rename_after_load = Some((raw_name, window));
-                    pane.refresh(cx);
-                }
-            })
-            .ok();
-            Ok(name)
-        })
+        self.create_entry(fs::create_folder, window, cx)
     }
 
     pub(crate) fn refresh_after_transfer(

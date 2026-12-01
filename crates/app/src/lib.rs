@@ -2,6 +2,7 @@
 //! same workspace headlessly.
 
 pub mod actions;
+mod desktop_actions;
 mod file_list;
 mod file_ops;
 mod format;

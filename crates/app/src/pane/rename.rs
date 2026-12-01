@@ -4,7 +4,8 @@ use super::{Pane, PaneEvent};
 use file_explorer_fs::{self as fs, FsError};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Context, Entity, Focusable as _, Subscription, Window,
+    AnyWindowHandle, AppContext as _, Context, Entity, Focusable as _, ScrollStrategy,
+    Subscription, Window,
 };
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
@@ -55,6 +56,15 @@ impl Pane {
         let Some(position) = self.selection.cursor_position(&self.rows) else {
             return;
         };
+        self.start_rename_at(position, window, cx);
+    }
+
+    pub(crate) fn start_rename_at(
+        &mut self,
+        position: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let raw_name = self.listing.entries[self.rows[position] as usize]
             .raw_name
             .clone();
@@ -84,7 +94,14 @@ impl Pane {
             self.submit_rename(cx);
             self.rename = None;
         }
-        self.scroll_to_cursor();
+        if let Some(position) = self
+            .rows
+            .iter()
+            .position(|&entry| self.listing.entries[entry as usize].raw_name == raw_name)
+        {
+            self.scroll
+                .scroll_to_item(position, ScrollStrategy::Nearest);
+        }
 
         let input = cx.new(|cx| InputState::new(window, cx));
         input.update(cx, |input, cx| {
