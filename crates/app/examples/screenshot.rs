@@ -8,6 +8,7 @@
 //!   --select N       select N rows starting at the second row
 //!   --filter TEXT    type TEXT into the filter
 //!   --split          open a second panel
+//!   --rename         start renaming the cursor row (the second row when nothing is selected)
 
 use file_explorer::Workspace;
 use gpui_kit::component::{Theme, ThemeMode};
@@ -25,11 +26,12 @@ struct Options {
     select: usize,
     filter: Option<String>,
     split: bool,
+    rename: bool,
 }
 
 fn parse_options() -> Options {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: screenshot <dir> <out.png> [--size WxH] [--scale F] [--light] [--select N] [--filter TEXT] [--split]";
+    let usage = "usage: screenshot <dir> <out.png> [--size WxH] [--scale F] [--light] [--select N] [--filter TEXT] [--split] [--rename]";
     let dir = PathBuf::from(args.next().expect(usage));
     let out = PathBuf::from(args.next().expect(usage));
     let mut options = Options {
@@ -42,6 +44,7 @@ fn parse_options() -> Options {
         select: 0,
         filter: None,
         split: false,
+        rename: false,
     };
     while let Some(flag) = args.next() {
         let mut value = || args.next().expect(usage);
@@ -57,6 +60,7 @@ fn parse_options() -> Options {
             "--select" => options.select = value().parse().expect(usage),
             "--filter" => options.filter = Some(value()),
             "--split" => options.split = true,
+            "--rename" => options.rename = true,
             _ => panic!("{usage}"),
         }
     }
@@ -110,6 +114,21 @@ fn main() -> anyhow::Result<()> {
         });
     });
     cx.run_until_parked();
+
+    if options.rename {
+        cx.update_window(window.into(), |_, window, cx| {
+            // The caret and selection paint only in an active window.
+            window.activate_window();
+            let pane = workspace.read(cx).active_pane(cx);
+            pane.update(cx, |pane, cx| {
+                if pane.selection().cursor().is_none() {
+                    pane.move_cursor_to(1, false, cx);
+                }
+                pane.start_rename(window, cx);
+            });
+        })?;
+        cx.run_until_parked();
+    }
 
     let image = cx.capture_screenshot(window.into())?;
     image.save(&options.out)?;

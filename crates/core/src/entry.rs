@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::time::SystemTime;
 
 /// What a directory entry is, as reported by the directory read itself (no `stat`).
@@ -73,11 +74,33 @@ impl Entry {
         let (stem, extension) = self.name.rsplit_once('.')?;
         (!stem.is_empty() && !extension.is_empty()).then_some(extension)
     }
+
+    /// Byte range of `name` to preselect when renaming: the stem when there is an
+    /// extension, so typing keeps it, and the whole name otherwise.
+    pub fn rename_selection(&self) -> Range<usize> {
+        match self.extension() {
+            Some(extension) => 0..self.name.len() - extension.len() - 1,
+            None => 0..self.name.len(),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rename_selection_keeps_the_extension_of_files_only() {
+        let file = |name| Entry::new(name, EntryKind::File);
+        assert_eq!(file("notes.txt").rename_selection(), 0..5);
+        assert_eq!(file("archive.tar.gz").rename_selection(), 0..11);
+        assert_eq!(file("Makefile").rename_selection(), 0..8);
+        assert_eq!(file(".bashrc").rename_selection(), 0..7);
+        assert_eq!(file("trailing.").rename_selection(), 0..9);
+        assert_eq!(file("räksmörgås.md").rename_selection(), 0..13);
+        let folder = Entry::new("photos.2024", EntryKind::Directory);
+        assert_eq!(folder.rename_selection(), 0..11);
+    }
 
     #[test]
     fn carry_metadata_fills_by_name_only() {

@@ -204,6 +204,10 @@ impl Panel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Only the list itself; an editor inside it (inline rename) keeps its keys.
+        if !self.active_pane().read(cx).focus.is_focused(window) {
+            return;
+        }
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
         if modifiers.control || modifiers.alt || modifiers.platform {
@@ -231,10 +235,10 @@ impl Panel {
         self.focus_list(window, cx);
     }
 
-    fn new_folder(&mut self, _: &NewFolder, _window: &mut Window, cx: &mut Context<Self>) {
+    fn new_folder(&mut self, _: &NewFolder, window: &mut Window, cx: &mut Context<Self>) {
         let task = self
             .active_pane()
-            .update(cx, |pane, cx| pane.new_folder(cx));
+            .update(cx, |pane, cx| pane.new_folder(window, cx));
         cx.spawn(async move |this, cx| {
             if let Err(error) = task.await {
                 this.update(cx, |panel, cx| {
@@ -576,6 +580,9 @@ impl Panel {
             }))
             .on_action(cx.listener(|this, _: &OpenSelected, _, cx| {
                 this.with_pane(cx, |p, cx| p.open_cursor(cx))
+            }))
+            .on_action(cx.listener(|this, _: &Rename, window, cx| {
+                this.with_pane(cx, |p, cx| p.start_rename(window, cx))
             }))
             .on_action(cx.listener(|this, _: &CopyPath, _, cx| {
                 let paths = this.active_pane().read(cx).selected_paths();
