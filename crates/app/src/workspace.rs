@@ -132,8 +132,9 @@ impl Workspace {
 
     fn file_operation(&self, command: &FileCommand, cx: &mut Context<Self>) {
         match command {
-            FileCommand::Capture(mode, paths) => self.clipboard.update(cx, |clipboard, _| {
+            FileCommand::Capture(mode, paths) => self.clipboard.update(cx, |clipboard, cx| {
                 clipboard.capture(*mode, paths.clone());
+                cx.notify();
             }),
             FileCommand::Paste(dir) => self.file_ops.update(cx, |queue, cx| {
                 queue.paste(dir.clone(), cx);
@@ -156,6 +157,7 @@ impl Workspace {
         event: &Finished,
         cx: &mut Context<Self>,
     ) {
+        self.clipboard.update(cx, |_, cx| cx.notify());
         let affected: Vec<_> = self
             .panels
             .iter()
@@ -172,7 +174,7 @@ impl Workspace {
 
     fn add_panel(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.recent.visit(&dir);
-        let panel = cx.new(|cx| Panel::new(dir, window, cx));
+        let panel = cx.new(|cx| Panel::with_clipboard(dir, self.clipboard.clone(), window, cx));
         let focus = panel.read(cx).focus_handle().clone();
         let panel_events =
             cx.subscribe_in(
@@ -185,6 +187,7 @@ impl Workspace {
                         cx.notify();
                     }
                     PanelEvent::FileOperation(command) => this.file_operation(command, cx),
+                    PanelEvent::DropTransfer(request) => this.enqueue(request.clone(), cx),
                 },
             );
         let focused = cx.on_focus_in(&focus, window, {
