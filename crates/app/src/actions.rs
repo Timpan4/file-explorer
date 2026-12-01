@@ -1,4 +1,4 @@
-use gpui_kit::{App, KeyBinding, actions};
+use gpui_kit::{Action, App, KeyBinding, actions};
 
 /// Key context of a focused file list.
 pub const FILE_LIST: &str = "FileList";
@@ -6,6 +6,11 @@ pub const FILE_LIST: &str = "FileList";
 pub const WORKSPACE: &str = "Workspace";
 /// Key context of one panel (tabs, toolbar, list, bottom bar).
 pub const PANEL: &str = "Panel";
+/// Where list bindings apply. A text input inside the list (inline rename) passes
+/// on keys it does not use, such as Enter, Escape, and Backspace at the start;
+/// `!Input` checks the whole focus path, so list commands stay off while one is
+/// focused.
+const LIST: &str = "FileList && !Input";
 
 actions!(
     file_list,
@@ -44,49 +49,74 @@ actions!(
         PreviousTab,
         FocusAddress,
         FocusFilter,
+        FocusList,
+        OpenCommandPalette,
+        GoToFolder,
         ToggleSplit,
         FocusOtherPanel,
     ]
 );
 
-pub fn bind_keys(cx: &mut App) {
-    // A text input inside the list (inline rename) propagates keys it does not use,
-    // such as Enter, Escape, and Backspace at the start; `!Input` checks the whole
-    // focus path, so list commands stay off while one is focused.
-    let list = Some("FileList && !Input");
-    let workspace = Some(WORKSPACE);
-    cx.bind_keys([
-        KeyBinding::new("up", SelectPrevious, list),
-        KeyBinding::new("down", SelectNext, list),
-        KeyBinding::new("shift-up", ExtendPrevious, list),
-        KeyBinding::new("shift-down", ExtendNext, list),
-        KeyBinding::new("pageup", SelectPageUp, list),
-        KeyBinding::new("pagedown", SelectPageDown, list),
-        KeyBinding::new("home", SelectFirst, list),
-        KeyBinding::new("end", SelectLast, list),
-        KeyBinding::new("shift-home", ExtendFirst, list),
-        KeyBinding::new("shift-end", ExtendLast, list),
-        KeyBinding::new("ctrl-a", SelectAll, list),
-        KeyBinding::new("escape", ClearSelection, list),
-        KeyBinding::new("enter", OpenSelected, list),
-        KeyBinding::new("f2", Rename, list),
-        KeyBinding::new("delete", TrashSelected, list),
-        KeyBinding::new("ctrl-shift-c", CopyPath, list),
-        KeyBinding::new("backspace", GoUp, list),
-        KeyBinding::new("tab", FocusOtherPanel, list),
-        KeyBinding::new("alt-left", GoBack, workspace),
-        KeyBinding::new("alt-right", GoForward, workspace),
-        KeyBinding::new("alt-up", GoUp, workspace),
-        KeyBinding::new("f5", Refresh, workspace),
-        KeyBinding::new("ctrl-r", Refresh, workspace),
-        KeyBinding::new("ctrl-h", ToggleHidden, workspace),
-        KeyBinding::new("ctrl-shift-n", NewFolder, workspace),
-        KeyBinding::new("ctrl-t", NewTab, workspace),
-        KeyBinding::new("ctrl-w", CloseTab, workspace),
-        KeyBinding::new("ctrl-tab", NextTab, workspace),
-        KeyBinding::new("ctrl-shift-tab", PreviousTab, workspace),
-        KeyBinding::new("ctrl-l", FocusAddress, workspace),
-        KeyBinding::new("ctrl-f", FocusFilter, workspace),
-        KeyBinding::new("ctrl-\\", ToggleSplit, workspace),
-    ]);
+/// One user-facing command: what the palette shows and the keys that run it.
+pub struct CommandSpec {
+    pub name: &'static str,
+    /// `(key context, keystroke)` pairs, in display order.
+    pub keys: &'static [(&'static str, &'static str)],
+    pub action: fn() -> Box<dyn Action>,
+}
+
+/// Declares every command once. Generates [`COMMANDS`] for the palette and
+/// [`bind_keys`] for the keymap, so a new action is added in one place.
+macro_rules! commands {
+    ($($name:literal => $action:ident [$($context:ident: $key:literal),* $(,)?]),* $(,)?) => {
+        pub const COMMANDS: &[CommandSpec] = &[
+            $(CommandSpec {
+                name: $name,
+                keys: &[$(($context, $key)),*],
+                action: || Box::new($action),
+            }),*
+        ];
+
+        pub fn bind_keys(cx: &mut App) {
+            cx.bind_keys([
+                $($(KeyBinding::new($key, $action, Some($context)),)*)*
+            ]);
+        }
+    };
+}
+
+commands! {
+    "Command palette" => OpenCommandPalette [WORKSPACE: "ctrl-shift-p"],
+    "Go to folder" => GoToFolder [WORKSPACE: "ctrl-p", WORKSPACE: "ctrl-g"],
+    "Open" => OpenSelected [LIST: "enter"],
+    "Go back" => GoBack [WORKSPACE: "alt-left"],
+    "Go forward" => GoForward [WORKSPACE: "alt-right"],
+    "Go up" => GoUp [WORKSPACE: "alt-up", LIST: "backspace"],
+    "Refresh" => Refresh [WORKSPACE: "f5", WORKSPACE: "ctrl-r"],
+    "Toggle hidden files" => ToggleHidden [WORKSPACE: "ctrl-h"],
+    "New folder" => NewFolder [WORKSPACE: "ctrl-shift-n"],
+    "Rename" => Rename [LIST: "f2"],
+    "Move to trash" => TrashSelected [LIST: "delete"],
+    "Copy path" => CopyPath [LIST: "ctrl-shift-c"],
+    "Toggle split view" => ToggleSplit [WORKSPACE: "ctrl-\\"],
+    "Focus other panel" => FocusOtherPanel [LIST: "tab"],
+    "New tab" => NewTab [WORKSPACE: "ctrl-t"],
+    "Close tab" => CloseTab [WORKSPACE: "ctrl-w"],
+    "Next tab" => NextTab [WORKSPACE: "ctrl-tab"],
+    "Previous tab" => PreviousTab [WORKSPACE: "ctrl-shift-tab"],
+    "Focus address bar" => FocusAddress [WORKSPACE: "ctrl-l"],
+    "Focus filter" => FocusFilter [WORKSPACE: "ctrl-f"],
+    "Focus file list" => FocusList [],
+    "Select all" => SelectAll [LIST: "ctrl-a"],
+    "Clear selection" => ClearSelection [LIST: "escape"],
+    "Select previous" => SelectPrevious [LIST: "up"],
+    "Select next" => SelectNext [LIST: "down"],
+    "Extend selection up" => ExtendPrevious [LIST: "shift-up"],
+    "Extend selection down" => ExtendNext [LIST: "shift-down"],
+    "Page up" => SelectPageUp [LIST: "pageup"],
+    "Page down" => SelectPageDown [LIST: "pagedown"],
+    "Select first" => SelectFirst [LIST: "home"],
+    "Select last" => SelectLast [LIST: "end"],
+    "Extend selection to first" => ExtendFirst [LIST: "shift-home"],
+    "Extend selection to last" => ExtendLast [LIST: "shift-end"],
 }

@@ -4,6 +4,9 @@
 pub mod actions;
 mod file_list;
 mod format;
+mod goto;
+mod overlay;
+mod palette;
 pub mod pane;
 mod panel;
 pub mod workspace;

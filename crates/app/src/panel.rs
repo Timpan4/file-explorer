@@ -22,6 +22,8 @@ pub const BAR_HEIGHT: f32 = 36.0;
 pub enum PanelEvent {
     /// The panel's last tab was closed.
     Closed,
+    /// One of the panel's tabs arrived at a folder.
+    Visited(PathBuf),
 }
 
 struct Tab {
@@ -123,6 +125,7 @@ impl Panel {
         match event {
             PaneEvent::Navigated => {
                 self.error = None;
+                cx.emit(PanelEvent::Visited(pane.read(cx).dir().to_path_buf()));
                 if pane == self.active_pane() {
                     self.editing_address = false;
                     self.sync_filter(window, cx);

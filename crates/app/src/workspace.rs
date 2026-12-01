@@ -2,17 +2,20 @@
 //! actions (split, switch panel) live here; everything about a folder view lives in
 //! `Panel` and `Pane`.
 
+mod overlays;
+
 use crate::actions::*;
 use crate::file_list::ROW_HEIGHT;
 use crate::format;
 use crate::pane::Pane;
 use crate::panel::{BAR_HEIGHT, Panel, PanelEvent};
+use file_explorer_core::RecentFolders;
 use file_explorer_fs::{Place, PlaceKind, Usage, places, usage};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
-    prelude::FluentBuilder as _, px, relative,
+    Action, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    div, prelude::FluentBuilder as _, px, relative,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -31,6 +34,9 @@ pub struct Workspace {
     places: Vec<Place>,
     /// Capacity of each device place, filled in by a background read.
     usage: HashMap<PathBuf, Usage>,
+    /// Folders visited this session in any panel, for GoTo.
+    recent: RecentFolders,
+    overlay: Option<overlays::Overlay>,
 }
 
 fn is_device(place: &Place) -> bool {
@@ -44,6 +50,8 @@ impl Workspace {
             active: 0,
             places: places(),
             usage: HashMap::new(),
+            recent: RecentFolders::default(),
+            overlay: None,
         };
         workspace.add_panel(start, window, cx);
         workspace.read_usage(cx);
@@ -84,6 +92,7 @@ impl Workspace {
     }
 
     fn add_panel(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.recent.visit(&dir);
         let panel = cx.new(|cx| Panel::new(dir, window, cx));
         let focus = panel.read(cx).focus_handle().clone();
         let closed = cx.subscribe_in(
@@ -91,6 +100,7 @@ impl Workspace {
             window,
             |this, panel, event, window, cx| match event {
                 PanelEvent::Closed => this.close_panel(panel, window, cx),
+                PanelEvent::Visited(dir) => this.recent.visit(dir),
             },
         );
         let focused = cx.on_focus_in(&focus, window, {
@@ -124,9 +134,34 @@ impl Workspace {
     }
 
     fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_list(window, cx);
+        cx.notify();
+    }
+
+    /// Panel actions pressed while focus sits outside every panel (in an overlay)
+    /// run in the active panel, as if pressed in its list.
+    fn forward_to_panel<A: Action>(
+        &mut self,
+        action: &A,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let panel_focused = self.panels.iter().any(|slot| {
+            slot.panel
+                .read(cx)
+                .focus_handle()
+                .contains_focused(window, cx)
+        });
+        if panel_focused {
+            return;
+        }
+        self.focus_list(window, cx);
+        window.dispatch_action(action.boxed_clone(), cx);
+    }
+
+    fn focus_list(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.active_panel()
             .update(cx, |panel, cx| panel.focus_list(window, cx));
-        cx.notify();
     }
 
     /// One panel splits into two showing the same folder; two collapse into the
@@ -278,11 +313,31 @@ impl Render for Workspace {
             .id("workspace")
             .key_context(WORKSPACE)
             .flex()
+            .relative()
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
             .on_action(cx.listener(Self::toggle_split))
             .on_action(cx.listener(Self::focus_other_panel))
+            .on_action(cx.listener(|this, _: &FocusList, window, cx| this.focus_list(window, cx)))
+            .on_action(cx.listener(Self::forward_to_panel::<GoBack>))
+            .on_action(cx.listener(Self::forward_to_panel::<GoForward>))
+            .on_action(cx.listener(Self::forward_to_panel::<GoUp>))
+            .on_action(cx.listener(Self::forward_to_panel::<Refresh>))
+            .on_action(cx.listener(Self::forward_to_panel::<ToggleHidden>))
+            .on_action(cx.listener(Self::forward_to_panel::<NewFolder>))
+            .on_action(cx.listener(Self::forward_to_panel::<NewTab>))
+            .on_action(cx.listener(Self::forward_to_panel::<CloseTab>))
+            .on_action(cx.listener(Self::forward_to_panel::<NextTab>))
+            .on_action(cx.listener(Self::forward_to_panel::<PreviousTab>))
+            .on_action(cx.listener(Self::forward_to_panel::<FocusAddress>))
+            .on_action(cx.listener(Self::forward_to_panel::<FocusFilter>))
+            .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
+                this.toggle_palette("", window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &GoToFolder, window, cx| this.toggle_goto("", window, cx)),
+            )
             .child(self.render_sidebar(cx))
             .children(self.panels.iter().enumerate().map(|(index, slot)| {
                 div()
@@ -300,6 +355,7 @@ impl Render for Workspace {
                     })
                     .child(slot.panel.clone())
             }))
+            .children(self.overlay.as_ref().map(|overlay| overlay.view.clone()))
     }
 }
 
