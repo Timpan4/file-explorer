@@ -1,0 +1,112 @@
+//! Renders the workspace offscreen and writes a PNG, so the UI can be reviewed without
+//! capturing the desktop.
+//!
+//! cargo run -p file-explorer --example screenshot -- <dir> <out.png> [options]
+//!   --size WxH       window size in logical pixels (default 960x720)
+//!   --scale F        device scale factor (default 1)
+//!   --light          light theme (default dark)
+//!   --select N       select N rows starting at the second row
+//!   --filter TEXT    type TEXT into the filter
+
+use file_explorer::Workspace;
+use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::{AppContext as _, HeadlessAppContext, base::Root, px, size};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+struct Options {
+    dir: PathBuf,
+    out: PathBuf,
+    width: f32,
+    height: f32,
+    scale: f32,
+    mode: ThemeMode,
+    select: usize,
+    filter: Option<String>,
+}
+
+fn parse_options() -> Options {
+    let mut args = std::env::args().skip(1);
+    let usage = "usage: screenshot <dir> <out.png> [--size WxH] [--scale F] [--light] [--select N] [--filter TEXT]";
+    let dir = PathBuf::from(args.next().expect(usage));
+    let out = PathBuf::from(args.next().expect(usage));
+    let mut options = Options {
+        dir,
+        out,
+        width: 960.0,
+        height: 720.0,
+        scale: 1.0,
+        mode: ThemeMode::Dark,
+        select: 0,
+        filter: None,
+    };
+    while let Some(flag) = args.next() {
+        let mut value = || args.next().expect(usage);
+        match flag.as_str() {
+            "--size" => {
+                let size = value();
+                let (width, height) = size.split_once('x').expect(usage);
+                options.width = width.parse().expect(usage);
+                options.height = height.parse().expect(usage);
+            }
+            "--scale" => options.scale = value().parse().expect(usage),
+            "--light" => options.mode = ThemeMode::Light,
+            "--select" => options.select = value().parse().expect(usage),
+            "--filter" => options.filter = Some(value()),
+            _ => panic!("{usage}"),
+        }
+    }
+    options
+}
+
+fn main() -> anyhow::Result<()> {
+    let options = parse_options();
+    let text_system = gpui_kit::platform::current_platform(true).text_system();
+    let mut cx = HeadlessAppContext::with_platform(
+        text_system,
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+
+    cx.update(|cx| {
+        file_explorer::init(cx);
+        Theme::change(options.mode, None, cx);
+    });
+
+    let dir = options.dir.canonicalize()?;
+    let mut workspace = None;
+    let window = cx.open_window(size(px(options.width), px(options.height)), |window, cx| {
+        let view = cx.new(|cx| Workspace::new(dir, window, cx));
+        workspace = Some(view.clone());
+        cx.new(|cx| Root::new(view, window, cx))
+    })?;
+    let workspace = workspace.expect("window built the workspace");
+    if options.scale != 1.0 {
+        cx.simulate_window_scale_factor_change(window.into(), options.scale);
+    }
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        let pane = workspace.read(cx).active_pane().clone();
+        pane.update(cx, |pane, cx| {
+            if let Some(filter) = &options.filter {
+                pane.set_filter(filter, cx);
+            }
+            if options.select > 0 {
+                pane.move_cursor_to(1, false, cx);
+                pane.move_cursor(options.select as isize - 1, true, cx);
+            }
+        });
+    });
+    cx.run_until_parked();
+
+    let image = cx.capture_screenshot(window.into())?;
+    image.save(&options.out)?;
+    println!(
+        "wrote {} ({}x{})",
+        options.out.display(),
+        image.width(),
+        image.height()
+    );
+    Ok(())
+}

@@ -1,0 +1,14 @@
+[package]
+name = "file-explorer-fs"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Filesystem IO for the explorer: listing, metadata, places, and file operations."
+
+[dependencies]
+file-explorer-core.workspace = true
+trash = "5.4.0"
+
+[dev-dependencies]
+tempfile = "3"

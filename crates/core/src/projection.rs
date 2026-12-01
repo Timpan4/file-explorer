@@ -1,0 +1,178 @@
+use crate::{Entry, natural_cmp};
+use std::cmp::Ordering;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortField {
+    #[default]
+    Name,
+    Type,
+    Modified,
+    Size,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortDirection {
+    #[default]
+    Ascending,
+    Descending,
+}
+
+impl SortDirection {
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Ascending => Self::Descending,
+            Self::Descending => Self::Ascending,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SortSpec {
+    pub field: SortField,
+    pub direction: SortDirection,
+}
+
+impl SortSpec {
+    /// Clicking the active column flips direction; another column starts ascending.
+    pub fn clicked(self, field: SortField) -> Self {
+        if self.field == field {
+            Self {
+                field,
+                direction: self.direction.toggled(),
+            }
+        } else {
+            Self {
+                field,
+                direction: SortDirection::Ascending,
+            }
+        }
+    }
+}
+
+/// Computes the visible rows: indices into `entries`, filtered and sorted.
+///
+/// Folders always group first regardless of direction. The filter is a
+/// case-insensitive substring match on the name; an empty filter keeps everything.
+pub fn project(entries: &[Entry], filter: &str, show_hidden: bool, sort: SortSpec) -> Vec<u32> {
+    let needle = filter.trim().to_lowercase();
+    let mut rows: Vec<u32> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| show_hidden || !entry.hidden)
+        .filter(|(_, entry)| needle.is_empty() || entry.name.to_lowercase().contains(&needle))
+        .map(|(index, _)| index as u32)
+        .collect();
+
+    rows.sort_by(|&left, &right| compare(&entries[left as usize], &entries[right as usize], sort));
+    rows
+}
+
+fn compare(left: &Entry, right: &Entry, sort: SortSpec) -> Ordering {
+    let folders_first = right.kind.is_navigable().cmp(&left.kind.is_navigable());
+    if folders_first != Ordering::Equal {
+        return folders_first;
+    }
+
+    let by_field = match sort.field {
+        SortField::Name => Ordering::Equal,
+        SortField::Type => left
+            .extension()
+            .map(str::to_lowercase)
+            .cmp(&right.extension().map(str::to_lowercase)),
+        SortField::Modified => modified(left).cmp(&modified(right)),
+        SortField::Size => size(left).cmp(&size(right)),
+    };
+    let ordering = by_field.then_with(|| natural_cmp(&left.name, &right.name));
+
+    match sort.direction {
+        SortDirection::Ascending => ordering,
+        SortDirection::Descending => ordering.reverse(),
+    }
+}
+
+fn modified(entry: &Entry) -> Option<std::time::SystemTime> {
+    entry.metadata.and_then(|metadata| metadata.modified)
+}
+
+fn size(entry: &Entry) -> Option<u64> {
+    // Folder sizes are not computed; keep them out of size ordering among themselves.
+    entry
+        .metadata
+        .filter(|_| !entry.kind.is_navigable())
+        .map(|metadata| metadata.size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{EntryKind, Metadata};
+
+    fn names(entries: &[Entry], rows: &[u32]) -> Vec<String> {
+        rows.iter()
+            .map(|&row| entries[row as usize].name.clone())
+            .collect()
+    }
+
+    fn file(name: &str, size: u64) -> Entry {
+        Entry::new(name, EntryKind::File).with_metadata(Metadata {
+            size,
+            modified: None,
+        })
+    }
+
+    #[test]
+    fn folders_group_first_in_both_directions() {
+        let entries = vec![
+            file("b.txt", 1),
+            Entry::new("Zoo", EntryKind::Directory),
+            file("a.txt", 2),
+            Entry::new("link", EntryKind::SymlinkToDirectory),
+        ];
+        let ascending = project(&entries, "", false, SortSpec::default());
+        assert_eq!(
+            names(&entries, &ascending),
+            ["link", "Zoo", "a.txt", "b.txt"]
+        );
+
+        let descending = SortSpec::default().clicked(SortField::Name);
+        let rows = project(&entries, "", false, descending);
+        assert_eq!(names(&entries, &rows), ["Zoo", "link", "b.txt", "a.txt"]);
+    }
+
+    #[test]
+    fn filter_matches_name_case_insensitively_and_hides_dotfiles() {
+        let entries = vec![
+            file("Report.PDF", 1),
+            file(".hidden-report", 1),
+            file("notes", 1),
+        ];
+        let rows = project(&entries, " report ", false, SortSpec::default());
+        assert_eq!(names(&entries, &rows), ["Report.PDF"]);
+
+        let rows = project(&entries, "report", true, SortSpec::default());
+        assert_eq!(names(&entries, &rows), [".hidden-report", "Report.PDF"]);
+    }
+
+    #[test]
+    fn size_sort_breaks_ties_by_name() {
+        let entries = vec![file("b", 5), file("a", 5), file("c", 1)];
+        let sort = SortSpec {
+            field: SortField::Size,
+            direction: SortDirection::Ascending,
+        };
+        let rows = project(&entries, "", false, sort);
+        assert_eq!(names(&entries, &rows), ["c", "a", "b"]);
+    }
+
+    #[test]
+    fn clicking_active_column_toggles_direction() {
+        let spec = SortSpec::default();
+        assert_eq!(
+            spec.clicked(SortField::Name).direction,
+            SortDirection::Descending
+        );
+        let by_size = spec.clicked(SortField::Size);
+        assert_eq!(by_size.field, SortField::Size);
+        assert_eq!(by_size.direction, SortDirection::Ascending);
+    }
+}

@@ -1,0 +1,43 @@
+//! Filesystem IO for the explorer. Every function here blocks; callers run them on a
+//! background executor and pass a cancel flag for work that can race navigation.
+
+mod listing;
+mod ops;
+mod places;
+
+pub use listing::{list_directory, read_metadata};
+pub use ops::{create_folder, rename, trash};
+pub use places::{Place, PlaceKind, home_dir, places};
+
+/// Set by the owner when a newer request supersedes this one.
+pub type CancelFlag = std::sync::atomic::AtomicBool;
+
+#[derive(Debug)]
+pub enum FsError {
+    Cancelled,
+    Io(std::io::Error),
+    /// The user supplied a name the filesystem would reject or misinterpret.
+    InvalidName(&'static str),
+    AlreadyExists(String),
+    Trash(String),
+}
+
+impl std::fmt::Display for FsError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => formatter.write_str("cancelled"),
+            Self::Io(error) => write!(formatter, "{error}"),
+            Self::InvalidName(reason) => formatter.write_str(reason),
+            Self::AlreadyExists(name) => write!(formatter, "\"{name}\" already exists"),
+            Self::Trash(message) => write!(formatter, "could not move to trash: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for FsError {}
+
+impl From<std::io::Error> for FsError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}

@@ -1,0 +1,16 @@
+//! The GPUI explorer. `main.rs` opens the window; the screenshot example renders the
+//! same workspace headlessly.
+
+pub mod actions;
+mod file_list;
+mod format;
+pub mod pane;
+pub mod workspace;
+
+pub use workspace::Workspace;
+
+/// Registers framework state and key bindings. Call once before opening a window.
+pub fn init(cx: &mut gpui_kit::App) {
+    gpui_kit::init(cx);
+    actions::bind_keys(cx);
+}

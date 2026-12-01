@@ -1,5 +1,14 @@
-pub mod explorer;
-mod ipc;
+//! Pure explorer model. No IO lives here: `file-explorer-fs` produces entries and
+//! the GPUI app renders the view this crate computes.
 
-pub use explorer::{jobs, projection};
-pub use ipc::directory;
+mod entry;
+mod history;
+mod natural;
+mod projection;
+mod selection;
+
+pub use entry::{Entry, EntryKind, Metadata};
+pub use history::History;
+pub use natural::natural_cmp;
+pub use projection::{SortDirection, SortField, SortSpec, project};
+pub use selection::Selection;

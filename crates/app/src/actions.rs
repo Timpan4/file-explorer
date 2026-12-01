@@ -1,0 +1,82 @@
+use gpui_kit::{App, KeyBinding, actions};
+
+/// Key context of a focused file list.
+pub const FILE_LIST: &str = "FileList";
+/// Key context of the whole window; bindings here work from any focused element.
+pub const WORKSPACE: &str = "Workspace";
+
+actions!(
+    file_list,
+    [
+        SelectPrevious,
+        SelectNext,
+        ExtendPrevious,
+        ExtendNext,
+        SelectPageUp,
+        SelectPageDown,
+        SelectFirst,
+        SelectLast,
+        ExtendFirst,
+        ExtendLast,
+        SelectAll,
+        ClearSelection,
+        OpenSelected,
+        Rename,
+        TrashSelected,
+    ]
+);
+
+actions!(
+    workspace,
+    [
+        GoBack,
+        GoForward,
+        GoUp,
+        Refresh,
+        ToggleHidden,
+        NewFolder,
+        NewTab,
+        CloseTab,
+        NextTab,
+        PreviousTab,
+        FocusAddress,
+        FocusFilter,
+        FocusList,
+    ]
+);
+
+pub fn bind_keys(cx: &mut App) {
+    let list = Some(FILE_LIST);
+    let workspace = Some(WORKSPACE);
+    cx.bind_keys([
+        KeyBinding::new("up", SelectPrevious, list),
+        KeyBinding::new("down", SelectNext, list),
+        KeyBinding::new("shift-up", ExtendPrevious, list),
+        KeyBinding::new("shift-down", ExtendNext, list),
+        KeyBinding::new("pageup", SelectPageUp, list),
+        KeyBinding::new("pagedown", SelectPageDown, list),
+        KeyBinding::new("home", SelectFirst, list),
+        KeyBinding::new("end", SelectLast, list),
+        KeyBinding::new("shift-home", ExtendFirst, list),
+        KeyBinding::new("shift-end", ExtendLast, list),
+        KeyBinding::new("ctrl-a", SelectAll, list),
+        KeyBinding::new("escape", ClearSelection, list),
+        KeyBinding::new("enter", OpenSelected, list),
+        KeyBinding::new("f2", Rename, list),
+        KeyBinding::new("delete", TrashSelected, list),
+        KeyBinding::new("backspace", GoUp, list),
+        KeyBinding::new("alt-left", GoBack, workspace),
+        KeyBinding::new("alt-right", GoForward, workspace),
+        KeyBinding::new("alt-up", GoUp, workspace),
+        KeyBinding::new("f5", Refresh, workspace),
+        KeyBinding::new("ctrl-r", Refresh, workspace),
+        KeyBinding::new("ctrl-h", ToggleHidden, workspace),
+        KeyBinding::new("ctrl-shift-n", NewFolder, workspace),
+        KeyBinding::new("ctrl-t", NewTab, workspace),
+        KeyBinding::new("ctrl-w", CloseTab, workspace),
+        KeyBinding::new("ctrl-tab", NextTab, workspace),
+        KeyBinding::new("ctrl-shift-tab", PreviousTab, workspace),
+        KeyBinding::new("ctrl-l", FocusAddress, workspace),
+        KeyBinding::new("ctrl-f", FocusFilter, workspace),
+    ]);
+}

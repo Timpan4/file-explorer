@@ -1,0 +1,25 @@
+[package]
+name = "file-explorer"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Keyboard-first file explorer for Linux, built on GPUI."
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "file-explorer"
+path = "src/main.rs"
+
+[dependencies]
+file-explorer-core.workspace = true
+file-explorer-fs.workspace = true
+gpui-kit.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+tempfile = "3"
+anyhow = "1"
