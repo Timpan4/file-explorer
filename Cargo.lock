@@ -1849,6 +1849,8 @@ dependencies = [
  "notify",
  "ron",
  "rustix",
+ "serde",
+ "serde_json",
  "tempfile",
  "trash",
 ]

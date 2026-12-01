@@ -10,6 +10,7 @@ mod natural;
 mod projection;
 pub mod search;
 mod selection;
+pub mod state;
 pub mod view_mode;
 
 pub use entry::{Entry, EntryKind, Metadata};
@@ -26,4 +27,8 @@ pub use natural::natural_cmp;
 pub use projection::{SortDirection, SortField, SortSpec, View, project};
 pub use search::{SearchCandidate, SearchHit, SearchQuery, rank_hits};
 pub use selection::Selection;
+pub use state::{
+    Bookmark, PanelSnapshot, SavedViewMode, SessionSnapshot, TabSnapshot, add_bookmark,
+    move_bookmark, remove_bookmark,
+};
 pub use view_mode::{GridDensity, GridDirection, ViewMode, grid_columns, grid_move};
