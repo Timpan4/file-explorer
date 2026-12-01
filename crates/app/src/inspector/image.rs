@@ -1,8 +1,187 @@
-//! Adapts decoded preview pixels into a GPUI image.
+//! Image previews, from decoded pixels to the fitted and zoomed views.
 
-use gpui_kit::RenderImage;
+use super::{Inspector, WIDTH};
+use gpui_kit::component::button::Button;
+use gpui_kit::component::label::Label;
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _};
+use gpui_kit::{
+    Context, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, RenderImage,
+    SharedString, Styled as _, StyledImage as _, div, img, px,
+};
 use image::{Frame, ImageBuffer};
 use std::sync::Arc;
+
+// Keep the image's existing 8 px inset. The dock has a 1 px left border.
+const INSET: f32 = 8.0;
+const PREVIEW_WIDTH: f32 = WIDTH - 1.0 - 2.0 * INSET;
+
+// Wave 6B's manual zoom levels are 100%, 150%, and 200%. Fit is a separate
+// mode below the first manual step.
+const ACTUAL_SIZE: u16 = 100;
+const MAX_ZOOM: u16 = 200;
+const ZOOM_STEP: u16 = 50;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Zoom {
+    Fit,
+    Percent(u16),
+}
+
+impl Zoom {
+    fn increase(self) -> Self {
+        match self {
+            Self::Fit => Self::Percent(ACTUAL_SIZE),
+            Self::Percent(percent) => Self::Percent((percent + ZOOM_STEP).min(MAX_ZOOM)),
+        }
+    }
+
+    fn decrease(self) -> Self {
+        match self {
+            Self::Fit | Self::Percent(ACTUAL_SIZE) => Self::Fit,
+            Self::Percent(percent) => Self::Percent(percent - ZOOM_STEP),
+        }
+    }
+
+    fn label(self) -> SharedString {
+        match self {
+            Self::Fit => "Fit".into(),
+            Self::Percent(percent) => format!("{percent}%").into(),
+        }
+    }
+}
+
+impl Inspector {
+    pub(super) fn render_image_preview(
+        &self,
+        image: &Arc<RenderImage>,
+        width: u32,
+        height: u32,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let zoom = self.image_zoom;
+        // The dock's inner width also caps the height, giving portraits a square
+        // viewport at most. A short window can shrink the viewport further.
+        let aspect_ratio = width as f32 / height as f32;
+        let frame_height = (PREVIEW_WIDTH / aspect_ratio).min(PREVIEW_WIDTH);
+        let picture = img(image.clone())
+            .debug_selector(|| "inspector-image".into())
+            .object_fit(ObjectFit::Contain);
+        let picture = match zoom {
+            Zoom::Fit => div()
+                .size_full()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .h_full()
+                        .max_w_full()
+                        .aspect_ratio(aspect_ratio)
+                        .child(picture.size_full()),
+                )
+                .into_any_element(),
+            Zoom::Percent(percent) => {
+                let scale = f32::from(percent) / f32::from(ACTUAL_SIZE);
+                div()
+                    .size_full()
+                    .flex()
+                    // Stretching the scroll content to the viewport would hide
+                    // the image's vertical overflow from the scroll area.
+                    .self_start()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        picture
+                            .flex_none()
+                            .w(px(width as f32 * scale))
+                            .h(px(height as f32 * scale)),
+                    )
+                    .overflow_scrollbar()
+                    .id(("inspector-image-scroll", image.id.0))
+                    .into_any_element()
+            }
+        };
+        div()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .px(px(INSET))
+            .pb(px(INSET))
+            .child(self.render_zoom_controls(cx))
+            .child(
+                div()
+                    .debug_selector(|| "inspector-image-frame".into())
+                    .w_full()
+                    .h(px(frame_height))
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(picture),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "inspector-image-caption".into())
+                    .flex_none()
+                    .pt_1()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("{width} × {height}")),
+            )
+    }
+
+    fn render_zoom_controls(&self, cx: &Context<Self>) -> impl IntoElement {
+        let zoom = self.image_zoom;
+        let fit = zoom == Zoom::Fit;
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_end()
+            .gap_1()
+            .py_1()
+            .child(
+                Self::zoom_button("inspector-zoom-out", "−", "Zoom out", zoom.decrease(), cx)
+                    .disabled(fit),
+            )
+            .child(
+                Label::new(zoom.label())
+                    .id("inspector-zoom-label")
+                    .min_w_8()
+                    .text_center()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .child(
+                Self::zoom_button("inspector-zoom-in", "+", "Zoom in", zoom.increase(), cx)
+                    .disabled(zoom == Zoom::Percent(MAX_ZOOM)),
+            )
+            .child(
+                Self::zoom_button("inspector-zoom-fit", "Fit", "Fit image", Zoom::Fit, cx)
+                    .selected(fit)
+                    .toggled(fit),
+            )
+    }
+
+    fn zoom_button(
+        id: &'static str,
+        label: &'static str,
+        description: &'static str,
+        next: Zoom,
+        cx: &Context<Self>,
+    ) -> Button {
+        Button::new(id)
+            .debug_selector(move || id.into())
+            .xsmall()
+            .outline()
+            .label(label)
+            .accessibility_label(description)
+            .tooltip(description)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.image_zoom = next;
+                cx.notify();
+            }))
+    }
+}
 
 /// Wraps `[b, g, r, a]` pixels as one GPUI frame. GPUI's own decoder stores BGRA in
 /// an `RgbaImage` the same way, so the bytes go in unchanged. `None` when the buffer
