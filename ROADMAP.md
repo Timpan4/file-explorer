@@ -11,6 +11,13 @@ Build a keyboard-first, Linux-first file explorer in the spirit of File Pilot. T
 - [Design brief](DESIGN.md): visual and interaction authority.
 - [Development workflow](docs/development-workflow.md): checks and CI.
 
+## Active milestones
+
+- **Inspector and preview.** Phase 4. Not started. A preview cache on disk needs an ADR ([ADR triggers](docs/decisions/README.md)).
+- **Queued copy, cut, and paste.** Safety track. Not started. [ADR 0003](docs/decisions/0003-queued-file-operations.md) is accepted.
+- **Recursive search.** Phase 3. Not started. Flattened results come first. A drive-wide index needs its own ADR.
+- **Context menu and desktop actions.** The context menu exists. Open With and Open in Terminal are not started. [ADR 0004](docs/decisions/0004-desktop-process-launch.md) is accepted.
+
 ## Feature order
 
 Features land in this order:
@@ -20,7 +27,7 @@ Features land in this order:
 3. Search: a drive-wide index with flattened results.
 4. Extras: a preview inspector, batch rename, saved layouts, and themes.
 
-`[x]` means the item is done at commit cdab0a5, verified in code. `[ ]` means it is not done. An item with partial work says what exists.
+`[x]` means the item is done and was verified in code at commit 7b333a2. `[ ]` means it is not done. An item with partial work says what exists.
 
 ## Performance budgets
 
@@ -39,7 +46,7 @@ These are targets. No benchmark harness measures them yet (Phase 0).
 - No large lists without virtualization.
 - No heavy metadata on first paint.
 - No filesystem IO on the foreground thread.
-- No sorting or filtering of real directories on the foreground thread. The current code breaks this rule; see the UX track.
+- No sorting or filtering of real directories on the foreground thread. Initial loads comply. Sort, filter, and hidden-toggle changes do not yet; see the UX track.
 - No long-running work inline with navigation.
 - No filesystem, sort, or filter logic in `crates/app` views. Views call `crates/core` and `crates/fs`.
 - `crates/core` stays free of IO and GPUI.
@@ -63,60 +70,61 @@ Goal: a fast single-window explorer for daily browsing and basic file work.
 - [x] Two-pass listing: names and kinds first, with no `stat` on Linux regular files; then sizes and dates.
 - [x] Loads can be cancelled. Results from a superseded load are dropped by generation.
 - [x] Tabs: open, close, cycle, and open the current folder in a new tab.
-- [ ] Panels: a second pane beside the first. `Workspace` renders one active pane today.
+- [x] Panels: split view shows two panels side by side. Ctrl+\ toggles it, and an accent marks the panel the keyboard drives.
 - [x] Keyboard navigation: arrows, Shift to extend, Page Up and Down, Home and End, Ctrl+A, Escape, Enter, and Backspace.
 - [x] Mouse selection: click, Ctrl+click, Shift+click, and double-click to open.
-- [ ] Rename. `fs::rename` and `Pane::rename_entry` exist. F2 is bound to `Rename`, but no handler calls them and there is no inline editor.
+- [x] Rename: inline editor opened with F2, also right after creating a folder.
 - [x] Move to trash (Delete). It runs without a confirmation step.
 - [x] New folder (Ctrl+Shift+N), numbered when the name is taken.
 - [x] Sort by name, modified, type, and size from the column headers.
 - [x] Hidden-file toggle (Ctrl+H).
-- [x] Places sidebar: Home, the XDG folders that exist, the root, and mounts.
+- [x] Places sidebar: Home, the XDG folders that exist, the root, and mounts. Devices show free space bars.
 - [x] Back, forward, up, and refresh. Selection follows entry names across refresh.
+- [x] Live folder watching. Changes in the open folder refresh the rows. The watcher starts off the UI thread.
 
 ## Phase 2: navigation
 
 Goal: reach any folder from the keyboard in a few keystrokes.
 
-- [ ] GoTo with recent folders. The address bar takes a typed path (with `~`) and nothing more.
-- [ ] Path completion in GoTo.
-- [ ] Command palette.
-- [ ] Fuzzy filter. The current filter is a case-insensitive substring match.
+- [x] GoTo with recent folders. Recents are session-scoped, most recent first, and listed when the bar is empty.
+- [x] Path completion in GoTo. Child folders are ranked for the partial name, and accepting one adds a trailing separator.
+- [x] Command palette (Ctrl+Shift+P). It lists every command with its keys and filters them fuzzily.
+- [ ] Fuzzy filter for the file list. The palette and GoTo rank with fuzzy matching. The file-list filter is still a case-insensitive substring match.
 
 ## Phase 3: search
 
 Goal: find files across the drive from one input.
 
+- [ ] Recursive search with flattened results. Active milestone.
 - [ ] Drive-wide index. An ADR is required before the index is stored on disk ([ADR triggers](docs/decisions/README.md)).
-- [ ] Flattened search results.
 
 ## Phase 4: extras
 
 - [ ] Preview inspector.
 - [ ] Batch rename.
 - [ ] Saved layouts.
-- [ ] Themes. The app follows the system light or dark appearance at launch. Live switching and custom themes are not built.
+- [ ] Themes. The app follows the system light or dark appearance at launch and while it runs. Custom themes are not built.
 
 ## Cross-cutting tracks
 
 Safety and file operations:
 
 - [x] File operations run in `crates/fs` on background tasks.
-- [ ] Queued copy and move with progress, cancellation, and conflict handling.
+- [ ] Queued copy, cut, and paste with progress, cancellation, and conflict handling. [ADR 0003](docs/decisions/0003-queued-file-operations.md) is accepted. Not started.
 - [ ] Confirmation or undo for delete. Trash is the only safety net today.
-- [ ] ADR before exposing shell execution or plugin execution beyond opening files with the system default application.
+- [ ] Open With and Open in Terminal. [ADR 0004](docs/decisions/0004-desktop-process-launch.md) is accepted. Not started.
+- [ ] ADR before exposing plugin execution or any shell execution beyond the launches in ADR 0004.
 
 UX and fidelity:
 
 - [x] Keyboard first. Arrow keys work with no focused row.
 - [x] No row is selected on load.
 - [x] Same-folder refresh keeps rows visible and swaps them in one step.
-- [x] The theme follows the system appearance at launch.
-- [ ] Live theme switching while the app runs. `Theme::sync_system_appearance` runs once in `crates/app/src/main.rs`, and no observer re-syncs it.
-- [ ] Sort and filter off the foreground thread. `Pane::reproject` runs `core::project` on the foreground thread.
-- [ ] Clear the selection on an empty-space click.
+- [x] The theme follows the system light or dark appearance at launch and while the app runs.
+- [ ] Sort and filter off the foreground thread for user changes. Initial loads already project off the foreground thread. Sort, filter, and hidden-toggle changes still run `Pane::reproject` on the foreground thread.
+- [ ] Clear the selection on an empty-space click. Escape clears it today.
 - [ ] Show symlinks by icon or state, not only by the Type column text.
-- [ ] Context menu for files and folders.
+- [x] Context menu for files and folders. Open With and Open in Terminal are not yet in it.
 - [ ] Drag and drop affordances.
 
 Maintainer discipline:
@@ -145,4 +153,5 @@ Goal: a Windows backend behind the same crate boundaries, once the Linux build i
 - [ ] Move Windows-only logic into a platform crate that joins the workspace. `crates/platform-windows` still holds the old Windows shell code and is excluded from the workspace.
 - [ ] Replace the Windows `TODO` in `crates/fs/src/ops.rs` with file-ID comparison for case-only rename.
 - [ ] Define platform backend contracts for listing, places, trash, and opening with the default application.
+- [ ] Add a Windows no-overwrite publish for queued operations ([ADR 0003](docs/decisions/0003-queued-file-operations.md)).
 - [ ] Add other platform backends, such as macOS, after the Windows port meets the budgets.
