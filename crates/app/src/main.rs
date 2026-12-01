@@ -14,6 +14,7 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             file_explorer::init(cx);
+            cx.set_global(file_explorer::DesktopLauncher::System);
 
             let bounds = Bounds::centered(None, size(px(1200.0), px(760.0)), cx);
             let options = WindowOptions {

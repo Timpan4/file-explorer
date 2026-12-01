@@ -31,6 +31,12 @@ Both start processes, which the add-an-ADR list in [ADR README](README.md) requi
 - The spawned child is waited on by the background task that started it, so it is reaped. The UI thread never waits on a child.
 - If no launcher runs, the error names the action and the path: `Could not open a terminal at /path: xdg-terminal-exec is not installed and no fallback terminal was found.`
 
+### Launch routing
+
+- Every launch, including the ADR 0002 default-handler open, goes through the `DesktopLauncher` GPUI global in `crates/app/src/desktop_actions.rs`.
+- `main.rs` installs `DesktopLauncher::System`. With no launcher installed, a launch is refused with an error that names the action and the path. Tests and the headless screenshot example therefore never start a process on the host desktop.
+- Tests that exercise launches install `LaunchRecorder`, which records each `DesktopLaunch` instead of starting it.
+
 ### Limits
 
 - No `sh -c`, no shell interpolation, and no user-entered command strings.

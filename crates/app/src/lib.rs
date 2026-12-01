@@ -15,6 +15,7 @@ mod panel;
 pub mod search;
 pub mod workspace;
 
+pub use desktop_actions::{DesktopLaunch, DesktopLauncher, LaunchRecorder, OpenWithApp};
 pub use workspace::Workspace;
 
 /// Registers framework state and key bindings. Call once before opening a window.

@@ -1,9 +1,10 @@
 //! One tab's folder view: what is listed, how it is projected, what is selected, and
 //! the background load that keeps it current.
 
+use crate::desktop_actions::{self, DesktopLaunch};
 use file_explorer_core::{Entry, History, Selection, SortField, SortSpec, View};
 use gpui_kit::{
-    AnyWindowHandle, Context, EventEmitter, FocusHandle, ScrollStrategy, Task,
+    AnyWindowHandle, Context, EventEmitter, FocusHandle, ScrollStrategy, Task, TaskExt as _,
     UniformListScrollHandle,
 };
 use load::Watch;
@@ -268,7 +269,7 @@ impl Pane {
         if self.listing.entries[entry as usize].kind.is_navigable() {
             self.navigate(path, cx);
         } else {
-            cx.open_with_system(&path);
+            desktop_actions::launch(DesktopLaunch::Default(path), cx).detach_and_log_err(cx);
         }
     }
 

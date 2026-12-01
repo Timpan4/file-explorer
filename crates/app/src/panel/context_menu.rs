@@ -1,6 +1,6 @@
 use super::{Panel, ROW_HEIGHT};
 use crate::actions::*;
-use crate::desktop_actions::{self, OpenWithApp};
+use crate::desktop_actions::{self, DesktopLaunch, OpenWithApp};
 use crate::file_ops::{ClipboardMode, FileCommand};
 use crate::pane::Pane;
 use file_explorer_core::{EntryKind, TransferKind};
@@ -248,9 +248,11 @@ impl Panel {
             MenuAction::OpenWith(app) => {
                 if let Some(row) = &target.row {
                     let path = target.dir.join(&row.name);
-                    let app = app.clone();
                     self.run_desktop_action(
-                        move || desktop_actions::launch_with_app(&app, &path),
+                        DesktopLaunch::With {
+                            app: app.clone(),
+                            path,
+                        },
                         cx,
                     );
                 }
@@ -337,15 +339,11 @@ impl Panel {
         cx: &mut Context<Self>,
     ) {
         let dir = self.active_pane().read(cx).dir().to_path_buf();
-        self.run_desktop_action(move || desktop_actions::open_in_terminal(&dir), cx);
+        self.run_desktop_action(DesktopLaunch::Terminal(dir), cx);
     }
 
-    fn run_desktop_action(
-        &self,
-        run: impl FnOnce() -> Result<(), String> + Send + 'static,
-        cx: &mut Context<Self>,
-    ) {
-        let task = cx.background_spawn(async move { run() });
+    fn run_desktop_action(&self, launch: DesktopLaunch, cx: &mut Context<Self>) {
+        let task = desktop_actions::launch(launch, cx);
         cx.spawn(async move |this, cx| {
             if let Err(error) = task.await {
                 this.update(cx, |panel, cx| panel.show_action_error(error, cx))

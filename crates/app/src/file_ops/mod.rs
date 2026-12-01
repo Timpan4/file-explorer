@@ -533,7 +533,12 @@ impl FileOpsQueue {
 impl Render for FileOpsQueue {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let idle = self.active.is_none() && self.summary == TransferSummary::default();
+        if idle {
+            return div().into_any_element();
+        }
         div()
+            .debug_selector(|| "file-ops-bar".into())
             .flex_none()
             .flex()
             .flex_col()
@@ -572,12 +577,13 @@ impl Render for FileOpsQueue {
                     .items_center()
                     .border_t_1()
                     .border_color(theme.border)
-                    .children(self.active.as_ref().map(|job| self.active_strip(job, cx)))
-                    .when(
-                        self.active.is_none() && self.summary != TransferSummary::default(),
-                        |bar| bar.child(self.outcome_strip(cx)),
-                    ),
+                    .bg(theme.background)
+                    .map(|bar| match &self.active {
+                        Some(job) => bar.child(self.active_strip(job, cx)),
+                        None => bar.child(self.outcome_strip(cx)),
+                    }),
             )
+            .into_any_element()
     }
 }
 

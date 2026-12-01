@@ -8,24 +8,41 @@ use crate::file_ops::{ClipboardMode, FileCommand};
 use crate::pane::{LoadState, Pane, PaneEvent};
 use context_menu::ContextMenu;
 use file_explorer_core::TransferKind;
+use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Size};
 use gpui_kit::{
-    AppContext as _, Context, Entity, EntityId, EventEmitter, FocusHandle, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Pixels, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, container_query, div,
-    prelude::FluentBuilder as _, px,
+    App, AppContext as _, ClickEvent, Context, Div, Entity, EntityId, EventEmitter, FocusHandle,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Pixels,
+    Rems, Render, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
+    Subscription, WeakEntity, Window, container_query, div, prelude::FluentBuilder as _, px,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const BAR_HEIGHT: f32 = 36.0;
+const TOOL_BUTTON: Pixels = px(28.0);
+/// `gap_1` between toolbar items.
+const TOOL_GAP: Pixels = px(4.0);
 const CRUMB_CHEVRON: Pixels = px(12.0);
 const CRUMB_PAD: Pixels = px(6.0);
+/// `px_1` around the breadcrumb's hover area.
+const CRUMB_INSET: Pixels = px(4.0);
 const CRUMB_MENU: Pixels = px(24.0);
+const FILTER_WIDTH: Pixels = px(240.0);
+/// `gap_3` between bottom bar items.
+const BOTTOM_GAP: Pixels = px(12.0);
+/// `Icon::xsmall` (`size_3`) and the `w_2` spacer in the counts.
+const COUNT_ICON: Pixels = px(12.0);
+const COUNT_SPACER: Pixels = px(8.0);
+/// GPUI Kit's small `Input`: `text_sm`, a `size_3p5` prefix icon, and a 4px gap.
+const INPUT_FONT: Rems = Rems(0.875);
+const INPUT_ICON: Pixels = px(14.0);
+const INPUT_GAP: Pixels = px(4.0);
 
 mod context_menu;
 
@@ -403,18 +420,59 @@ impl Panel {
         let (can_back, can_forward) = (pane.can_go_back(), pane.can_go_forward());
         let dir = pane.dir().to_path_buf();
         let can_up = dir.parent().is_some();
-        let location =
-            if self.editing_address {
+        let segments = breadcrumb_segments(&dir);
+        let address =
+            self.editing_address.then(|| {
                 div()
                     .flex_1()
+                    .min_w_0()
                     .on_action(cx.listener(|this, _: &Escape, window, cx| {
                         this.stop_editing_address(window, cx)
                     }))
                     .child(Input::new(&self.address).small())
                     .into_any_element()
-            } else {
-                self.render_breadcrumb(&dir, cx).into_any_element()
-            };
+            });
+        let edit = cx.listener(|this, _, window, cx| this.edit_address(window, cx));
+        let panel = cx.entity().downgrade();
+        let toggles = div()
+            .flex()
+            .flex_none()
+            .gap_1()
+            .child(
+                tool_button(
+                    "toggle-search",
+                    IconName::Search,
+                    true,
+                    cx,
+                    |this, window, cx| {
+                        this.focus_list(window, cx);
+                        window.dispatch_action(Box::new(OpenSearch), cx);
+                    },
+                )
+                .tooltip(|window, cx| {
+                    Tooltip::new("Search in folder")
+                        .action(&OpenSearch, Some(WORKSPACE))
+                        .build(window, cx)
+                }),
+            )
+            .child(
+                tool_button(
+                    "toggle-inspector",
+                    AssetIcon::PanelRight,
+                    true,
+                    cx,
+                    |this, window, cx| {
+                        this.focus_list(window, cx);
+                        window.dispatch_action(Box::new(ToggleInspector), cx);
+                    },
+                )
+                .tooltip(|window, cx| {
+                    Tooltip::new("Toggle inspector")
+                        .action(&ToggleInspector, Some(WORKSPACE))
+                        .build(window, cx)
+                }),
+            )
+            .into_any_element();
 
         div()
             .flex()
@@ -425,168 +483,64 @@ impl Panel {
             .gap_1()
             .border_b_1()
             .border_color(cx.theme().border)
+            .text_sm()
             .child(tool_button(
                 "back",
                 IconName::ArrowLeft,
                 can_back,
                 cx,
-                |this, cx| this.with_pane(cx, |pane, cx| pane.go_back(cx)),
+                |this, _, cx| this.with_pane(cx, |pane, cx| pane.go_back(cx)),
             ))
             .child(tool_button(
                 "forward",
                 IconName::ArrowRight,
                 can_forward,
                 cx,
-                |this, cx| this.with_pane(cx, |pane, cx| pane.go_forward(cx)),
+                |this, _, cx| this.with_pane(cx, |pane, cx| pane.go_forward(cx)),
             ))
             .child(tool_button(
                 "up",
                 IconName::ArrowUp,
                 can_up,
                 cx,
-                |this, cx| this.with_pane(cx, |pane, cx| pane.go_up(cx)),
+                |this, _, cx| this.with_pane(cx, |pane, cx| pane.go_up(cx)),
             ))
             .child(tool_button(
                 "refresh",
                 IconName::RefreshCw,
                 true,
                 cx,
-                |this, cx| this.with_pane(cx, |pane, cx| pane.refresh(cx)),
+                |this, _, cx| this.with_pane(cx, |pane, cx| pane.refresh(cx)),
             ))
             .child(div().w(px(1.0)).h(px(18.0)).mx_1().bg(cx.theme().border))
-            .child(location)
-    }
-
-    /// Clickable path segments. Clicking empty space switches to the text address.
-    fn render_breadcrumb(&self, dir: &Path, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let segments = breadcrumb_segments(dir);
-        let panel = cx.entity().downgrade();
-        let edit = cx.listener(|this, _, window, cx| this.edit_address(window, cx));
-        div()
-            .id("breadcrumb")
-            .flex()
-            .flex_1()
-            .min_w_0()
-            .h(px(28.0))
-            .items_center()
-            .px_1()
-            .rounded(px(6.0))
-            .hover(|style| style.bg(theme.secondary))
-            .text_sm()
-            .child(container_query(move |size, window, cx| {
-                let theme = cx.theme();
-                let style = window.text_style();
-                let font_size = style.font_size.to_pixels(window.rem_size());
-                let widths: Vec<_> = segments
-                    .iter()
-                    .map(|(label, _)| {
-                        window
-                            .text_system()
-                            .shape_line(
-                                label.clone(),
-                                font_size,
-                                &[style.to_run(label.len())],
-                                None,
-                            )
-                            .width()
-                            + CRUMB_PAD * 2.0
-                    })
-                    .collect();
-                let start = breadcrumb_start(&widths, size.width);
-                let last = segments.len() - 1;
-                let (hidden, visible) = segments.split_at(start);
-                div()
-                    .flex()
-                    .items_center()
-                    .size_full()
-                    .min_w_0()
-                    .when(start > 0, |el| {
-                        let hidden = hidden.to_vec();
-                        let panel = panel.clone();
-                        el.child(
-                            Button::new("breadcrumb-overflow")
-                                .debug_selector(|| "breadcrumb-overflow".into())
-                                .ghost()
-                                .xsmall()
-                                .flex_none()
-                                .w(CRUMB_MENU)
-                                .px_0()
-                                .label("…")
-                                .accessibility_label("Show parent folders")
-                                .tooltip("Show parent folders")
-                                .dropdown_menu(move |menu, _, _| {
-                                    hidden.iter().fold(menu, |menu, (label, path)| {
-                                        let panel = panel.clone();
-                                        let path = path.clone();
-                                        menu.item(PopupMenuItem::new(label.clone()).on_click(
-                                            move |_, window, cx| {
-                                                panel
-                                                    .update(cx, |this, cx| {
-                                                        this.navigate(path.clone(), window, cx)
-                                                    })
-                                                    .ok();
-                                            },
-                                        ))
-                                    })
-                                }),
-                        )
-                    })
-                    .children(visible.iter().enumerate().map(|(offset, (label, path))| {
-                        let index = start + offset;
-                        let current = index == last;
-                        let panel = panel.clone();
-                        let path = path.clone();
-                        div()
-                            .flex()
-                            .min_w_0()
-                            .items_center()
-                            .when(!current, |el| el.flex_none())
-                            .when(index > 0, |el| {
-                                el.child(
-                                    div().flex_none().w(CRUMB_CHEVRON).child(
-                                        Icon::new(IconName::ChevronRight)
-                                            .xsmall()
-                                            .text_color(theme.muted_foreground),
-                                    ),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .id(Arc::<Path>::from(path.as_path()))
-                                    .min_w_0()
-                                    .px(CRUMB_PAD)
-                                    .py_0p5()
-                                    .rounded(px(4.0))
-                                    .cursor_pointer()
-                                    .truncate()
-                                    .text_color(if current {
-                                        theme.foreground
-                                    } else {
-                                        theme.muted_foreground
-                                    })
-                                    .hover(|style| {
-                                        style.bg(theme.secondary_hover).text_color(theme.foreground)
-                                    })
-                                    .child(label.clone())
-                                    .on_click(move |_, window, cx| {
-                                        panel
-                                            .update(cx, |this, cx| {
-                                                this.navigate(path.clone(), window, cx)
-                                            })
-                                            .ok();
-                                    }),
-                            )
-                    }))
-                    .child(
-                        div()
-                            .id("edit-location")
-                            .flex_1()
-                            .h_full()
-                            .cursor_text()
-                            .on_click(edit),
-                    )
-            }))
+            .child(div().flex_1().min_w_0().h_full().child(container_query(
+                move |size, window, cx| {
+                    let widths = crumb_widths(&segments, window);
+                    let full = size.width - CRUMB_INSET * 2.0;
+                    let toggles_width = (TOOL_BUTTON + TOOL_GAP) * 2.0;
+                    // The toggles show only when the breadcrumb keeps every segment, at
+                    // full width, that it would show without them.
+                    let narrowed = full - toggles_width;
+                    let show_toggles = breadcrumb_start(&widths, narrowed)
+                        == breadcrumb_start(&widths, full)
+                        && breadcrumb_fits(&widths, narrowed);
+                    let location = match address {
+                        Some(address) => address,
+                        None => {
+                            let width = full - if show_toggles { toggles_width } else { px(0.0) };
+                            render_breadcrumb(segments, &widths, width, panel, edit, cx)
+                                .into_any_element()
+                        }
+                    };
+                    div()
+                        .flex()
+                        .items_center()
+                        .size_full()
+                        .gap_1()
+                        .child(location)
+                        .when(show_toggles, |row| row.child(toggles))
+                },
+            )))
     }
 
     fn render_bottom_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -606,53 +560,84 @@ impl Panel {
             LoadState::Failed(_) => {}
         }
 
+        let status: SharedString = status.join("  ·  ").into();
+        let folders: SharedString = format!("{}/{}", counts.visible_folders, counts.folders).into();
+        let files: SharedString = format!("{}/{}", counts.visible_files, counts.files).into();
+        let filter = div()
+            .debug_selector(|| "filter-input".into())
+            .flex_basis(FILTER_WIDTH)
+            .on_action(cx.listener(|this, _: &Escape, window, cx| this.clear_filter(window, cx)))
+            .child(
+                Input::new(&self.filter)
+                    .small()
+                    .prefix(Icon::new(IconName::Search).small()),
+            );
+        let error = div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_color(theme.danger)
+            .when_some(self.error.clone(), |el, error| el.child(error));
+
         div()
-            .flex()
             .flex_none()
-            .items_center()
             .h(px(BAR_HEIGHT))
             .px_2()
-            .gap_3()
             .border_t_1()
             .border_color(theme.border)
             .text_xs()
             .text_color(theme.muted_foreground)
-            .child(
-                div()
-                    .flex_basis(px(240.0))
-                    .min_w_0()
-                    .on_action(
-                        cx.listener(|this, _: &Escape, window, cx| this.clear_filter(window, cx)),
-                    )
-                    .child(
-                        Input::new(&self.filter)
-                            .small()
-                            .prefix(Icon::new(IconName::Search).small()),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(theme.danger)
-                    .when_some(self.error.clone(), |el, error| el.child(error)),
-            )
-            .child(
+            .child(container_query(move |size, window, _| {
+                // The filter keeps room for its placeholder. The counts, then the
+                // status, give way first.
+                let font_size = window.text_style().font_size.to_pixels(window.rem_size());
+                let input_font = INPUT_FONT.to_pixels(window.rem_size());
+                let filter_floor = shaped_width(window, "Filter".into(), input_font)
+                    + INPUT_ICON
+                    + INPUT_GAP
+                    + (Size::Small.input_px() + px(1.0)) * 2.0;
+                let counts_width = shaped_width(window, folders.clone(), font_size)
+                    + shaped_width(window, files.clone(), font_size)
+                    + COUNT_ICON * 2.0
+                    + COUNT_SPACER
+                    + TOOL_GAP * 4.0;
+                let status_width = shaped_width(window, status.clone(), font_size);
+                // The error slot sits between the filter and the counts, so it adds a gap.
+                let show_counts = size.width >= filter_floor + BOTTOM_GAP * 2.0 + counts_width;
+                let show_status = show_counts
+                    && !status.is_empty()
+                    && size.width >= filter_floor + BOTTOM_GAP * 3.0 + counts_width + status_width;
                 div()
                     .flex()
-                    .flex_none()
                     .items_center()
-                    .gap_1()
-                    .child(Icon::new(IconName::Folder).xsmall())
-                    .child(format!("{}/{}", counts.visible_folders, counts.folders))
-                    .child(div().w_2())
-                    .child(Icon::new(IconName::File).xsmall())
-                    .child(format!("{}/{}", counts.visible_files, counts.files)),
-            )
-            .when(!status.is_empty(), |el| {
-                el.child(div().flex_none().child(status.join("  ·  ")))
-            })
+                    .size_full()
+                    .gap(BOTTOM_GAP)
+                    .child(filter.min_w(filter_floor))
+                    .child(error)
+                    .when(show_counts, |el| {
+                        el.child(
+                            div()
+                                .debug_selector(|| "bottom-counts".into())
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(TOOL_GAP)
+                                .child(Icon::new(IconName::Folder).xsmall())
+                                .child(folders)
+                                .child(div().w(COUNT_SPACER))
+                                .child(Icon::new(IconName::File).xsmall())
+                                .child(files),
+                        )
+                    })
+                    .when(show_status, |el| {
+                        el.child(
+                            div()
+                                .debug_selector(|| "bottom-status".into())
+                                .flex_none()
+                                .child(status),
+                        )
+                    })
+            }))
     }
 
     fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -850,19 +835,20 @@ impl Render for Panel {
 
 fn tool_button(
     id: &'static str,
-    icon: IconName,
+    icon: impl Into<Icon>,
     enabled: bool,
     cx: &mut Context<Panel>,
-    on_click: impl Fn(&mut Panel, &mut Context<Panel>) + 'static,
-) -> impl IntoElement {
+    on_click: impl Fn(&mut Panel, &mut Window, &mut Context<Panel>) + 'static,
+) -> Stateful<Div> {
     let theme = cx.theme();
     div()
         .id(id)
+        .debug_selector(move || id.into())
         .flex()
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(28.0))
+        .size(TOOL_BUTTON)
         .rounded(px(6.0))
         .text_color(if enabled {
             theme.foreground
@@ -875,8 +861,137 @@ fn tool_button(
         })
         .child(Icon::new(icon).small())
         .when(enabled, |el| {
-            el.on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
+            el.on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
         })
+}
+
+/// Width of `text` in the current font at `font_size`.
+fn shaped_width(window: &Window, text: SharedString, font_size: Pixels) -> Pixels {
+    let run = window.text_style().to_run(text.len());
+    window
+        .text_system()
+        .shape_line(text, font_size, &[run], None)
+        .width()
+}
+
+/// Shaped width of each breadcrumb label, including its padding.
+fn crumb_widths(segments: &[(SharedString, PathBuf)], window: &Window) -> Vec<Pixels> {
+    let font_size = window.text_style().font_size.to_pixels(window.rem_size());
+    segments
+        .iter()
+        .map(|(label, _)| shaped_width(window, label.clone(), font_size) + CRUMB_PAD * 2.0)
+        .collect()
+}
+
+/// Clickable path segments laid out in `width`. Clicking empty space switches to the
+/// text address.
+fn render_breadcrumb(
+    segments: Vec<(SharedString, PathBuf)>,
+    widths: &[Pixels],
+    width: Pixels,
+    panel: WeakEntity<Panel>,
+    edit: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let (start, menu) = breadcrumb_start(widths, width);
+    let last = segments.len() - 1;
+    let (hidden, visible) = segments.split_at(start);
+    div()
+        .id("breadcrumb")
+        .debug_selector(|| "breadcrumb".into())
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .h(px(28.0))
+        .items_center()
+        .px(CRUMB_INSET)
+        .rounded(px(6.0))
+        .hover(|style| style.bg(theme.secondary))
+        .when(menu, |el| {
+            let hidden = hidden.to_vec();
+            let panel = panel.clone();
+            el.child(
+                Button::new("breadcrumb-overflow")
+                    .debug_selector(|| "breadcrumb-overflow".into())
+                    .ghost()
+                    .xsmall()
+                    .flex_none()
+                    .w(CRUMB_MENU)
+                    .px_0()
+                    .label("…")
+                    .accessibility_label("Show parent folders")
+                    .tooltip("Show parent folders")
+                    .dropdown_menu(move |menu, _, _| {
+                        hidden.iter().fold(menu, |menu, (label, path)| {
+                            let panel = panel.clone();
+                            let path = path.clone();
+                            menu.item(PopupMenuItem::new(label.clone()).on_click(
+                                move |_, window, cx| {
+                                    panel
+                                        .update(cx, |this, cx| {
+                                            this.navigate(path.clone(), window, cx)
+                                        })
+                                        .ok();
+                                },
+                            ))
+                        })
+                    }),
+            )
+        })
+        .children(visible.iter().enumerate().map(|(offset, (label, path))| {
+            let index = start + offset;
+            let current = index == last;
+            let panel = panel.clone();
+            let path = path.clone();
+            div()
+                .flex()
+                .min_w_0()
+                .items_center()
+                .when(!current, |el| el.flex_none())
+                .when(index > start || menu, |el| {
+                    el.child(
+                        div().flex_none().w(CRUMB_CHEVRON).child(
+                            Icon::new(IconName::ChevronRight)
+                                .xsmall()
+                                .text_color(theme.muted_foreground),
+                        ),
+                    )
+                })
+                .child(
+                    div()
+                        .id(Arc::<Path>::from(path.as_path()))
+                        .when(current, |el| {
+                            el.debug_selector(|| "breadcrumb-current".into())
+                        })
+                        .min_w_0()
+                        .px(CRUMB_PAD)
+                        .py_0p5()
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .truncate()
+                        .text_color(if current {
+                            theme.foreground
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .hover(|style| style.bg(theme.secondary_hover).text_color(theme.foreground))
+                        .child(label.clone())
+                        .on_click(move |_, window, cx| {
+                            panel
+                                .update(cx, |this, cx| this.navigate(path.clone(), window, cx))
+                                .ok();
+                        }),
+                )
+        }))
+        .child(
+            div()
+                .id("edit-location")
+                .flex_1()
+                .h_full()
+                .cursor_text()
+                .on_click(edit),
+        )
 }
 
 /// `(label, path)` for each ancestor of `dir`, root first. The home folder collapses
@@ -906,10 +1021,27 @@ fn breadcrumb_segments(dir: &Path) -> Vec<(SharedString, PathBuf)> {
     segments
 }
 
-fn breadcrumb_start(widths: &[Pixels], width: Pixels) -> usize {
+/// Whether the segments `breadcrumb_start` picks for `width` show without truncation.
+fn breadcrumb_fits(widths: &[Pixels], width: Pixels) -> bool {
+    let (start, menu) = breadcrumb_start(widths, width);
+    let shown = &widths[start..];
+    let chevrons = shown.len() - 1 + usize::from(menu);
+    let total = shown.iter().copied().sum::<Pixels>()
+        + CRUMB_CHEVRON * chevrons as f32
+        + if menu { CRUMB_MENU } else { px(0.0) };
+    total <= width
+}
+
+/// The first visible segment, and whether a menu lists the hidden ones. The current
+/// folder always shows. The menu is left out when it would truncate the current
+/// folder's label; Up and the typed address still reach the ancestors.
+fn breadcrumb_start(widths: &[Pixels], width: Pixels) -> (usize, bool) {
     let last = widths.len() - 1;
     if widths.iter().copied().sum::<Pixels>() + CRUMB_CHEVRON * last as f32 <= width {
-        return 0;
+        return (0, false);
+    }
+    if CRUMB_MENU + CRUMB_CHEVRON + widths[last] > width {
+        return (last, false);
     }
 
     let mut total = CRUMB_MENU;
@@ -921,7 +1053,7 @@ fn breadcrumb_start(widths: &[Pixels], width: Pixels) -> usize {
         }
         start = index;
     }
-    start
+    (start, true)
 }
 
 fn expand_home(typed: &str) -> PathBuf {
@@ -954,10 +1086,17 @@ mod tests {
     #[test]
     fn breadcrumb_elides_only_ancestors_that_do_not_fit() {
         let widths = [px(20.0), px(100.0), px(32.0), px(50.0)];
-        assert_eq!(breadcrumb_start(&widths, px(238.0)), 0);
-        assert_eq!(breadcrumb_start(&widths, px(130.0)), 2);
-        assert_eq!(breadcrumb_start(&widths, px(129.0)), 3);
-        assert_eq!(breadcrumb_start(&widths, px(50.0)), 3);
+        assert_eq!(breadcrumb_start(&widths, px(238.0)), (0, false));
+        assert_eq!(breadcrumb_start(&widths, px(130.0)), (2, true));
+        assert_eq!(breadcrumb_start(&widths, px(129.0)), (3, true));
+        assert_eq!(breadcrumb_start(&widths, px(86.0)), (3, true));
+        // Too narrow for the menu and the whole current label: the label wins.
+        assert_eq!(breadcrumb_start(&widths, px(85.0)), (3, false));
+        assert_eq!(breadcrumb_start(&widths, px(50.0)), (3, false));
+        assert!(breadcrumb_fits(&widths, px(238.0)));
+        assert!(breadcrumb_fits(&widths, px(86.0)));
+        assert!(breadcrumb_fits(&widths, px(50.0)));
+        assert!(!breadcrumb_fits(&widths, px(49.0)));
     }
 
     #[gpui_kit::test]
@@ -988,5 +1127,97 @@ mod tests {
         panel.read_with(cx, |panel, cx| {
             assert_eq!(panel.active_pane().read(cx).dir(), Path::new("/"));
         });
+    }
+
+    #[gpui_kit::test]
+    fn typed_address_navigates(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::size;
+
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.set_global(crate::pane::LiveRefresh(false));
+        });
+        let root = tempfile::tempdir().expect("temp dir");
+        let target = root.path().join("target folder");
+        std::fs::create_dir(&target).expect("create folder");
+        let (workspace, cx) = cx.add_window_view(|window, cx| {
+            crate::Workspace::new(root.path().to_path_buf(), window, cx)
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_resize(size(px(960.0), px(640.0)));
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("ctrl-l ctrl-a");
+        cx.simulate_input(&target.display().to_string());
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.active_pane(cx).read(cx).dir(), target);
+        });
+        assert!(cx.debug_bounds("breadcrumb").is_some());
+    }
+
+    /// A 225px panel is what a 960px window leaves each panel with the sidebar, a
+    /// split, and the inspector open.
+    #[gpui_kit::test]
+    fn narrow_panel_keeps_the_folder_name_and_the_filter(cx: &mut gpui_kit::TestAppContext) {
+        use crate::workspace::SIDEBAR_WIDTH;
+        use crate::{Workspace, inspector::WIDTH as INSPECTOR_WIDTH};
+        use gpui_kit::{Bounds, Modifiers, size};
+
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.set_global(crate::pane::LiveRefresh(false));
+        });
+        let root = tempfile::tempdir().expect("temp dir");
+        let current = root.path().join("quarterly-reports-archive-2026");
+        std::fs::create_dir(&current).expect("create folder");
+        std::fs::write(current.join("notes.txt"), "data").expect("write file");
+        let (workspace, cx) = cx.add_window_view(|window, cx| Workspace::new(current, window, cx));
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_resize(size(px(SIDEBAR_WIDTH + 225.0 + INSPECTOR_WIDTH), px(640.0)));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down ctrl-i");
+        cx.run_until_parked();
+        assert!(workspace.read_with(cx, |workspace, _| workspace.inspector().is_some()));
+
+        let bounds = |cx: &mut gpui_kit::VisualTestContext, selector| {
+            cx.debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} is not rendered"))
+        };
+        let breadcrumb = bounds(cx, "breadcrumb");
+        let label = bounds(cx, "breadcrumb-current");
+        assert!(cx.debug_bounds("breadcrumb-overflow").is_none());
+        assert!(cx.debug_bounds("toggle-search").is_none());
+        assert_eq!(label.left(), breadcrumb.left() + CRUMB_INSET);
+        assert_eq!(label.right(), breadcrumb.right() - CRUMB_INSET);
+
+        let body = bounds(cx, "file-list-body");
+        let mut previous: Option<Bounds<Pixels>> = None;
+        for selector in ["filter-input", "bottom-counts", "bottom-status"] {
+            let Some(item) = cx.debug_bounds(selector) else {
+                continue;
+            };
+            assert!(item.size.width > px(0.0), "{selector} collapsed");
+            if let Some(previous) = previous {
+                assert!(previous.right() <= item.left(), "{selector} overlaps");
+            }
+            assert!(
+                item.right() <= body.right(),
+                "{selector} overflows the panel"
+            );
+            previous = Some(item);
+        }
+
+        cx.simulate_resize(size(px(1400.0), px(640.0)));
+        cx.run_until_parked();
+        let toggle = bounds(cx, "toggle-inspector").center();
+        cx.simulate_click(toggle, Modifiers::none());
+        cx.run_until_parked();
+        assert!(workspace.read_with(cx, |workspace, _| workspace.inspector().is_none()));
+        let search = bounds(cx, "toggle-search").center();
+        cx.simulate_click(search, Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| workspace.read(cx).search_results(cx).is_some()));
     }
 }
