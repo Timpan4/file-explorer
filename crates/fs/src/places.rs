@@ -127,9 +127,51 @@ fn decode_mount_path(raw: &str) -> String {
     decoded
 }
 
+/// Capacity of the filesystem holding a path, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Usage {
+    pub total: u64,
+    /// Space available to unprivileged users, which excludes root-reserved blocks.
+    pub free: u64,
+}
+
+impl Usage {
+    pub fn used_fraction(&self) -> f32 {
+        (self.total.saturating_sub(self.free) as f64 / self.total as f64) as f32
+    }
+}
+
+/// Reads filesystem capacity with `statvfs`. Blocks on unresponsive network
+/// mounts, so call it off the UI thread. Pseudo filesystems report no blocks and
+/// return `None`.
+#[cfg(unix)]
+pub fn usage(path: &Path) -> Option<Usage> {
+    let stat = rustix::fs::statvfs(path).ok()?;
+    let total = stat.f_blocks.saturating_mul(stat.f_frsize);
+    (total > 0).then(|| Usage {
+        total,
+        free: stat.f_bavail.saturating_mul(stat.f_frsize).min(total),
+    })
+}
+
+#[cfg(not(unix))]
+pub fn usage(_path: &Path) -> Option<Usage> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn usage_reports_capacity_of_a_real_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let usage = usage(dir.path()).expect("a temp folder lives on a real filesystem");
+        assert!(usage.total > 0 && usage.free <= usage.total);
+        assert!((0.0..=1.0).contains(&usage.used_fraction()));
+        assert_eq!(super::usage(Path::new("/proc")), None);
+    }
 
     #[test]
     fn parses_user_dirs_relative_to_home() {

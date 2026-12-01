@@ -11,5 +11,8 @@ file-explorer-core.workspace = true
 trash = "5.4.0"
 notify = { version = "9.0.0", default-features = false }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
+
 [dev-dependencies]
 tempfile = "3"

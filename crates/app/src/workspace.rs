@@ -4,15 +4,17 @@
 
 use crate::actions::*;
 use crate::file_list::ROW_HEIGHT;
+use crate::format;
 use crate::pane::Pane;
 use crate::panel::{BAR_HEIGHT, Panel, PanelEvent};
-use file_explorer_fs::{Place, PlaceKind, places};
+use file_explorer_fs::{Place, PlaceKind, Usage, places, usage};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
-    prelude::FluentBuilder as _, px,
+    prelude::FluentBuilder as _, px, relative,
 };
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 const SIDEBAR_WIDTH: f32 = 210.0;
@@ -27,6 +29,12 @@ pub struct Workspace {
     /// The panel that last held focus; sidebar clicks and window actions target it.
     active: usize,
     places: Vec<Place>,
+    /// Capacity of each device place, filled in by a background read.
+    usage: HashMap<PathBuf, Usage>,
+}
+
+fn is_device(place: &Place) -> bool {
+    matches!(place.kind, PlaceKind::Root | PlaceKind::Mount)
 }
 
 impl Workspace {
@@ -35,9 +43,36 @@ impl Workspace {
             panels: Vec::new(),
             active: 0,
             places: places(),
+            usage: HashMap::new(),
         };
         workspace.add_panel(start, window, cx);
+        workspace.read_usage(cx);
         workspace
+    }
+
+    fn read_usage(&self, cx: &mut Context<Self>) {
+        let devices: Vec<PathBuf> = self
+            .places
+            .iter()
+            .filter(|place| is_device(place))
+            .map(|place| place.path.clone())
+            .collect();
+        cx.spawn(async move |this, cx| {
+            let usage = cx
+                .background_spawn(async move {
+                    devices
+                        .into_iter()
+                        .filter_map(|path| Some((path.clone(), usage(&path)?)))
+                        .collect::<HashMap<_, _>>()
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.usage = usage;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn active_panel(&self) -> &Entity<Panel> {
@@ -137,6 +172,7 @@ impl Workspace {
         let item = |index: usize, place: &Place, cx: &mut Context<Self>| {
             let active = place.path == current;
             let path = place.path.clone();
+            let usage = self.usage.get(&place.path).copied();
             div()
                 .id(("place", index))
                 .flex()
@@ -157,14 +193,51 @@ impl Workspace {
                         .small()
                         .text_color(cx.theme().muted_foreground),
                 )
-                .child(div().truncate().child(place.label.clone()))
+                .when(usage.is_none(), |el| {
+                    el.child(div().truncate().child(place.label.clone()))
+                })
+                .when_some(usage, |el, usage| {
+                    el.h_auto().py_1().child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(div().truncate().child(place.label.clone()))
+                            .child(
+                                div()
+                                    .h(px(4.0))
+                                    .w_full()
+                                    .rounded_full()
+                                    .bg(cx.theme().sidebar_border)
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .rounded_full()
+                                            .bg(cx.theme().blue)
+                                            .w(relative(usage.used_fraction())),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "{} free of {}",
+                                        format::size(usage.free),
+                                        format::size(usage.total)
+                                    )),
+                            ),
+                    )
+                })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     let path = path.clone();
                     this.active_panel()
                         .update(cx, |panel, cx| panel.navigate(path, window, cx));
                 }))
         };
-        let is_device = |place: &Place| matches!(place.kind, PlaceKind::Root | PlaceKind::Mount);
 
         let mut sidebar = div()
             .id("sidebar")
