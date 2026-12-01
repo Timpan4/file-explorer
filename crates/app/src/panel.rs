@@ -5,19 +5,24 @@
 use crate::actions::*;
 use crate::file_list::{self, Columns, ROW_HEIGHT};
 use crate::pane::{LoadState, Pane, PaneEvent};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
-use gpui_kit::component::menu::ContextMenuExt as _;
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, container_query, div,
-    prelude::FluentBuilder as _, px,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    container_query, div, prelude::FluentBuilder as _, px,
 };
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub const BAR_HEIGHT: f32 = 36.0;
+const CRUMB_CHEVRON: Pixels = px(12.0);
+const CRUMB_PAD: Pixels = px(6.0);
+const CRUMB_MENU: Pixels = px(24.0);
 
 pub enum PanelEvent {
     /// The panel's last tab was closed.
@@ -105,10 +110,15 @@ impl Panel {
         window.focus(&focus, cx);
     }
 
-    fn sync_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn sync_filter(&self, window: &mut Window, cx: &mut Context<Self>) {
         let filter = self.active_pane().read(cx).filter().to_string();
         self.filter
             .update(cx, |input, cx| input.set_value(filter, window, cx));
+    }
+
+    pub fn set_filter(&self, filter: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_pane(cx, |pane, cx| pane.set_filter(filter, cx));
+        self.sync_filter(window, cx);
     }
 
     fn with_pane(&self, cx: &mut Context<Self>, f: impl FnOnce(&mut Pane, &mut Context<Pane>)) {
@@ -223,18 +233,13 @@ impl Panel {
             return;
         }
         let filter = format!("{}{typed}", self.filter.read(cx).value());
-        self.filter.update(cx, |input, cx| {
-            input.set_value(filter.clone(), window, cx);
-            input.focus(window, cx);
-        });
-        self.with_pane(cx, |pane, cx| pane.set_filter(&filter, cx));
+        self.set_filter(&filter, window, cx);
+        self.filter.update(cx, |input, cx| input.focus(window, cx));
         cx.stop_propagation();
     }
 
     fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.filter
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        self.with_pane(cx, |pane, cx| pane.set_filter("", cx));
+        self.set_filter("", window, cx);
         self.focus_list(window, cx);
     }
 
@@ -404,7 +409,8 @@ impl Panel {
     fn render_breadcrumb(&self, dir: &Path, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let segments = breadcrumb_segments(dir);
-        let last = segments.len().saturating_sub(1);
+        let panel = cx.entity().downgrade();
+        let edit = cx.listener(|this, _, window, cx| this.edit_address(window, cx));
         div()
             .id("breadcrumb")
             .flex()
@@ -414,63 +420,121 @@ impl Panel {
             .items_center()
             .px_1()
             .rounded(px(6.0))
-            .cursor_text()
             .hover(|style| style.bg(theme.secondary))
-            .overflow_hidden()
             .text_sm()
-            .on_click(cx.listener(|this, _, window, cx| this.edit_address(window, cx)))
-            // Capped at the bar width and packed to the end, so a long path clips on
-            // the left and the current folder stays visible.
-            .child(
+            .child(container_query(move |size, window, cx| {
+                let theme = cx.theme();
+                let style = window.text_style();
+                let font_size = style.font_size.to_pixels(window.rem_size());
+                let widths: Vec<_> = segments
+                    .iter()
+                    .map(|(label, _)| {
+                        window
+                            .text_system()
+                            .shape_line(
+                                label.clone(),
+                                font_size,
+                                &[style.to_run(label.len())],
+                                None,
+                            )
+                            .width()
+                            + CRUMB_PAD * 2.0
+                    })
+                    .collect();
+                let start = breadcrumb_start(&widths, size.width);
+                let last = segments.len() - 1;
+                let (hidden, visible) = segments.split_at(start);
                 div()
                     .flex()
                     .items_center()
-                    .justify_end()
-                    .max_w_full()
-                    .overflow_hidden()
-                    .children(
-                        segments
-                            .into_iter()
-                            .enumerate()
-                            .map(|(index, (label, path))| {
-                                let current = index == last;
-                                div()
-                                    .flex()
-                                    .flex_none()
-                                    .items_center()
-                                    .when(index > 0, |el| {
-                                        el.child(
-                                            Icon::new(IconName::ChevronRight)
-                                                .xsmall()
-                                                .text_color(theme.muted_foreground),
-                                        )
+                    .size_full()
+                    .min_w_0()
+                    .when(start > 0, |el| {
+                        let hidden = hidden.to_vec();
+                        let panel = panel.clone();
+                        el.child(
+                            Button::new("breadcrumb-overflow")
+                                .debug_selector(|| "breadcrumb-overflow".into())
+                                .ghost()
+                                .xsmall()
+                                .flex_none()
+                                .w(CRUMB_MENU)
+                                .px_0()
+                                .label("…")
+                                .accessibility_label("Show parent folders")
+                                .tooltip("Show parent folders")
+                                .dropdown_menu(move |menu, _, _| {
+                                    hidden.iter().fold(menu, |menu, (label, path)| {
+                                        let panel = panel.clone();
+                                        let path = path.clone();
+                                        menu.item(PopupMenuItem::new(label.clone()).on_click(
+                                            move |_, window, cx| {
+                                                panel
+                                                    .update(cx, |this, cx| {
+                                                        this.navigate(path.clone(), window, cx)
+                                                    })
+                                                    .ok();
+                                            },
+                                        ))
                                     })
-                                    .child(
-                                        div()
-                                            .id(("crumb", index))
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded(px(4.0))
-                                            .cursor_pointer()
-                                            .text_color(if current {
-                                                theme.foreground
-                                            } else {
-                                                theme.muted_foreground
+                                }),
+                        )
+                    })
+                    .children(visible.iter().enumerate().map(|(offset, (label, path))| {
+                        let index = start + offset;
+                        let current = index == last;
+                        let panel = panel.clone();
+                        let path = path.clone();
+                        div()
+                            .flex()
+                            .min_w_0()
+                            .items_center()
+                            .when(!current, |el| el.flex_none())
+                            .when(index > 0, |el| {
+                                el.child(
+                                    div().flex_none().w(CRUMB_CHEVRON).child(
+                                        Icon::new(IconName::ChevronRight)
+                                            .xsmall()
+                                            .text_color(theme.muted_foreground),
+                                    ),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id(Arc::<Path>::from(path.as_path()))
+                                    .min_w_0()
+                                    .px(CRUMB_PAD)
+                                    .py_0p5()
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .truncate()
+                                    .text_color(if current {
+                                        theme.foreground
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .hover(|style| {
+                                        style.bg(theme.secondary_hover).text_color(theme.foreground)
+                                    })
+                                    .child(label.clone())
+                                    .on_click(move |_, window, cx| {
+                                        panel
+                                            .update(cx, |this, cx| {
+                                                this.navigate(path.clone(), window, cx)
                                             })
-                                            .hover(|style| {
-                                                style
-                                                    .bg(theme.secondary_hover)
-                                                    .text_color(theme.foreground)
-                                            })
-                                            .child(label)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                cx.stop_propagation();
-                                                this.navigate(path.clone(), window, cx);
-                                            })),
-                                    )
-                            }),
-                    ),
-            )
+                                            .ok();
+                                    }),
+                            )
+                    }))
+                    .child(
+                        div()
+                            .id("edit-location")
+                            .flex_1()
+                            .h_full()
+                            .cursor_text()
+                            .on_click(edit),
+                    )
+            }))
     }
 
     fn render_bottom_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -725,12 +789,12 @@ fn tool_button(
 
 /// `(label, path)` for each ancestor of `dir`, root first. The home folder collapses
 /// to one "~" segment.
-fn breadcrumb_segments(dir: &Path) -> Vec<(String, PathBuf)> {
+fn breadcrumb_segments(dir: &Path) -> Vec<(SharedString, PathBuf)> {
     let home = file_explorer_fs::home_dir();
     let (mut segments, rest) = match dir.strip_prefix(&home) {
-        Ok(rest) => (vec![("~".to_string(), home.clone())], rest.to_path_buf()),
+        Ok(rest) => (vec![("~".into(), home.clone())], rest.to_path_buf()),
         Err(_) => (
-            vec![("/".to_string(), PathBuf::from("/"))],
+            vec![("/".into(), PathBuf::from("/"))],
             dir.strip_prefix("/").unwrap_or(dir).to_path_buf(),
         ),
     };
@@ -738,11 +802,34 @@ fn breadcrumb_segments(dir: &Path) -> Vec<(String, PathBuf)> {
     for component in rest.components() {
         path.push(component);
         segments.push((
-            component.as_os_str().to_string_lossy().into_owned(),
+            component
+                .as_os_str()
+                .to_string_lossy()
+                .replace('\n', "\\n")
+                .replace('\r', "\\r")
+                .into(),
             path.clone(),
         ));
     }
     segments
+}
+
+fn breadcrumb_start(widths: &[Pixels], width: Pixels) -> usize {
+    let last = widths.len() - 1;
+    if widths.iter().copied().sum::<Pixels>() + CRUMB_CHEVRON * last as f32 <= width {
+        return 0;
+    }
+
+    let mut total = CRUMB_MENU;
+    let mut start = last;
+    for (index, &label_width) in widths.iter().enumerate().rev() {
+        total += CRUMB_CHEVRON + label_width;
+        if total > width {
+            break;
+        }
+        start = index;
+    }
+    start
 }
 
 fn expand_home(typed: &str) -> PathBuf {
@@ -762,7 +849,7 @@ mod tests {
         let labels = |dir: &Path| {
             breadcrumb_segments(dir)
                 .into_iter()
-                .map(|(label, _)| label)
+                .map(|(label, _)| label.to_string())
                 .collect::<Vec<_>>()
         };
         assert_eq!(labels(&home.join("dev/app")), ["~", "dev", "app"]);
@@ -770,5 +857,44 @@ mod tests {
         assert_eq!(labels(Path::new("/")), ["/"]);
         let last = breadcrumb_segments(&home.join("dev")).pop().unwrap();
         assert_eq!(last.1, home.join("dev"));
+    }
+
+    #[test]
+    fn breadcrumb_elides_only_ancestors_that_do_not_fit() {
+        let widths = [px(20.0), px(100.0), px(32.0), px(50.0)];
+        assert_eq!(breadcrumb_start(&widths, px(238.0)), 0);
+        assert_eq!(breadcrumb_start(&widths, px(130.0)), 2);
+        assert_eq!(breadcrumb_start(&widths, px(129.0)), 3);
+        assert_eq!(breadcrumb_start(&widths, px(50.0)), 3);
+    }
+
+    #[gpui_kit::test]
+    fn breadcrumb_overflow_opens_a_hidden_ancestor(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{Modifiers, size};
+
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.set_global(crate::pane::LiveRefresh(false));
+        });
+        let root = tempfile::tempdir().expect("temp dir");
+        let ancestor = root.path().join("long-parent-folder-to-elide");
+        let current = ancestor.join("another-long-parent-folder").join("current");
+        std::fs::create_dir_all(&current).expect("create folder chain");
+        let (panel, cx) = cx.add_window_view(|window, cx| Panel::new(current, window, cx));
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_resize(size(px(330.0), px(480.0)));
+        cx.run_until_parked();
+
+        let ellipsis = cx
+            .debug_bounds("breadcrumb-overflow")
+            .expect("overflow button");
+        cx.simulate_click(ellipsis.center(), Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+
+        panel.read_with(cx, |panel, cx| {
+            assert_eq!(panel.active_pane().read(cx).dir(), Path::new("/"));
+        });
     }
 }

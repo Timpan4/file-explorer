@@ -125,18 +125,19 @@ fn main() -> anyhow::Result<()> {
         cx.run_until_parked();
     }
 
-    cx.update(|cx| {
-        let pane = workspace.read(cx).active_pane(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        let panel = workspace.read(cx).active_panel().clone();
+        if let Some(filter) = &options.filter {
+            panel.update(cx, |panel, cx| panel.set_filter(filter, window, cx));
+        }
+        let pane = panel.read(cx).active_pane().clone();
         pane.update(cx, |pane, cx| {
-            if let Some(filter) = &options.filter {
-                pane.set_filter(filter, cx);
-            }
             if options.select > 0 {
                 pane.move_cursor_to(1, false, cx);
                 pane.move_cursor(options.select as isize - 1, true, cx);
             }
         });
-    });
+    })?;
     cx.run_until_parked();
 
     if options.rename {
