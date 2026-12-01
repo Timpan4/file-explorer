@@ -51,7 +51,7 @@ Visual changes: render a screenshot offscreen and look at it.
 cargo run --release -p file-explorer --example screenshot -- ~/dev /tmp/shot.png --select 3
 ```
 
-System packages on Arch: `wayland libxkbcommon vulkan-icd-loader fontconfig`. On Debian/Ubuntu: `libwayland-dev libxkbcommon-x11-dev libvulkan-dev libfontconfig-dev libxcb1-dev`.
+System packages on Arch: `wayland libxkbcommon vulkan-icd-loader fontconfig glib2`. On Debian/Ubuntu: `libwayland-dev libxkbcommon-x11-dev libvulkan-dev libfontconfig-dev libxcb1-dev libglib2.0-dev`.
 
 ## Implementation style
 

@@ -1,0 +1,43 @@
+use super::Pane;
+use file_explorer_fs::{self as fs, FsError};
+use gpui_kit::{AppContext as _, Context, Task, Window};
+use std::ffi::OsString;
+use std::path::Path;
+
+impl Pane {
+    /// Creates an empty file, selects it once listed, and starts inline rename.
+    pub fn create_file(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<String, FsError>> {
+        self.set_filter("", cx);
+        self.create_entry(fs::create_file, window, cx)
+    }
+
+    pub(super) fn create_entry(
+        &mut self,
+        create: fn(&Path) -> Result<String, FsError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<String, FsError>> {
+        let dir = self.dir().to_path_buf();
+        let window = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let name = {
+                let dir = dir.clone();
+                cx.background_spawn(async move { create(&dir) }).await?
+            };
+            this.update(cx, |pane, cx| {
+                if pane.dir() == dir {
+                    let raw_name = OsString::from(&name);
+                    pane.select_after_load = Some(raw_name.clone());
+                    pane.rename_after_load = Some((raw_name, window));
+                    pane.refresh(cx);
+                }
+            })
+            .ok();
+            Ok(name)
+        })
+    }
+}

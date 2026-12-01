@@ -8,8 +8,8 @@ use gpui_kit::component::input::{Escape, Input};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Theme};
 use gpui_kit::{
     AnyElement, App, Asset, ClickEvent, ElementId, Entity, ImageCacheError, ImgResourceLoader,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div, img,
+    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Pixels,
+    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div, img,
     prelude::FluentBuilder as _, px, uniform_list,
 };
 use std::path::Path;
@@ -132,7 +132,12 @@ pub fn header(pane: &Entity<Pane>, columns: Columns, cx: &App) -> impl IntoEleme
         })
 }
 
-pub fn body(pane: &Entity<Pane>, columns: Columns, cx: &App) -> AnyElement {
+pub fn body(
+    pane: &Entity<Pane>,
+    columns: Columns,
+    open_context_menu: impl Fn(usize, &MouseDownEvent, &mut Window, &mut App) + Clone + 'static,
+    cx: &App,
+) -> AnyElement {
     let state = pane.read(cx);
     if let LoadState::Failed(message) = state.load_state() {
         return empty_message(message.clone(), cx);
@@ -154,7 +159,14 @@ pub fn body(pane: &Entity<Pane>, columns: Columns, cx: &App) -> AnyElement {
         range
             .filter_map(|position| {
                 let entry_index = *rows.get(position)?;
-                Some(row(&pane_for_rows, position, entry_index, columns, cx))
+                Some(row(
+                    &pane_for_rows,
+                    position,
+                    entry_index,
+                    columns,
+                    open_context_menu.clone(),
+                    cx,
+                ))
             })
             .collect()
     })
@@ -181,6 +193,7 @@ fn row(
     position: usize,
     entry_index: u32,
     columns: Columns,
+    open_context_menu: impl Fn(usize, &MouseDownEvent, &mut Window, &mut App) + 'static,
     cx: &App,
 ) -> AnyElement {
     let state = pane.read(cx);
@@ -214,6 +227,7 @@ fn row(
 
     div()
         .id(ElementId::Path(Path::new(&entry.raw_name).into()))
+        .debug_selector(|| format!("file-row-{}", entry.name))
         .flex()
         .items_center()
         .w_full()
@@ -236,11 +250,9 @@ fn row(
                 });
             }
         })
-        .on_mouse_down(MouseButton::Right, {
-            let pane = pane_for_click.clone();
-            move |_, _window, cx| {
-                pane.update(cx, |pane, cx| pane.select_for_context_menu(position, cx));
-            }
+        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+            cx.stop_propagation();
+            open_context_menu(position, event, window, cx);
         })
         .on_click(move |event: &ClickEvent, _window, cx| {
             if event.click_count() >= 2 {

@@ -31,6 +31,7 @@ actions!(
         Rename,
         TrashSelected,
         CopyPath,
+        OpenContextMenu,
     ]
 );
 
@@ -42,7 +43,9 @@ actions!(
         GoUp,
         Refresh,
         ToggleHidden,
+        NewFile,
         NewFolder,
+        OpenInTerminal,
         NewTab,
         CloseTab,
         NextTab,
@@ -94,7 +97,10 @@ commands! {
     "Go up" => GoUp [WORKSPACE: "alt-up", LIST: "backspace"],
     "Refresh" => Refresh [WORKSPACE: "f5", WORKSPACE: "ctrl-r"],
     "Toggle hidden files" => ToggleHidden [WORKSPACE: "ctrl-h"],
+    "New file" => NewFile [PANEL: "ctrl-alt-n"],
     "New folder" => NewFolder [WORKSPACE: "ctrl-shift-n"],
+    "Open in terminal" => OpenInTerminal [PANEL: "ctrl-shift-t"],
+    "Open context menu" => OpenContextMenu [LIST: "shift-f10"],
     "Rename" => Rename [LIST: "f2"],
     "Move to trash" => TrashSelected [LIST: "delete"],
     "Copy path" => CopyPath [LIST: "ctrl-shift-c"],

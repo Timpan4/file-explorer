@@ -1,0 +1,163 @@
+//! User-initiated desktop launches defined by ADR 0004.
+
+use gio::prelude::*;
+use std::ffi::OsString;
+use std::io;
+use std::path::Path;
+use std::process::Command;
+
+const TERMINALS: &[&str] = &[
+    "cosmic-term",
+    "ghostty",
+    "alacritty",
+    "kitty",
+    "wezterm",
+    "foot",
+    "gnome-terminal",
+    "konsole",
+];
+
+pub(super) fn open_in_terminal(dir: &Path) -> Result<(), String> {
+    open_in_terminal_with(dir, |command| {
+        let status = command.status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "{} exited with {status}",
+                command.get_program().to_string_lossy()
+            )))
+        }
+    })
+}
+
+fn open_in_terminal_with(
+    dir: &Path,
+    mut launch: impl FnMut(&mut Command) -> io::Result<()>,
+) -> Result<(), String> {
+    let failed = |reason: &dyn std::fmt::Display| {
+        format!("Could not open a terminal at {}: {reason}", dir.display())
+    };
+    let mut arg = OsString::from("--dir=");
+    arg.push(dir.as_os_str());
+    match launch(Command::new("xdg-terminal-exec").arg(arg)) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(failed(&error)),
+    }
+
+    for terminal in TERMINALS {
+        match launch(Command::new(terminal).current_dir(dir)) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(failed(&error)),
+        }
+    }
+    Err(failed(
+        &"xdg-terminal-exec is not installed and no fallback terminal was found.",
+    ))
+}
+
+/// GIO's `AppInfo` is thread-bound. Carry its registered identity across executors
+/// and resolve the selected `AppInfo` on the worker that launches it.
+#[derive(Clone)]
+pub(super) struct OpenWithApp {
+    id: String,
+    content_type: gio::glib::GString,
+    pub(super) name: String,
+}
+
+pub(super) fn list_open_with_apps(path: &Path) -> Result<Vec<OpenWithApp>, String> {
+    let file = gio::File::for_path(path);
+    let info = file
+        .query_info(
+            "standard::content-type",
+            gio::FileQueryInfoFlags::NONE,
+            gio::Cancellable::NONE,
+        )
+        .map_err(|error| format!("Could not find apps for {}: {error}", path.display()))?;
+    let Some(content_type) = info.content_type() else {
+        return Ok(Vec::new());
+    };
+    Ok(gio::AppInfo::all_for_type(&content_type)
+        .into_iter()
+        .filter_map(|app| {
+            Some(OpenWithApp {
+                id: app.id()?.into(),
+                content_type: content_type.clone(),
+                name: app.display_name().into(),
+            })
+        })
+        .collect())
+}
+
+pub(super) fn launch_with_app(app: &OpenWithApp, path: &Path) -> Result<(), String> {
+    let failed = |reason: &dyn std::fmt::Display| {
+        format!(
+            "Could not open {} with {}: {reason}",
+            path.display(),
+            app.name
+        )
+    };
+    let handler = gio::AppInfo::all_for_type(&app.content_type)
+        .into_iter()
+        .find(|handler| handler.id().is_some_and(|id| id == app.id))
+        .ok_or_else(|| failed(&"the selected handler is no longer registered."))?;
+    handler
+        .launch(&[gio::File::for_path(path)], gio::AppLaunchContext::NONE)
+        .map_err(|error| failed(&error))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn terminal_keeps_path_bytes_in_one_argument_and_uses_cwd_for_fallbacks() {
+        for dir in ["folder with spaces", "a'quote\"\nand newline", "-rf"] {
+            let path = Path::new(dir);
+            let expected = OsString::from(format!("--dir={dir}"));
+            let mut programs = Vec::new();
+            open_in_terminal_with(path, |command| {
+                programs.push(command.get_program().to_os_string());
+                if command.get_program() == "xdg-terminal-exec" {
+                    assert_eq!(command.get_args().collect::<Vec<_>>(), [&expected]);
+                    assert_eq!(command.get_current_dir(), None);
+                } else {
+                    assert_eq!(command.get_args().len(), 0);
+                    assert_eq!(command.get_current_dir(), Some(path));
+                }
+                if command.get_program() == "konsole" {
+                    Ok(())
+                } else {
+                    Err(io::ErrorKind::NotFound.into())
+                }
+            })
+            .unwrap();
+            let expected_programs = std::iter::once("xdg-terminal-exec")
+                .chain(TERMINALS.iter().copied())
+                .map(OsStr::new)
+                .collect::<Vec<_>>();
+            assert_eq!(programs, expected_programs);
+        }
+    }
+
+    #[test]
+    fn installed_terminal_helper_is_used_without_fallback() {
+        for result in [Ok(()), Err(io::ErrorKind::PermissionDenied)] {
+            let dir = Path::new("/test/terminal");
+            let mut calls = 0;
+            let success = result.is_ok();
+            let launched = open_in_terminal_with(dir, |_| {
+                calls += 1;
+                result.map_err(io::Error::from)
+            });
+            assert_eq!(calls, 1);
+            assert_eq!(launched.is_ok(), success);
+            if let Err(message) = launched {
+                assert!(message.starts_with("Could not open a terminal at /test/terminal:"));
+            }
+        }
+    }
+}

@@ -17,6 +17,7 @@ path = "src/main.rs"
 file-explorer-core.workspace = true
 file-explorer-fs.workspace = true
 gpui-kit.workspace = true
+gio = "0.22.11"
 futures = "0.3.34"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 

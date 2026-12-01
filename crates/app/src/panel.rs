@@ -5,16 +5,17 @@
 use crate::actions::*;
 use crate::file_list::{self, Columns, ROW_HEIGHT};
 use crate::pane::{LoadState, Pane, PaneEvent};
+use context_menu::ContextMenu;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
-    container_query, div, prelude::FluentBuilder as _, px,
+    AppContext as _, Context, Entity, EntityId, EventEmitter, FocusHandle, InteractiveElement as _,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Pixels, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, container_query, div,
+    prelude::FluentBuilder as _, px,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,6 +24,8 @@ pub const BAR_HEIGHT: f32 = 36.0;
 const CRUMB_CHEVRON: Pixels = px(12.0);
 const CRUMB_PAD: Pixels = px(6.0);
 const CRUMB_MENU: Pixels = px(24.0);
+
+mod context_menu;
 
 pub enum PanelEvent {
     /// The panel's last tab was closed.
@@ -45,6 +48,7 @@ pub struct Panel {
     filter: Entity<InputState>,
     /// Last failed action, shown in the bottom bar until the next navigation.
     error: Option<String>,
+    context_menu: Option<ContextMenu>,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -66,6 +70,7 @@ impl Panel {
             editing_address: false,
             filter,
             error: None,
+            context_menu: None,
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
@@ -92,6 +97,7 @@ impl Panel {
     }
 
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
         self.active = index;
         self.editing_address = false;
         self.sync_filter(window, cx);
@@ -260,13 +266,28 @@ impl Panel {
     }
 
     fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_tab_by_id(self.active_pane().entity_id(), window, cx);
+    }
+
+    fn tab_index(&self, id: EntityId) -> Option<usize> {
+        self.tabs.iter().position(|tab| tab.pane.entity_id() == id)
+    }
+
+    fn close_tab_by_id(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.tab_index(id) else {
+            return;
+        };
         if self.tabs.len() == 1 {
             cx.emit(PanelEvent::Closed);
             return;
         }
-        self.tabs.remove(self.active);
-        let index = self.active.min(self.tabs.len() - 1);
-        self.activate(index, window, cx);
+        self.tabs.remove(index);
+        if index == self.active {
+            self.activate(index.min(self.tabs.len() - 1), window, cx);
+        } else {
+            self.active -= usize::from(index < self.active);
+            cx.notify();
+        }
     }
 
     fn cycle_tab(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
@@ -294,10 +315,22 @@ impl Panel {
             .overflow_x_scroll()
             .bg(theme.tab_bar)
             .children(self.tabs.iter().enumerate().map(|(index, tab)| {
+                let id = tab.pane.entity_id();
                 let active = index == self.active;
                 let title = tab.pane.read(cx).title();
+                let close = Button::new(("close-tab", id))
+                    .debug_selector(|| format!("tab-close-{index}"))
+                    .ghost()
+                    .xsmall()
+                    .flex_none()
+                    .icon(IconName::Close)
+                    .accessibility_label(format!("Close {title} tab"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.close_tab_by_id(id, window, cx);
+                    }));
                 div()
-                    .id(("tab", tab.pane.entity_id()))
+                    .id(("tab", id))
                     .flex()
                     .flex_none()
                     .items_center()
@@ -321,9 +354,12 @@ impl Panel {
                             .text_color(theme.warning),
                     )
                     .child(div().truncate().child(title))
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.activate(index, window, cx)),
-                    )
+                    .child(close)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(index) = this.tab_index(id) {
+                            this.activate(index, window, cx);
+                        }
+                    }))
             }))
             .child(
                 div()
@@ -609,6 +645,8 @@ impl Panel {
         let focus = state.focus.clone();
         let scroll = state.scroll.clone();
         let dimmed = state.is_showing_previous_folder();
+        let pane_id = pane.entity_id();
+        let panel = cx.weak_entity();
         div()
             .id("file-list")
             .key_context(FILE_LIST)
@@ -664,21 +702,33 @@ impl Panel {
                 this.with_pane(cx, |p, cx| p.start_rename(window, cx))
             }))
             .on_action(cx.listener(|this, _: &CopyPath, _, cx| {
-                let paths = this.active_pane().read(cx).selected_paths();
-                if !paths.is_empty() {
-                    let text = paths
-                        .iter()
-                        .map(|path| path.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                }
+                context_menu::copy_paths(&this.active_pane().read(cx).selected_paths(), cx);
             }))
             .on_action(cx.listener(|this, _: &TrashSelected, _, cx| {
                 this.with_pane(cx, |p, cx| p.trash_selected(cx))
             }))
+            .on_action(cx.listener(Self::open_keyboard_context_menu))
             .child(container_query(move |size, _window, cx| {
                 let columns = Columns::fit(size.width);
+                let row_panel = panel.clone();
+                let folder_panel = panel.clone();
+                let open_row_menu =
+                    move |position,
+                          event: &gpui_kit::MouseDownEvent,
+                          window: &mut Window,
+                          cx: &mut gpui_kit::App| {
+                        row_panel
+                            .update(cx, |this, cx| {
+                                this.open_context_menu(
+                                    pane_id,
+                                    Some(position),
+                                    event.position,
+                                    window,
+                                    cx,
+                                )
+                            })
+                            .ok();
+                    };
                 div()
                     .flex()
                     .flex_col()
@@ -687,30 +737,33 @@ impl Panel {
                     .child(
                         div()
                             .id("file-list-body")
+                            .debug_selector(|| "file-list-body".into())
                             .relative()
                             .flex_1()
                             .min_h_0()
-                            .child(file_list::body(&pane, columns, cx))
-                            .vertical_scrollbar(&scroll)
-                            .context_menu(move |menu, _window, _cx| {
-                                menu.action_context(focus.clone())
-                                    .menu("Open", Box::new(OpenSelected))
-                                    .menu("Rename", Box::new(Rename))
-                                    .menu("Copy path", Box::new(CopyPath))
-                                    .menu("Move to trash", Box::new(TrashSelected))
-                                    .separator()
-                                    .menu("New folder", Box::new(NewFolder))
-                                    .menu("New tab", Box::new(NewTab))
-                                    .menu("Show hidden files", Box::new(ToggleHidden))
-                                    .menu("Refresh", Box::new(Refresh))
-                            }),
+                            .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                                cx.stop_propagation();
+                                folder_panel
+                                    .update(cx, |this, cx| {
+                                        this.open_context_menu(
+                                            pane_id,
+                                            None,
+                                            event.position,
+                                            window,
+                                            cx,
+                                        )
+                                    })
+                                    .ok();
+                            })
+                            .child(file_list::body(&pane, columns, open_row_menu, cx))
+                            .vertical_scrollbar(&scroll),
                     )
             }))
     }
 }
 
 impl Render for Panel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("panel")
             .key_context(PANEL)
@@ -734,6 +787,8 @@ impl Render for Panel {
                 this.with_pane(cx, |p, cx| p.toggle_hidden(cx))
             }))
             .on_action(cx.listener(Self::new_folder))
+            .on_action(cx.listener(Self::new_file))
+            .on_action(cx.listener(Self::open_terminal_here))
             .on_action(cx.listener(|this, _: &NewTab, window, cx| {
                 let dir = this.active_pane().read(cx).dir().to_path_buf();
                 this.open_tab(dir, window, cx);
@@ -753,6 +808,7 @@ impl Render for Panel {
             .child(self.render_toolbar(cx))
             .child(self.render_list(cx))
             .child(self.render_bottom_bar(cx))
+            .children(self.context_menu.as_ref().map(|menu| menu.render(window)))
     }
 }
 

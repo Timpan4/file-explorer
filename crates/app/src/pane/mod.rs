@@ -35,6 +35,7 @@ struct Listing {
     entries: Arc<Vec<Entry>>,
 }
 
+mod create_file;
 mod file_ops;
 mod load;
 mod rename;
@@ -54,7 +55,7 @@ pub struct Pane {
     revision: u64,
     cancel: Arc<AtomicBool>,
     /// Name to select once the next listing arrives (the folder we came up from, a
-    /// newly created folder).
+    /// newly created entry).
     select_after_load: Option<OsString>,
     /// Folder and file totals, recomputed with the rows.
     counts: Counts,
@@ -65,7 +66,7 @@ pub struct Pane {
     /// Live updates for `listing.dir`. `None` when the folder cannot be watched;
     /// manual refresh still works.
     watcher: Option<Watch>,
-    /// Entry to start renaming once the next listing arrives (a newly created folder).
+    /// Entry to start renaming once the next listing arrives.
     rename_after_load: Option<(OsString, AnyWindowHandle)>,
     rename: Option<Rename>,
     _load_task: Option<Task<()>>,
