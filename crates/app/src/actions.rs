@@ -54,6 +54,8 @@ actions!(
         GoToFolder,
         ToggleSplit,
         FocusOtherPanel,
+        ToggleInspector,
+        ShowInspector,
     ]
 );
 
@@ -100,6 +102,8 @@ commands! {
     "Copy path" => CopyPath [LIST: "ctrl-shift-c"],
     "Toggle split view" => ToggleSplit [WORKSPACE: "ctrl-\\"],
     "Focus other panel" => FocusOtherPanel [LIST: "tab"],
+    "Toggle inspector" => ToggleInspector [WORKSPACE: "ctrl-i", LIST: "space"],
+    "Show inspector" => ShowInspector [],
     "New tab" => NewTab [WORKSPACE: "ctrl-t"],
     "Close tab" => CloseTab [WORKSPACE: "ctrl-w"],
     "Next tab" => NextTab [WORKSPACE: "ctrl-tab"],

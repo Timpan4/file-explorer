@@ -1,0 +1,234 @@
+//! Inspector dock: toggling from the keyboard, following the active pane, and what it
+//! shows for each selection state.
+
+use file_explorer::Workspace;
+use file_explorer::actions::{ShowInspector, ToggleSplit};
+use file_explorer::inspector::Status;
+use gpui_kit::base::Root;
+use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn open<'a>(
+    cx: &'a mut TestAppContext,
+    dir: &Path,
+) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+    cx.update(|cx| {
+        file_explorer::init(cx);
+        cx.set_global(file_explorer::pane::LiveRefresh(false));
+    });
+    let mut workspace = None;
+    let dir = dir.to_path_buf();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| Workspace::new(dir, window, cx));
+        workspace = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    // Focus events carry empty paths for an inactive window.
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    (workspace.expect("window built the workspace"), cx)
+}
+
+/// `notes.txt` (two lines), `other.txt`, and a `folder`, listed folder first.
+fn sample_folder() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("temp dir");
+    fs::create_dir(dir.path().join("folder")).expect("create folder");
+    fs::write(dir.path().join("notes.txt"), "first line\nsecond line\n").expect("write");
+    fs::write(dir.path().join("other.txt"), "other").expect("write");
+    dir
+}
+
+fn inspector_open(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
+    cx.update(|_, cx| workspace.read(cx).inspector().is_some())
+}
+
+fn list_focused(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
+    cx.update(|window, cx| {
+        let pane = workspace.read(cx).active_pane(cx);
+        pane.read(cx).focus.is_focused(window)
+    })
+}
+
+/// Runs `f` on the inspector's status. Panics if the dock is closed.
+fn status<R>(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    f: impl FnOnce(Status<'_>) -> R,
+) -> R {
+    cx.update(|_, cx| {
+        let inspector = workspace.read(cx).inspector().expect("inspector open");
+        f(inspector.read(cx).status())
+    })
+}
+
+fn shown_path(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<PathBuf> {
+    status(workspace, cx, |status| match status {
+        Status::Ready(path) => Some(path.to_path_buf()),
+        _ => None,
+    })
+}
+
+fn rendered(cx: &mut VisualTestContext, selector: &'static str) -> bool {
+    cx.debug_bounds(selector).is_some()
+}
+
+#[gpui_kit::test]
+fn ctrl_i_and_space_toggle_the_dock_and_keep_list_focus(cx: &mut TestAppContext) {
+    let dir = sample_folder();
+    let (workspace, cx) = open(cx, dir.path());
+
+    for key in ["ctrl-i", "space"] {
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+        assert!(inspector_open(&workspace, cx), "{key} opens the dock");
+        assert!(rendered(cx, "inspector-dock"));
+        assert!(list_focused(&workspace, cx), "{key} keeps list focus");
+
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+        assert!(!inspector_open(&workspace, cx), "{key} closes the dock");
+        assert!(!rendered(cx, "inspector-dock"));
+        assert!(list_focused(&workspace, cx));
+    }
+}
+
+/// The filter and address inputs sit outside the list, so inline rename is the case
+/// where `!Input` in the binding context matters.
+#[gpui_kit::test]
+fn space_types_into_inputs_instead_of_toggling(cx: &mut TestAppContext) {
+    let dir = sample_folder();
+    let (workspace, cx) = open(cx, dir.path());
+
+    cx.simulate_keystrokes("down down f2");
+    cx.run_until_parked();
+    let renaming = cx.update(|_, cx| {
+        let pane = workspace.read(cx).active_pane(cx);
+        pane.read(cx).rename_input("notes.txt").is_some()
+    });
+    assert!(renaming, "F2 opens the inline editor");
+    cx.simulate_keystrokes("space");
+    cx.run_until_parked();
+    assert!(
+        !inspector_open(&workspace, cx),
+        "space in rename must not toggle"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes("ctrl-f space");
+    cx.run_until_parked();
+    assert!(
+        !inspector_open(&workspace, cx),
+        "space in the filter must not toggle"
+    );
+}
+
+#[gpui_kit::test]
+fn show_inspector_opens_and_never_closes(cx: &mut TestAppContext) {
+    let dir = sample_folder();
+    let (workspace, cx) = open(cx, dir.path());
+
+    for _ in 0..2 {
+        cx.dispatch_action(ShowInspector);
+        cx.run_until_parked();
+        assert!(inspector_open(&workspace, cx));
+    }
+}
+
+#[gpui_kit::test]
+fn shows_prompt_preview_properties_and_selection_count(cx: &mut TestAppContext) {
+    let dir = sample_folder();
+    let (workspace, cx) = open(cx, dir.path());
+
+    cx.simulate_keystrokes("ctrl-i");
+    cx.run_until_parked();
+    assert!(status(&workspace, cx, |s| s == Status::Empty));
+    assert!(rendered(cx, "inspector-empty"));
+
+    cx.simulate_keystrokes("down down");
+    cx.run_until_parked();
+    assert_eq!(
+        shown_path(&workspace, cx),
+        Some(dir.path().join("notes.txt"))
+    );
+    let text = cx.update(|_, cx| {
+        let inspector = workspace.read(cx).inspector().expect("inspector open");
+        inspector.read(cx).preview_text().map(str::to_owned)
+    });
+    assert_eq!(text.as_deref(), Some("first line\nsecond line\n"));
+    assert!(rendered(cx, "inspector-text"));
+    assert!(rendered(cx, "inspector-properties"));
+
+    cx.simulate_keystrokes("shift-down");
+    cx.run_until_parked();
+    assert!(status(&workspace, cx, |s| s == Status::Many(2)));
+    assert!(rendered(cx, "inspector-multi"));
+    assert!(!rendered(cx, "inspector-text"));
+}
+
+/// Two changes in separate updates with no parking between them: the first load is
+/// still pending when the selection clears, and its result must not land.
+#[gpui_kit::test]
+fn a_load_superseded_mid_flight_never_shows(cx: &mut TestAppContext) {
+    let dir = sample_folder();
+    let (workspace, cx) = open(cx, dir.path());
+    cx.dispatch_action(ShowInspector);
+    cx.run_until_parked();
+
+    let pane = cx.update(|_, cx| workspace.read(cx).active_pane(cx));
+    pane.update(cx, |pane, cx| pane.move_cursor_to(1, false, cx));
+    let loading = status(&workspace, cx, |s| matches!(s, Status::Loading(_)));
+    assert!(loading, "selecting a file starts a load");
+
+    pane.update(cx, |pane, cx| pane.clear_selection(cx));
+    cx.run_until_parked();
+
+    assert!(status(&workspace, cx, |s| s == Status::Empty));
+    assert!(rendered(cx, "inspector-empty"));
+    let text = cx.update(|_, cx| {
+        let inspector = workspace.read(cx).inspector().expect("inspector open");
+        inspector.read(cx).preview_text().is_some()
+    });
+    assert!(!text, "the superseded snapshot is not kept");
+}
+
+#[gpui_kit::test]
+fn follows_the_active_panel_and_tab(cx: &mut TestAppContext) {
+    let dir = sample_folder();
+    let (workspace, cx) = open(cx, dir.path());
+    cx.simulate_keystrokes("ctrl-i down down");
+    cx.run_until_parked();
+    assert_eq!(
+        shown_path(&workspace, cx),
+        Some(dir.path().join("notes.txt"))
+    );
+
+    // The new panel has no cursor row; switching back shows the first panel's again.
+    cx.dispatch_action(ToggleSplit);
+    cx.run_until_parked();
+    assert!(status(&workspace, cx, |s| s == Status::Empty));
+    cx.simulate_keystrokes("end");
+    cx.run_until_parked();
+    assert_eq!(
+        shown_path(&workspace, cx),
+        Some(dir.path().join("other.txt"))
+    );
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    assert_eq!(
+        shown_path(&workspace, cx),
+        Some(dir.path().join("notes.txt"))
+    );
+
+    // A new tab in the active panel starts with nothing selected.
+    cx.simulate_keystrokes("ctrl-t");
+    cx.run_until_parked();
+    assert!(status(&workspace, cx, |s| s == Status::Empty));
+    cx.simulate_keystrokes("ctrl-shift-tab");
+    cx.run_until_parked();
+    assert_eq!(
+        shown_path(&workspace, cx),
+        Some(dir.path().join("notes.txt"))
+    );
+}

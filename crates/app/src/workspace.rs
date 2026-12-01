@@ -7,6 +7,7 @@ mod overlays;
 use crate::actions::*;
 use crate::file_list::ROW_HEIGHT;
 use crate::format;
+use crate::inspector::Inspector;
 use crate::pane::Pane;
 use crate::panel::{BAR_HEIGHT, Panel, PanelEvent};
 use file_explorer_core::RecentFolders;
@@ -27,7 +28,7 @@ const SIDEBAR_WIDTH: f32 = 210.0;
 
 struct PanelSlot {
     panel: Entity<Panel>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 pub struct Workspace {
@@ -42,6 +43,8 @@ pub struct Workspace {
     /// Folders visited this session in any panel.
     recent: RecentFolders,
     overlay: Option<overlays::Overlay>,
+    /// The right-hand dock, following the active pane. `None` while hidden.
+    inspector: Option<Entity<Inspector>>,
 }
 
 fn is_device(place: &Place) -> bool {
@@ -59,6 +62,7 @@ impl Workspace {
             recents_open: true,
             recent: RecentFolders::default(),
             overlay: None,
+            inspector: None,
         };
         workspace.add_panel(start, window, cx);
         workspace.read_usage(cx);
@@ -120,17 +124,54 @@ impl Workspace {
                     && this.active != index
                 {
                     this.active = index;
+                    this.sync_inspector(cx);
                     cx.notify();
                 }
             }
         });
+        // Tab switches notify only the panel.
+        let changed = cx.observe(&panel, |this, _, cx| this.sync_inspector(cx));
         self.panels.push(PanelSlot {
             panel: panel.clone(),
-            _subscriptions: [closed, focused],
+            _subscriptions: [closed, focused, changed],
         });
         self.active = self.panels.len() - 1;
         panel.update(cx, |panel, cx| panel.focus_list(window, cx));
+        self.sync_inspector(cx);
         cx.notify();
+    }
+
+    /// The inspector dock, while it is shown.
+    pub fn inspector(&self) -> Option<&Entity<Inspector>> {
+        self.inspector.as_ref()
+    }
+
+    /// Points the inspector at the active panel's active tab.
+    fn sync_inspector(&self, cx: &mut Context<Self>) {
+        if let Some(inspector) = &self.inspector {
+            let pane = self.active_pane(cx);
+            inspector.update(cx, |inspector, cx| inspector.follow(&pane, cx));
+        }
+    }
+
+    /// Opens or closes the dock. Focus stays where it is, so the list keeps the keys.
+    fn toggle_inspector(&mut self, _: &ToggleInspector, _: &mut Window, cx: &mut Context<Self>) {
+        if self.inspector.take().is_none() {
+            self.open_inspector(cx);
+        }
+        cx.notify();
+    }
+
+    fn show_inspector(&mut self, _: &ShowInspector, _: &mut Window, cx: &mut Context<Self>) {
+        if self.inspector.is_none() {
+            self.open_inspector(cx);
+            cx.notify();
+        }
+    }
+
+    fn open_inspector(&mut self, cx: &mut Context<Self>) {
+        let pane = self.active_pane(cx);
+        self.inspector = Some(cx.new(|cx| Inspector::new(&pane, cx)));
     }
 
     fn close_panel(&mut self, panel: &Entity<Panel>, window: &mut Window, cx: &mut Context<Self>) {
@@ -143,8 +184,10 @@ impl Workspace {
         self.focus_active(window, cx);
     }
 
+    /// Call after `active` changes: focuses its list and re-points the inspector.
     fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_list(window, cx);
+        self.sync_inspector(cx);
         cx.notify();
     }
 
@@ -430,6 +473,8 @@ impl Render for Workspace {
             .text_color(theme.foreground)
             .on_action(cx.listener(Self::toggle_split))
             .on_action(cx.listener(Self::focus_other_panel))
+            .on_action(cx.listener(Self::toggle_inspector))
+            .on_action(cx.listener(Self::show_inspector))
             .on_action(cx.listener(|this, _: &FocusList, window, cx| this.focus_list(window, cx)))
             .on_action(cx.listener(Self::forward_to_panel::<GoBack>))
             .on_action(cx.listener(Self::forward_to_panel::<GoForward>))
@@ -479,6 +524,7 @@ impl Render for Workspace {
                         )
                     })
             }))
+            .children(self.inspector.clone())
             .children(self.overlay.as_ref().map(|overlay| overlay.view.clone()))
     }
 }
