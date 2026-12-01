@@ -3,6 +3,7 @@
 //! panel or tab changes.
 
 mod image;
+mod text_preview;
 
 use crate::actions::ToggleInspector;
 use crate::format;
@@ -12,7 +13,6 @@ use file_explorer_fs::{
     CancelFlag, FileInspection, FsError, InspectKind, InspectLimits, PreviewContent, inspect,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _};
 use gpui_kit::{
     Action as _, AnyElement, AppContext as _, Context, Entity, EntityId, InteractiveElement as _,
@@ -182,6 +182,8 @@ pub struct Inspector {
     target: Target,
     snapshot: Option<Snapshot>,
     loading: bool,
+    /// Text previews wrap long lines unless the user switched to horizontal scrolling.
+    wrap_text: bool,
     /// Set when the running inspection is superseded or the dock closes.
     cancel: Arc<CancelFlag>,
     _load: Option<Task<()>>,
@@ -201,6 +203,7 @@ impl Inspector {
             target: Target::Empty,
             snapshot: None,
             loading: false,
+            wrap_text: true,
             cancel: Arc::default(),
             _load: None,
             _observe_pane: cx.observe(pane, Self::sync),
@@ -414,56 +417,7 @@ impl Inspector {
                 text,
                 truncated,
                 line_count,
-            } => div()
-                .flex()
-                .flex_col()
-                .size_full()
-                .child(
-                    // The frame insets the scroll area from the dock edges; the inner
-                    // padding keeps a gutter after the longest line once scrolled.
-                    div()
-                        .debug_selector(|| "inspector-text-frame".into())
-                        .flex()
-                        .flex_1()
-                        .min_h_0()
-                        .px_3()
-                        .pb_2()
-                        .child(
-                            // `overflow_scrollbar` makes this element the scroll content
-                            // and moves its size onto a wrapper.
-                            div()
-                                .id("inspector-text")
-                                .debug_selector(|| "inspector-text".into())
-                                .flex()
-                                .flex_col()
-                                .items_start()
-                                .size_full()
-                                .rounded(theme.radius)
-                                .bg(theme.secondary)
-                                .font_family(theme.mono_font_family.clone())
-                                .text_xs()
-                                .text_color(theme.foreground)
-                                .whitespace_nowrap()
-                                .child(div().flex_none().p_2().child(text.clone()))
-                                .overflow_scrollbar(),
-                        ),
-                )
-                .when(*truncated, |el| {
-                    el.child(
-                        div()
-                            .flex_none()
-                            .px_3()
-                            .py_1()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!(
-                                "Showing the first {} · {line_count} {}",
-                                format::size(LIMITS.max_text_bytes as u64),
-                                if *line_count == 1 { "line" } else { "lines" }
-                            )),
-                    )
-                })
-                .into_any_element(),
+            } => self.render_text_preview(text, *truncated, *line_count, cx),
             Preview::Image {
                 image,
                 width,
@@ -757,42 +711,5 @@ mod tests {
             assert_eq!(inspector.status(), Status::Empty);
             assert!(inspector.snapshot.is_none());
         });
-    }
-
-    #[gpui_kit::test]
-    fn text_preview_is_inset_from_the_dock_and_scrolls_long_lines(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
-        use gpui_kit::size;
-
-        cx.update(|cx| {
-            crate::init(cx);
-            cx.set_global(crate::pane::LiveRefresh(false));
-        });
-        let dir = tempfile::tempdir().expect("temp dir");
-        std::fs::write(dir.path().join("long.txt"), "word ".repeat(200)).expect("write file");
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            crate::Workspace::new(dir.path().to_path_buf(), window, cx)
-        });
-        cx.update(|window, _| window.activate_window());
-        cx.simulate_resize(size(px(960.0), px(640.0)));
-        cx.run_until_parked();
-        cx.simulate_keystrokes("down ctrl-i");
-        cx.run_until_parked();
-
-        let mut bounds = |selector| cx.debug_bounds(selector).expect(selector);
-        let dock = bounds("inspector-dock");
-        let frame = bounds("inspector-text-frame");
-        // The scroll content: as wide as its longest line.
-        let content = bounds("inspector-text");
-        assert_eq!(frame.right(), dock.right());
-        assert!(
-            content.left() > frame.left(),
-            "the preview has no inset from the dock"
-        );
-        assert!(
-            content.size.width > frame.size.width,
-            "a long line is wrapped or cut instead of scrolling"
-        );
     }
 }
