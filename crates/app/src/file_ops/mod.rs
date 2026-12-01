@@ -3,6 +3,8 @@ mod clipboard;
 use clipboard::CutGeneration;
 pub(crate) use clipboard::{ClipboardMode, FileClipboard};
 
+use crate::glass::{Glass, GlassStyled as _};
+use crate::motion::{self, Enter, Speed};
 use crate::{actions::FocusList, format, panel::BAR_HEIGHT};
 use file_explorer_core::{
     ConflictChoice, ConflictResolution, ItemOutcome, ItemReport, TransferKind, TransferProgress,
@@ -533,11 +535,12 @@ impl FileOpsQueue {
 impl Render for FileOpsQueue {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let glass = Glass::of(cx);
         let idle = self.active.is_none() && self.summary == TransferSummary::default();
         if idle {
             return div().into_any_element();
         }
-        div()
+        let bar = div()
             .debug_selector(|| "file-ops-bar".into())
             .flex_none()
             .flex()
@@ -556,8 +559,8 @@ impl Render for FileOpsQueue {
                         .max_h(window.viewport_size().height / 2.)
                         .overflow_y_scroll()
                         .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.background)
+                        .border_color(glass.hairline)
+                        .glass_floating(cx)
                         .text_color(theme.danger)
                         .p_2()
                         .children(
@@ -576,14 +579,16 @@ impl Render for FileOpsQueue {
                     .flex()
                     .items_center()
                     .border_t_1()
-                    .border_color(theme.border)
-                    .bg(theme.background)
+                    .border_color(glass.hairline)
+                    .bg(glass.content)
                     .map(|bar| match &self.active {
                         Some(job) => bar.child(self.active_strip(job, cx)),
                         None => bar.child(self.outcome_strip(cx)),
                     }),
-            )
-            .into_any_element()
+            );
+        // The idle branch renders no animated element, so the bar rises in again
+        // each time the queue leaves idle.
+        motion::enter(bar, "file-ops-enter", Enter::Rise, Speed::Fast, cx)
     }
 }
 

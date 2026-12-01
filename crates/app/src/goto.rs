@@ -1,6 +1,7 @@
 //! The GoTo bar: recent folders when empty, child-folder completion while a path
 //! is typed. Folder reads run in the background and stale results are dropped.
 
+use crate::glass::Glass;
 use crate::overlay::{self, OverlayEvent};
 use file_explorer_core::{
     accept_completion, display_path, fuzzy_rank, parse_path_query, rank_completions,
@@ -359,6 +360,7 @@ impl GoTo {
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
         let theme = cx.theme();
+        let glass = Glass::of(cx);
         let highlighted = self.highlight == Some(index);
         let detail = match &candidate.kind {
             CandidateKind::Parent => Some("open this folder"),
@@ -381,9 +383,7 @@ impl GoTo {
             .when(highlighted, |el| {
                 el.bg(theme.accent).text_color(theme.accent_foreground)
             })
-            .when(!highlighted, |el| {
-                el.hover(|style| style.bg(theme.list_hover))
-            })
+            .when(!highlighted, |el| el.hover(|style| style.bg(glass.hover)))
             .child(
                 Icon::new(IconName::Folder)
                     .small()
@@ -417,6 +417,7 @@ impl Render for GoTo {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let list = self.render_list(cx);
         let theme = cx.theme();
+        let glass = Glass::of(cx);
         let hint = |key: &'static str, label: &'static str| {
             h_flex()
                 .gap_1()
@@ -449,7 +450,7 @@ impl Render for GoTo {
                         .flex_none()
                         .px_3()
                         .border_b_1()
-                        .border_color(theme.border)
+                        .border_color(glass.hairline)
                         .child(
                             Input::new(&self.input)
                                 .prefix(
@@ -468,7 +469,7 @@ impl Render for GoTo {
                         .px_3()
                         .py_1p5()
                         .border_t_1()
-                        .border_color(theme.border)
+                        .border_color(glass.hairline)
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(hint("Enter", "open"))
