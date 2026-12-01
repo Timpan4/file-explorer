@@ -85,7 +85,7 @@ impl Entry {
         }
     }
 
-    /// Lower-cased extension used for the "Type" column and type sorting.
+    /// The text after the last dot of a file name, as written; folders have none.
     pub fn extension(&self) -> Option<&str> {
         if self.kind.is_navigable() {
             return None;

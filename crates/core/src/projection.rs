@@ -1,3 +1,4 @@
+use crate::file_type::{TypeLabel, type_label};
 use crate::{Entry, fuzzy::fuzzy_score, natural_cmp};
 use std::cmp::Ordering;
 
@@ -86,11 +87,29 @@ pub fn project(entries: &[Entry], filter: &str, show_hidden: bool, sort: SortSpe
         .map(|(index, _)| index as u32)
         .collect();
 
-    rows.sort_by(|&left, &right| compare(&entries[left as usize], &entries[right as usize], sort));
+    // Labels are looked up once per entry, not once per comparison.
+    let type_labels: Vec<TypeLabel<'_>> = if sort.field == SortField::Type {
+        entries
+            .iter()
+            .map(|entry| type_label(entry.kind, &entry.name))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    rows.sort_by(|&left, &right| {
+        let (left, right) = (left as usize, right as usize);
+        let by_type = || type_labels[left].cmp(&type_labels[right]);
+        compare(&entries[left], &entries[right], sort, by_type)
+    });
     rows
 }
 
-fn compare(left: &Entry, right: &Entry, sort: SortSpec) -> Ordering {
+fn compare(
+    left: &Entry,
+    right: &Entry,
+    sort: SortSpec,
+    by_type: impl FnOnce() -> Ordering,
+) -> Ordering {
     let folders_first = right.kind.is_navigable().cmp(&left.kind.is_navigable());
     if folders_first != Ordering::Equal {
         return folders_first;
@@ -98,17 +117,7 @@ fn compare(left: &Entry, right: &Entry, sort: SortSpec) -> Ordering {
 
     let by_field = match sort.field {
         SortField::Name => Ordering::Equal,
-        SortField::Type => match (left.extension(), right.extension()) {
-            (Some(l), Some(r)) if l.is_ascii() && r.is_ascii() => l
-                .bytes()
-                .map(|byte| byte.to_ascii_lowercase())
-                .cmp(r.bytes().map(|byte| byte.to_ascii_lowercase())),
-            (Some(l), Some(r)) => l
-                .chars()
-                .flat_map(char::to_lowercase)
-                .cmp(r.chars().flat_map(char::to_lowercase)),
-            (l, r) => l.is_some().cmp(&r.is_some()),
-        },
+        SortField::Type => by_type(),
         SortField::Modified => modified(left).cmp(&modified(right)),
         SortField::Size => size(left).cmp(&size(right)),
     };
@@ -223,21 +232,40 @@ mod tests {
     }
 
     #[test]
-    fn type_sort_ignores_extension_case_and_puts_bare_names_first() {
+    fn type_sort_follows_descriptive_labels() {
         let entries = vec![
             file("b.TXT", 1),
+            file("run.sh", 1),
             file("Makefile", 1),
             file("a.md", 1),
+            file("logo.png", 1),
             file("c.txt", 1),
+            file("setup.bash", 1),
+            file("model.foo", 1),
+            file("notes", 1),
+            Entry::new("src", EntryKind::Directory),
         ];
         let sort = SortSpec {
             field: SortField::Type,
             direction: SortDirection::Ascending,
         };
         let rows = project(&entries, "", false, sort);
+        // Folder, Bash script, File, FOO file, Makefile, Markdown, Plain text x2,
+        // PNG image, Shell script.
         assert_eq!(
             names(&entries, &rows),
-            ["Makefile", "a.md", "b.TXT", "c.txt"]
+            [
+                "src",
+                "setup.bash",
+                "notes",
+                "model.foo",
+                "Makefile",
+                "a.md",
+                "b.TXT",
+                "c.txt",
+                "logo.png",
+                "run.sh",
+            ]
         );
     }
 
