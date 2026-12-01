@@ -1,0 +1,295 @@
+//! One panel: its tab strip, toolbar (navigation and breadcrumb/address), the active
+//! tab's file list, and a bottom bar with the filter and counts. The window shows one
+//! panel or two side by side.
+
+use crate::actions::*;
+use crate::file_ops::{FileClipboard, FileCommand};
+use crate::pane::{Pane, PaneEvent};
+use context_menu::ContextMenu;
+use file_explorer_core::TransferRequest;
+use gpui_kit::component::input::InputState;
+use gpui_kit::{
+    AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, Render, SharedString, Styled as _, Subscription,
+    Window, div,
+};
+use std::path::PathBuf;
+
+pub const BAR_HEIGHT: f32 = 36.0;
+
+mod bottom_bar;
+mod breadcrumb;
+mod context_menu;
+pub(crate) mod drag_drop;
+mod list;
+mod tabs;
+mod toolbar;
+
+pub(crate) enum PanelEvent {
+    /// The panel's last tab was closed.
+    Closed,
+    /// One of the panel's tabs arrived at a folder.
+    Visited(PathBuf),
+    FileOperation(FileCommand),
+    DropTransfer(TransferRequest),
+}
+
+struct Tab {
+    pane: Entity<Pane>,
+    _subscription: Subscription,
+}
+
+pub struct Panel {
+    tabs: Vec<Tab>,
+    active: usize,
+    address: Entity<InputState>,
+    /// The toolbar shows a clickable breadcrumb until the user asks to type a path.
+    editing_address: bool,
+    filter: Entity<InputState>,
+    /// Last failed action, shown in the bottom bar until the next navigation.
+    error: Option<String>,
+    context_menu: Option<ContextMenu>,
+    clipboard: Entity<FileClipboard>,
+    focus: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<PanelEvent> for Panel {}
+
+impl Panel {
+    pub fn new(start: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let clipboard = cx.new(|_| FileClipboard::default());
+        Self::with_clipboard(start, clipboard, window, cx)
+    }
+
+    pub(crate) fn with_clipboard(
+        start: PathBuf,
+        clipboard: Entity<FileClipboard>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let address = cx.new(|cx| InputState::new(window, cx));
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
+        let subscriptions = vec![
+            cx.subscribe_in(&address, window, Self::on_address_event),
+            cx.subscribe_in(&filter, window, Self::on_filter_event),
+            cx.observe(&clipboard, |_, _, cx| cx.notify()),
+        ];
+        let mut panel = Self {
+            tabs: Vec::new(),
+            active: 0,
+            address,
+            editing_address: false,
+            filter,
+            error: None,
+            context_menu: None,
+            clipboard,
+            focus: cx.focus_handle(),
+            _subscriptions: subscriptions,
+        };
+        panel.open_tab(start, window, cx);
+        panel
+    }
+
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus
+    }
+
+    pub fn active_pane(&self) -> &Entity<Pane> {
+        &self.tabs[self.active].pane
+    }
+
+    pub(crate) fn panes(&self) -> impl Iterator<Item = &Entity<Pane>> {
+        self.tabs.iter().map(|tab| &tab.pane)
+    }
+
+    fn file_operation(&self, cx: &mut Context<Self>, command: impl FnOnce(&Pane) -> FileCommand) {
+        let command = command(self.active_pane().read(cx));
+        self.emit_file_command(command, cx);
+    }
+
+    fn emit_file_command(&self, command: FileCommand, cx: &mut Context<Self>) {
+        cx.emit(PanelEvent::FileOperation(command));
+    }
+
+    pub fn navigate(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_pane()
+            .update(cx, |pane, cx| pane.navigate(dir, cx));
+        self.focus_list(window, cx);
+    }
+
+    pub fn focus_list(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.active_pane().read(cx).focus.clone();
+        window.focus(&focus, cx);
+    }
+
+    fn with_pane(&self, cx: &mut Context<Self>, f: impl FnOnce(&mut Pane, &mut Context<Pane>)) {
+        self.active_pane().update(cx, f);
+    }
+
+    fn on_pane_event(
+        &mut self,
+        pane: &Entity<Pane>,
+        event: &PaneEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            PaneEvent::Navigated => {
+                self.error = None;
+                cx.emit(PanelEvent::Visited(pane.read(cx).dir().to_path_buf()));
+                if pane == self.active_pane() {
+                    self.editing_address = false;
+                    self.sync_filter(window, cx);
+                }
+            }
+            PaneEvent::Failed(message) => self.error = Some(message.clone()),
+        }
+        cx.notify();
+    }
+
+    fn new_folder(&mut self, _: &NewFolder, window: &mut Window, cx: &mut Context<Self>) {
+        let task = self
+            .active_pane()
+            .update(cx, |pane, cx| pane.new_folder(window, cx));
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = task.await {
+                this.update(cx, |panel, cx| {
+                    panel.error = Some(format!("New folder failed: {error}"));
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+}
+
+impl Render for Panel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("panel")
+            .key_context(PANEL)
+            .track_focus(&self.focus)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .on_action(
+                cx.listener(|this, _: &GoBack, _, cx| this.with_pane(cx, |p, cx| p.go_back(cx))),
+            )
+            .on_action(cx.listener(|this, _: &GoForward, _, cx| {
+                this.with_pane(cx, |p, cx| p.go_forward(cx))
+            }))
+            .on_action(cx.listener(|this, _: &GoUp, _, cx| this.with_pane(cx, |p, cx| p.go_up(cx))))
+            .on_action(
+                cx.listener(|this, _: &Refresh, _, cx| this.with_pane(cx, |p, cx| p.refresh(cx))),
+            )
+            .on_action(cx.listener(|this, _: &ToggleHidden, _, cx| {
+                this.with_pane(cx, |p, cx| p.toggle_hidden(cx))
+            }))
+            .on_action(cx.listener(Self::new_folder))
+            .on_action(cx.listener(Self::new_file))
+            .on_action(cx.listener(Self::open_terminal_here))
+            .on_action(cx.listener(|this, _: &NewTab, window, cx| {
+                let dir = this.active_pane().read(cx).dir().to_path_buf();
+                this.open_tab(dir, window, cx);
+            }))
+            .on_action(cx.listener(Self::close_tab))
+            .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle_tab(1, window, cx)))
+            .on_action(
+                cx.listener(|this, _: &PreviousTab, window, cx| this.cycle_tab(-1, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &FocusAddress, window, cx| this.edit_address(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &FocusFilter, window, cx| {
+                this.filter.update(cx, |input, cx| input.focus(window, cx));
+            }))
+            .child(self.render_tabs(cx))
+            .child(self.render_toolbar(cx))
+            .child(self.render_list(cx))
+            .child(self.render_bottom_bar(cx))
+            .children(self.context_menu.as_ref().map(|menu| menu.render(window)))
+    }
+}
+
+/// Width of `text` in the current font at `font_size`.
+fn shaped_width(window: &Window, text: SharedString, font_size: Pixels) -> Pixels {
+    let run = window.text_style().to_run(text.len());
+    window
+        .text_system()
+        .shape_line(text, font_size, &[run], None)
+        .width()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::breadcrumb::CRUMB_INSET;
+    use gpui_kit::{Pixels, px};
+
+    /// A 225px panel is what a 960px window leaves each panel with the sidebar, a
+    /// split, and the inspector open.
+    #[gpui_kit::test]
+    fn narrow_panel_keeps_the_folder_name_and_the_filter(cx: &mut gpui_kit::TestAppContext) {
+        use crate::workspace::SIDEBAR_WIDTH;
+        use crate::{Workspace, inspector::WIDTH as INSPECTOR_WIDTH};
+        use gpui_kit::{Bounds, Modifiers, size};
+
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.set_global(crate::pane::LiveRefresh(false));
+        });
+        let root = tempfile::tempdir().expect("temp dir");
+        let current = root.path().join("quarterly-reports-archive-2026");
+        std::fs::create_dir(&current).expect("create folder");
+        std::fs::write(current.join("notes.txt"), "data").expect("write file");
+        let (workspace, cx) = cx.add_window_view(|window, cx| Workspace::new(current, window, cx));
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_resize(size(px(SIDEBAR_WIDTH + 225.0 + INSPECTOR_WIDTH), px(640.0)));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down ctrl-i");
+        cx.run_until_parked();
+        assert!(workspace.read_with(cx, |workspace, _| workspace.inspector().is_some()));
+
+        let bounds = |cx: &mut gpui_kit::VisualTestContext, selector| {
+            cx.debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} is not rendered"))
+        };
+        let breadcrumb = bounds(cx, "breadcrumb");
+        let label = bounds(cx, "breadcrumb-current");
+        assert!(cx.debug_bounds("breadcrumb-overflow").is_none());
+        assert!(cx.debug_bounds("toggle-search").is_none());
+        assert_eq!(label.left(), breadcrumb.left() + CRUMB_INSET);
+        assert_eq!(label.right(), breadcrumb.right() - CRUMB_INSET);
+
+        let body = bounds(cx, "file-list-body");
+        let mut previous: Option<Bounds<Pixels>> = None;
+        for selector in ["filter-input", "bottom-counts", "bottom-status"] {
+            let Some(item) = cx.debug_bounds(selector) else {
+                continue;
+            };
+            assert!(item.size.width > px(0.0), "{selector} collapsed");
+            if let Some(previous) = previous {
+                assert!(previous.right() <= item.left(), "{selector} overlaps");
+            }
+            assert!(
+                item.right() <= body.right(),
+                "{selector} overflows the panel"
+            );
+            previous = Some(item);
+        }
+
+        cx.simulate_resize(size(px(1400.0), px(640.0)));
+        cx.run_until_parked();
+        let toggle = bounds(cx, "toggle-inspector").center();
+        cx.simulate_click(toggle, Modifiers::none());
+        cx.run_until_parked();
+        assert!(workspace.read_with(cx, |workspace, _| workspace.inspector().is_none()));
+        let search = bounds(cx, "toggle-search").center();
+        cx.simulate_click(search, Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| workspace.read(cx).search_results(cx).is_some()));
+    }
+}
