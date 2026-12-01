@@ -8,7 +8,8 @@ use std::path::PathBuf;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SearchQuery {
     pub text: String,
-    /// Descend into `.git`, `target` and `node_modules`.
+    /// Descend into `.git`, `target` and `node_modules`. `.git` is also hidden, so it
+    /// needs `include_hidden` too.
     pub include_ignored: bool,
     /// Include names that start with a dot.
     pub include_hidden: bool,
