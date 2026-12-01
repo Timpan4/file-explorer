@@ -2,14 +2,18 @@
 //! load status. Also owns type-to-filter from the list.
 
 use super::toolbar::TOOL_GAP;
-use super::{BAR_HEIGHT, Panel, shaped_width};
+use super::{BAR_HEIGHT, DENSITY_STEP_PX, Panel, shaped_width};
+use crate::actions::*;
 use crate::pane::LoadState;
+use file_explorer_core::ViewMode;
+use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Size};
 use gpui_kit::{
-    Context, Entity, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
-    Pixels, Rems, SharedString, Styled as _, Window, container_query, div,
-    prelude::FluentBuilder as _, px,
+    Action, Context, Div, Entity, InteractiveElement as _, IntoElement, KeyDownEvent,
+    ParentElement as _, Pixels, Rems, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled as _, Window, container_query, div, prelude::FluentBuilder as _, px,
 };
 
 const FILTER_WIDTH: Pixels = px(240.0);
@@ -22,6 +26,8 @@ const COUNT_SPACER: Pixels = px(8.0);
 const INPUT_FONT: Rems = Rems(0.875);
 const INPUT_ICON: Pixels = px(14.0);
 const INPUT_GAP: Pixels = px(4.0);
+/// Square buttons of the view switcher; they fit the bar with room to spare.
+const VIEW_BUTTON: Pixels = px(22.0);
 
 impl Panel {
     pub(super) fn sync_filter(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -90,6 +96,7 @@ impl Panel {
     }
 
     pub(super) fn render_bottom_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (view, view_buttons, density) = self.render_view_switcher(cx);
         let theme = cx.theme();
         let pane = self.active_pane().read(cx);
         let counts = pane.counts();
@@ -148,11 +155,29 @@ impl Panel {
                     + COUNT_SPACER
                     + TOOL_GAP * 4.0;
                 let status_width = shaped_width(window, status.clone(), font_size);
-                // The error slot sits between the filter and the counts, so it adds a gap.
-                let show_counts = size.width >= filter_floor + BOTTOM_GAP * 2.0 + counts_width;
+                let view_width = VIEW_BUTTON * view_buttons as f32
+                    + TOOL_GAP * view_buttons.saturating_sub(1) as f32
+                    + density.as_ref().map_or(px(0.0), |density| {
+                        shaped_width(window, density.clone(), font_size) + TOOL_GAP
+                    });
+                // The error slot sits after the filter, so every item past it adds a gap.
+                // The view switcher goes first, then the counts and the status.
+                let show_view = size.width >= filter_floor + BOTTOM_GAP * 2.0 + view_width;
+                let view_used = if show_view {
+                    view_width + BOTTOM_GAP
+                } else {
+                    px(0.0)
+                };
+                let show_counts =
+                    size.width >= filter_floor + BOTTOM_GAP * 2.0 + view_used + counts_width;
                 let show_status = show_counts
                     && !status.is_empty()
-                    && size.width >= filter_floor + BOTTOM_GAP * 3.0 + counts_width + status_width;
+                    && size.width
+                        >= filter_floor
+                            + BOTTOM_GAP * 3.0
+                            + view_used
+                            + counts_width
+                            + status_width;
                 div()
                     .flex()
                     .items_center()
@@ -183,6 +208,110 @@ impl Panel {
                                 .child(status),
                         )
                     })
+                    .when(show_view, |el| el.child(view))
             }))
     }
+
+    /// Details and grid toggles, plus the tile scale and its zoom buttons in the
+    /// grid. Returns the element, its button count, and the scale label.
+    fn render_view_switcher(&self, cx: &mut Context<Self>) -> (Div, usize, Option<SharedString>) {
+        let grid = matches!(self.view_mode, ViewMode::Grid(_));
+        let density = match self.view_mode {
+            ViewMode::Grid(density) => {
+                Some(SharedString::from(format!("{}%", density.percentage())))
+            }
+            ViewMode::Details => None,
+        };
+        let mut buttons = 2;
+        let mut view = div()
+            .debug_selector(|| "bottom-view".into())
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(TOOL_GAP);
+        if let Some(density) = density.clone() {
+            buttons += 2;
+            view = view
+                .child(view_button(
+                    "zoom-out",
+                    AssetIcon::Minus,
+                    "Smaller tiles",
+                    &ZoomOut,
+                    false,
+                    cx,
+                    |this, cx| this.zoom(Some(-DENSITY_STEP_PX), cx),
+                ))
+                .child(
+                    div()
+                        .debug_selector(|| "grid-density".into())
+                        .flex_none()
+                        .child(density),
+                )
+                .child(view_button(
+                    "zoom-in",
+                    AssetIcon::Plus,
+                    "Larger tiles",
+                    &ZoomIn,
+                    false,
+                    cx,
+                    |this, cx| this.zoom(Some(DENSITY_STEP_PX), cx),
+                ));
+        }
+        view = view
+            .child(view_button(
+                "view-details",
+                AssetIcon::List,
+                "Details view",
+                &ViewDetails,
+                !grid,
+                cx,
+                |this, cx| this.set_view_mode(ViewMode::Details, cx),
+            ))
+            .child(view_button(
+                "view-grid",
+                AssetIcon::LayoutGrid,
+                "Grid view",
+                &ViewGrid,
+                grid,
+                cx,
+                |this, cx| this.set_view_mode(ViewMode::Grid(this.density), cx),
+            ));
+        (view, buttons, density)
+    }
+}
+
+fn view_button(
+    id: &'static str,
+    icon: AssetIcon,
+    label: &'static str,
+    action: &'static dyn Action,
+    active: bool,
+    cx: &mut Context<Panel>,
+    on_click: impl Fn(&mut Panel, &mut Context<Panel>) + 'static,
+) -> Stateful<Div> {
+    let theme = cx.theme();
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(VIEW_BUTTON)
+        .rounded(px(4.0))
+        .cursor_pointer()
+        .text_color(if active {
+            theme.foreground
+        } else {
+            theme.muted_foreground
+        })
+        .when(active, |el| el.bg(theme.secondary))
+        .hover(|style| style.bg(theme.secondary_hover))
+        .child(Icon::new(icon).xsmall())
+        .tooltip(move |window, cx| {
+            Tooltip::new(label)
+                .action(action, Some(PANEL))
+                .build(window, cx)
+        })
+        .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
 }

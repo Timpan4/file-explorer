@@ -2,7 +2,7 @@
 //! entry. It follows one pane at a time; the workspace re-points it when the active
 //! panel or tab changes.
 
-mod image;
+pub(crate) mod image;
 mod text_preview;
 
 use crate::actions::ToggleInspector;

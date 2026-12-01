@@ -10,10 +10,10 @@ use file_explorer_fs::icons::{IconCatalog, IconNames};
 use gpui_kit::component::input::{Escape, Input};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Theme};
 use gpui_kit::{
-    AnyElement, App, Asset, ClickEvent, ElementId, Entity, ImageCacheError, ImgResourceLoader,
+    AnyElement, App, Asset, ClickEvent, Div, ElementId, Entity, ImageCacheError, ImgResourceLoader,
     InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Pixels,
-    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, WeakEntity,
-    Window, div, img, prelude::FluentBuilder as _, px, uniform_list,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
+    WeakEntity, Window, div, img, prelude::FluentBuilder as _, px, uniform_list,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -216,7 +216,7 @@ pub(crate) fn body(
         .into_any_element()
 }
 
-fn empty_message(message: impl Into<SharedString>, cx: &App) -> AnyElement {
+pub(crate) fn empty_message(message: impl Into<SharedString>, cx: &App) -> AnyElement {
     div()
         .flex()
         .size_full()
@@ -241,14 +241,11 @@ fn row(
     let state = pane.read(cx);
     let entry = &state.entries()[entry_index as usize];
     let selected = state.selection().is_selected(entry_index);
-    let preserve_on_drag = selected && state.selection().len() > 1;
     let cursor = state.selection().cursor() == Some(entry_index);
     let path = state.entry_path(entry_index);
     let cut = interactions.clipboard.read(cx).is_cut(&path);
-    let open_context_menu = interactions.open_context_menu.clone();
     let theme = cx.theme();
-    let pane_for_click = pane.clone();
-    let icon = row_icon(pane, entry_index, entry, cx);
+    let icon = entry_icon(pane, entry_index, entry, ICON_SIZE, |icon| icon.small(), cx);
     let (modified, size) = match entry.metadata {
         Some(metadata) => (
             metadata.modified.map(format::modified).unwrap_or_default(),
@@ -262,7 +259,7 @@ fn row(
     };
     let kind = format::entry_type(entry.kind, &entry.name);
 
-    div()
+    let row = div()
         .id(ElementId::Path(Path::new(&entry.raw_name).into()))
         .debug_selector(|| format!("file-row-{}", entry.name))
         .flex()
@@ -277,7 +274,65 @@ fn row(
         .when(selected, |el| el.bg(selection_fill(theme)))
         .when(!selected, |el| el.hover(|style| style.bg(theme.list_hover)))
         .when(cursor, |el| el.border_color(theme.blue))
-        .when(entry.hidden, |el| el.opacity(0.6))
+        .when(entry.hidden, |el| el.opacity(0.6));
+    bind_entry(row, pane, position, entry_index, interactions, cx)
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap(px(ICON_GAP))
+                .px(px(CELL_PADDING))
+                .when(cut, |el| {
+                    el.opacity(0.5)
+                        .debug_selector(|| format!("cut-file-row-{}", entry.name))
+                })
+                .child(icon)
+                .child(name_cell(pane, entry, cx)),
+        )
+        .when(columns.modified, |el| {
+            el.child(
+                cell(modified, MODIFIED_WIDTH, theme.muted_foreground)
+                    .debug_selector(|| format!("modified-cell-{}", entry.name)),
+            )
+        })
+        .when(columns.kind, |el| {
+            el.child(
+                cell(kind, TYPE_WIDTH, theme.muted_foreground)
+                    .debug_selector(|| format!("type-cell-{}", entry.name)),
+            )
+        })
+        .when(columns.size, |el| {
+            el.child(
+                cell(size, SIZE_WIDTH, theme.muted_foreground)
+                    .justify_end()
+                    .debug_selector(|| format!("size-cell-{}", entry.name)),
+            )
+        })
+        .into_any_element()
+}
+
+/// Selection clicks, double-click to open, the context menu, and drag and drop for
+/// the entry at display `position`. Details rows and grid tiles share it.
+pub(crate) fn bind_entry(
+    element: Stateful<Div>,
+    pane: &Entity<Pane>,
+    position: usize,
+    entry_index: u32,
+    interactions: &Interactions<
+        impl Fn(usize, &MouseDownEvent, &mut Window, &mut App) + Clone + 'static,
+    >,
+    cx: &App,
+) -> Stateful<Div> {
+    let state = pane.read(cx);
+    let entry = &state.entries()[entry_index as usize];
+    let selected = state.selection().is_selected(entry_index);
+    let preserve_on_drag = selected && state.selection().len() > 1;
+    let path = state.entry_path(entry_index);
+    let open_context_menu = interactions.open_context_menu.clone();
+    let pane_for_click = pane.clone();
+    element
         .on_mouse_down(MouseButton::Left, {
             let pane = pane_for_click.clone();
             move |event, _window, cx| {
@@ -319,41 +374,6 @@ fn row(
                 drag_row(el, pane.clone(), entry_index, path)
             })
         })
-        .child(
-            div()
-                .flex()
-                .flex_1()
-                .min_w_0()
-                .items_center()
-                .gap(px(ICON_GAP))
-                .px(px(CELL_PADDING))
-                .when(cut, |el| {
-                    el.opacity(0.5)
-                        .debug_selector(|| format!("cut-file-row-{}", entry.name))
-                })
-                .child(icon)
-                .child(name_cell(pane, entry, cx)),
-        )
-        .when(columns.modified, |el| {
-            el.child(
-                cell(modified, MODIFIED_WIDTH, theme.muted_foreground)
-                    .debug_selector(|| format!("modified-cell-{}", entry.name)),
-            )
-        })
-        .when(columns.kind, |el| {
-            el.child(
-                cell(kind, TYPE_WIDTH, theme.muted_foreground)
-                    .debug_selector(|| format!("type-cell-{}", entry.name)),
-            )
-        })
-        .when(columns.size, |el| {
-            el.child(
-                cell(size, SIZE_WIDTH, theme.muted_foreground)
-                    .justify_end()
-                    .debug_selector(|| format!("size-cell-{}", entry.name)),
-            )
-        })
-        .into_any_element()
 }
 
 struct LoadIconCatalog;
@@ -374,19 +394,29 @@ impl Asset for LoadIconCatalog {
 struct ResolveIcon;
 
 impl Asset for ResolveIcon {
-    type Source = (IconNames, u16);
+    /// Icon names, logical size, and output scale.
+    type Source = (IconNames, u16, u16);
     type Output = Option<Arc<Path>>;
 
     fn load(
-        (names, scale): Self::Source,
+        (names, size, scale): Self::Source,
         cx: &mut App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
         let catalog = cx.fetch_asset::<LoadIconCatalog>(&());
-        async move { catalog?.resolve(&names, ICON_SIZE, scale) }
+        async move { catalog?.resolve(&names, size, scale) }
     }
 }
 
-fn row_icon(pane: &Entity<Pane>, index: u32, entry: &Entry, cx: &App) -> impl IntoElement {
+/// The entry's desktop icon at `icon_size` logical pixels. Until it resolves, or when
+/// the theme has none, a built-in folder or file glyph sized by `size_glyph` stands in.
+pub(crate) fn entry_icon(
+    pane: &Entity<Pane>,
+    index: u32,
+    entry: &Entry,
+    icon_size: u16,
+    size_glyph: impl Fn(Icon) -> Icon + Clone + 'static,
+    cx: &App,
+) -> impl IntoElement {
     let theme = cx.theme();
     let directory = entry
         .kind
@@ -398,14 +428,14 @@ fn row_icon(pane: &Entity<Pane>, index: u32, entry: &Entry, cx: &App) -> impl In
         (IconName::File, theme.muted_foreground)
     };
     let filename = entry.name.clone();
-    let size = px(f32::from(ICON_SIZE));
+    let size = px(f32::from(icon_size));
     let fallback = move || {
         div()
             .size(size)
             .flex()
             .items_center()
             .justify_center()
-            .child(Icon::new(glyph.clone()).small().text_color(color))
+            .child(size_glyph(Icon::new(glyph.clone())).text_color(color))
             .into_any_element()
     };
 
@@ -413,7 +443,7 @@ fn row_icon(pane: &Entity<Pane>, index: u32, entry: &Entry, cx: &App) -> impl In
         let catalog = window.use_asset::<LoadIconCatalog>(&(), cx)?;
         let names = catalog.names(&filename, directory.as_deref());
         let scale = window.scale_factor().ceil() as u16;
-        let Some(path) = window.use_asset::<ResolveIcon>(&(names, scale), cx)? else {
+        let Some(path) = window.use_asset::<ResolveIcon>(&(names, icon_size, scale), cx)? else {
             return Some(Err(ImageCacheError::Asset("No desktop icon".into())));
         };
         window.use_asset::<ImgResourceLoader>(&path.into(), cx)
@@ -428,7 +458,7 @@ fn row_icon(pane: &Entity<Pane>, index: u32, entry: &Entry, cx: &App) -> impl In
 /// The entry name, or the inline rename editor while that entry is being renamed.
 /// Symlinks carry a small link mark after the name, inside the name column, so the
 /// other columns keep their alignment.
-fn name_cell(pane: &Entity<Pane>, entry: &Entry, cx: &App) -> AnyElement {
+pub(crate) fn name_cell(pane: &Entity<Pane>, entry: &Entry, cx: &App) -> AnyElement {
     let Some(input) = pane.read(cx).rename_input(&entry.raw_name) else {
         let link = matches!(
             entry.kind,
@@ -478,7 +508,7 @@ fn cell(text: impl Into<SharedString>, width: f32, color: gpui_kit::Hsla) -> gpu
 
 /// Selected rows tint with the accent blue. Folder icons are blue too, so light mode
 /// keeps the tint faint enough that they stay distinct; dark backgrounds take more.
-fn selection_fill(theme: &Theme) -> gpui_kit::Hsla {
+pub(crate) fn selection_fill(theme: &Theme) -> gpui_kit::Hsla {
     theme
         .blue
         .opacity(if theme.is_dark() { 0.35 } else { 0.18 })

@@ -3,6 +3,7 @@
 
 pub mod actions;
 mod desktop_actions;
+mod file_grid;
 mod file_list;
 mod file_ops;
 mod format;
@@ -14,6 +15,7 @@ pub mod pane;
 mod panel;
 pub mod persistence;
 pub mod search;
+pub mod thumbnails;
 pub mod workspace;
 
 pub use desktop_actions::{DesktopLaunch, DesktopLauncher, LaunchRecorder, OpenWithApp};

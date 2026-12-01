@@ -15,10 +15,12 @@
 //!   --query TEXT     type TEXT into the command palette
 //!   --goto TEXT      open the GoTo bar with TEXT typed ("" shows recent folders)
 //!   --inspector      show the inspector dock for the cursor row
+//!   --grid           show the active panel as a grid, waiting for thumbnails to load
 //!   --search TEXT    open the recursive folder search and type TEXT into it, waiting
 //!                    for the walk and ranking to settle
 
 use file_explorer::Workspace;
+use file_explorer_core::{GridDensity, ViewMode};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{
     App, AppContext as _, HeadlessAppContext, Keystroke, Modifiers, Window, base::Root, px, size,
@@ -42,11 +44,12 @@ struct Options {
     goto: Option<String>,
     inspector: bool,
     search: Option<String>,
+    grid: bool,
 }
 
 fn parse_options() -> Options {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: screenshot <dir> <out.png> [--size WxH] [--scale F] [--light] [--select N] [--filter TEXT] [--split] [--rename] [--visit DIR]... [--palette] [--query TEXT] [--goto TEXT] [--inspector] [--search TEXT]";
+    let usage = "usage: screenshot <dir> <out.png> [--size WxH] [--scale F] [--light] [--select N] [--filter TEXT] [--split] [--rename] [--visit DIR]... [--palette] [--query TEXT] [--goto TEXT] [--inspector] [--search TEXT] [--grid]";
     let dir = PathBuf::from(args.next().expect(usage));
     let out = PathBuf::from(args.next().expect(usage));
     let mut options = Options {
@@ -65,6 +68,7 @@ fn parse_options() -> Options {
         goto: None,
         inspector: false,
         search: None,
+        grid: false,
     };
     while let Some(flag) = args.next() {
         let mut value = || args.next().expect(usage);
@@ -87,6 +91,7 @@ fn parse_options() -> Options {
             "--goto" => options.goto = Some(value()),
             "--inspector" => options.inspector = true,
             "--search" => options.search = Some(value()),
+            "--grid" => options.grid = true,
             _ => panic!("{usage}"),
         }
     }
@@ -154,6 +159,11 @@ fn main() -> anyhow::Result<()> {
 
     cx.update_window(window.into(), |_, window, cx| {
         let panel = workspace.read(cx).active_panel().clone();
+        if options.grid {
+            panel.update(cx, |panel, cx| {
+                panel.set_view_mode(ViewMode::Grid(GridDensity::default()), cx)
+            });
+        }
         if let Some(filter) = &options.filter {
             panel.update(cx, |panel, cx| panel.set_filter(filter, window, cx));
         }
@@ -214,6 +224,19 @@ fn main() -> anyhow::Result<()> {
             }
         })
     })?;
+    if options.grid {
+        // Tiles request their thumbnails while they render, so draw until a frame
+        // starts no decode, letting each round of decodes finish in between.
+        let panel = cx.update(|cx| workspace.read(cx).active_panel().clone());
+        loop {
+            cx.run_until_parked();
+            cx.capture_screenshot(window.into())?;
+            if cx.update(|cx| panel.read(cx).thumbnails().read(cx).pending()) == 0 {
+                break;
+            }
+        }
+    }
+
     // One pass renders the overlay; the next settles reads it started and the
     // layout that depends on its first frame.
     for _ in 0..2 {
