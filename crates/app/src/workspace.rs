@@ -13,8 +13,8 @@ use crate::pane::Pane;
 use crate::panel::{BAR_HEIGHT, Panel, PanelEvent};
 use crate::persistence::{self, Persistence, StartupState};
 use file_explorer_core::state::{
-    Bookmark, PanelSnapshot, SavedViewMode, SessionSnapshot, TabSnapshot, add_bookmark,
-    move_bookmark, remove_bookmark,
+    Bookmark, PanelSnapshot, SessionSnapshot, TabSnapshot, add_bookmark, move_bookmark,
+    remove_bookmark,
 };
 use file_explorer_core::{RecentFolders, TransferRequest};
 use file_explorer_fs::{Place, PlaceKind, Usage, places, usage};
@@ -139,6 +139,7 @@ impl Workspace {
                         window,
                         cx,
                     );
+                    panel.set_view_mode(snapshot.view_mode.into(), cx);
                     panel
                 });
                 workspace.register_panel(panel, window, cx);
@@ -197,7 +198,7 @@ impl Workspace {
                     PanelSnapshot {
                         tabs,
                         active_tab,
-                        view_mode: SavedViewMode::Details,
+                        view_mode: panel.view_mode().into(),
                     }
                 })
                 .collect(),

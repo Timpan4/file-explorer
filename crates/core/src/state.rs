@@ -1,3 +1,4 @@
+use crate::view_mode::{GridDensity, ViewMode};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -10,6 +11,27 @@ pub struct Bookmark {
 pub enum SavedViewMode {
     Details,
     Grid { tile_px: u16 },
+}
+
+impl From<ViewMode> for SavedViewMode {
+    fn from(mode: ViewMode) -> Self {
+        match mode {
+            ViewMode::Details => Self::Details,
+            ViewMode::Grid(density) => Self::Grid {
+                tile_px: density.tile_px(),
+            },
+        }
+    }
+}
+
+impl From<SavedViewMode> for ViewMode {
+    /// Clamps a stored tile size into the supported density range.
+    fn from(mode: SavedViewMode) -> Self {
+        match mode {
+            SavedViewMode::Details => Self::Details,
+            SavedViewMode::Grid { tile_px } => Self::Grid(GridDensity::from_tile_px(tile_px)),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

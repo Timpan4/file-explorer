@@ -4,6 +4,7 @@ use file_explorer::persistence::{AppLocations, SESSION_SAVE_DELAY, StartupState}
 use file_explorer_core::state::{
     Bookmark, PanelSnapshot, SavedViewMode, SessionSnapshot, TabSnapshot,
 };
+use file_explorer_core::{GridDensity, ViewMode};
 use file_explorer_fs::state_store::{
     Locations, load_bookmarks, load_session, save_bookmarks, save_session,
 };
@@ -208,6 +209,37 @@ fn restore_lists_only_the_focused_tab_and_applies_the_cli_path(cx: &mut TestAppC
             inspector_open: false,
         })
     );
+}
+
+#[gpui_kit::test]
+fn grid_view_and_density_survive_a_session_round_trip(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let locations = setup(cx, root.path());
+    let home = folder(root.path(), "home");
+    let view_mode = |workspace: &Entity<Workspace>, window: &mut VisualTestContext| {
+        window.update(|_, cx| workspace.read(cx).active_panel().read(cx).view_mode())
+    };
+
+    let (workspace, window) = open(cx, &home, None);
+    press(window, "ctrl-2 ctrl-=");
+    let zoomed = view_mode(&workspace, window);
+    let ViewMode::Grid(density) = zoomed else {
+        panic!("expected the grid view, got {zoomed:?}");
+    };
+    assert_ne!(density, GridDensity::default());
+    let executor = window.update(|_, cx| cx.background_executor().clone());
+    executor.advance_clock(SESSION_SAVE_DELAY);
+    window.run_until_parked();
+    let saved = load_session(&locations).value.expect("saved session");
+    assert_eq!(
+        saved.panels[0].view_mode,
+        SavedViewMode::Grid {
+            tile_px: density.tile_px()
+        }
+    );
+
+    let (workspace, window) = open(cx, &home, None);
+    assert_eq!(view_mode(&workspace, window), zoomed);
 }
 
 #[gpui_kit::test]
