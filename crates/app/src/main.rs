@@ -15,6 +15,7 @@ fn main() {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             file_explorer::init(cx);
+            file_explorer::motion::enable(cx);
             cx.set_global(file_explorer::DesktopLauncher::System);
             if let Some(locations) = Locations::from_environment() {
                 cx.set_global(AppLocations(locations));
