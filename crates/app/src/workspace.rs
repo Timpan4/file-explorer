@@ -168,10 +168,10 @@ impl Workspace {
         self.active_pane().read(cx).page_rows(ROW_HEIGHT) as isize
     }
 
-    fn new_folder(&mut self, _: &NewFolder, _window: &mut Window, cx: &mut Context<Self>) {
+    fn new_folder(&mut self, _: &NewFolder, window: &mut Window, cx: &mut Context<Self>) {
         let task = self
             .active_pane()
-            .update(cx, |pane, cx| pane.new_folder(cx));
+            .update(cx, |pane, cx| pane.new_folder(window, cx));
         cx.spawn(async move |this, cx| {
             if let Err(error) = task.await {
                 this.update(cx, |workspace, cx| {
@@ -487,6 +487,9 @@ impl Workspace {
             }))
             .on_action(cx.listener(|this, _: &OpenSelected, _, cx| {
                 this.with_pane(cx, |p, cx| p.open_cursor(cx))
+            }))
+            .on_action(cx.listener(|this, _: &Rename, window, cx| {
+                this.with_pane(cx, |p, cx| p.start_rename(window, cx))
             }))
             .on_action(cx.listener(|this, _: &TrashSelected, _, cx| {
                 this.with_pane(cx, |p, cx| p.trash_selected(cx))

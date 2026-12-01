@@ -3,6 +3,7 @@
 use crate::format;
 use crate::pane::{LoadState, Pane};
 use file_explorer_core::{Entry, EntryKind, SortDirection, SortField};
+use gpui_kit::component::input::{Escape, Input};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Entity, InteractiveElement as _, IntoElement,
@@ -190,11 +191,32 @@ fn row(
                 .gap_2()
                 .px_2()
                 .child(Icon::new(icon).small().text_color(icon_color))
-                .child(div().truncate().child(entry.name.clone())),
+                .child(name_cell(pane, entry, cx)),
         )
         .child(cell(modified, MODIFIED_WIDTH, theme.muted_foreground))
         .child(cell(kind, TYPE_WIDTH, theme.muted_foreground))
         .child(cell(size, SIZE_WIDTH, theme.muted_foreground).justify_end())
+        .into_any_element()
+}
+
+/// The entry name, or the inline rename editor while that entry is being renamed.
+fn name_cell(pane: &Entity<Pane>, entry: &Entry, cx: &App) -> AnyElement {
+    let Some(input) = pane.read(cx).rename_input(&entry.name) else {
+        return div()
+            .truncate()
+            .child(entry.name.clone())
+            .into_any_element();
+    };
+    let pane = pane.clone();
+    div()
+        .flex_1()
+        .min_w_0()
+        // Clicks inside the editor must not select or open the row underneath.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_action(move |_: &Escape, window, cx| {
+            pane.update(cx, |pane, cx| pane.cancel_rename(window, cx))
+        })
+        .child(Input::new(input).xsmall())
         .into_any_element()
 }
 

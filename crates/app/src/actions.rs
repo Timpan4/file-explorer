@@ -46,7 +46,10 @@ actions!(
 );
 
 pub fn bind_keys(cx: &mut App) {
-    let list = Some(FILE_LIST);
+    // A text input inside the list (inline rename) propagates keys it does not use,
+    // such as Enter, Escape, and Backspace at the start; `!Input` checks the whole
+    // focus path, so list commands stay off while one is focused.
+    let list = Some("FileList && !Input");
     let workspace = Some(WORKSPACE);
     cx.bind_keys([
         KeyBinding::new("up", SelectPrevious, list),

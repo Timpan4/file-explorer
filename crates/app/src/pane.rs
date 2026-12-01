@@ -3,9 +3,10 @@
 
 use file_explorer_core::{Entry, History, Metadata, Selection, SortField, SortSpec, project};
 use file_explorer_fs::{self as fs, FsError};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
-    AppContext as _, Context, EventEmitter, FocusHandle, ScrollStrategy, Task,
-    UniformListScrollHandle,
+    AnyWindowHandle, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable as _,
+    ScrollStrategy, Subscription, Task, UniformListScrollHandle, Window,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,6 +34,29 @@ struct Listing {
     entries: Arc<Vec<Entry>>,
 }
 
+/// An inline rename in progress. Keyed by entry name, not row, so a refresh that
+/// reorders rows keeps the editor on the same entry.
+struct Rename {
+    /// Folder the entry lives in. Commits use it, not the pane's current folder,
+    /// because a blur can arrive after the pane navigated away.
+    dir: PathBuf,
+    name: String,
+    input: Entity<InputState>,
+    window: AnyWindowHandle,
+    /// The filesystem rename is running. Enter is followed by the blur its own
+    /// focus change causes; that blur must not start a second rename.
+    committing: bool,
+    _subscription: Subscription,
+}
+
+/// One filesystem rename started from the editor `input`.
+struct RenameRequest {
+    dir: PathBuf,
+    old_name: String,
+    new_name: String,
+    input: Entity<InputState>,
+}
+
 pub struct Pane {
     history: History,
     listing: Listing,
@@ -49,6 +73,9 @@ pub struct Pane {
     /// Name to select once the next listing arrives (the folder we came up from, a
     /// newly created folder).
     select_after_load: Option<String>,
+    /// Entry to start renaming once the next listing arrives (a newly created folder).
+    rename_after_load: Option<(String, AnyWindowHandle)>,
+    rename: Option<Rename>,
     _load_task: Option<Task<()>>,
     pub scroll: UniformListScrollHandle,
     pub focus: FocusHandle,
@@ -75,6 +102,8 @@ impl Pane {
             generation: 0,
             cancel: Arc::default(),
             select_after_load: None,
+            rename_after_load: None,
+            rename: None,
             _load_task: None,
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
@@ -179,8 +208,10 @@ impl Pane {
     }
 
     fn after_navigation(&mut self, cx: &mut Context<Self>) {
+        self.leave_rename(cx);
         self.filter.clear();
         self.select_after_load = None;
+        self.rename_after_load = None;
         self.load(cx);
         cx.emit(PaneEvent::Navigated);
     }
@@ -248,6 +279,17 @@ impl Pane {
             if !matches!(applied, Ok(true)) {
                 return;
             }
+            let pending_rename = this
+                .update(cx, |pane, _| pane.rename_after_load.take())
+                .ok()
+                .flatten();
+            if let Some((name, window)) = pending_rename {
+                window
+                    .update(cx, |_, window, cx| {
+                        this.update(cx, |pane, cx| pane.begin_rename(name, window, cx))
+                    })
+                    .ok();
+            }
             let metadata = cx
                 .background_spawn(async move { fs::read_metadata(&dir, &entries, &cancel) })
                 .await;
@@ -278,6 +320,13 @@ impl Pane {
         self.listing = Listing { dir, entries };
         if let Some(name) = self.select_after_load.take() {
             self.selection.select_name(&self.listing.entries, &name);
+        }
+        if let Some(rename) = &self.rename
+            && !rename.committing
+            && !self.listing.entries.iter().any(|e| e.name == rename.name)
+        {
+            // The entry vanished underneath the editor.
+            self.abandon_rename(cx);
         }
         self.reproject();
         if !same_folder {
@@ -423,42 +472,244 @@ impl Pane {
 
     // File operations
 
-    pub fn new_folder(&mut self, cx: &mut Context<Self>) -> Task<Result<String, FsError>> {
+    /// Creates a folder in the current folder, selects it once listed, and starts
+    /// renaming it.
+    pub fn new_folder(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<String, FsError>> {
         let dir = self.dir().to_path_buf();
+        let window = window.window_handle();
         cx.spawn(async move |this, cx| {
-            let name = cx
-                .background_spawn(async move { fs::create_folder(&dir) })
-                .await?;
+            let name = {
+                let dir = dir.clone();
+                cx.background_spawn(async move { fs::create_folder(&dir) })
+                    .await?
+            };
             this.update(cx, |pane, cx| {
-                pane.select_after_load = Some(name.clone());
-                pane.refresh(cx);
+                if pane.dir() == dir {
+                    pane.select_after_load = Some(name.clone());
+                    pane.rename_after_load = Some((name.clone(), window));
+                    pane.refresh(cx);
+                }
             })
             .ok();
             Ok(name)
         })
     }
 
-    pub fn rename_entry(&mut self, entry: u32, new_name: String, cx: &mut Context<Self>) {
-        let dir = self.listing.dir.clone();
-        let old_name = self.listing.entries[entry as usize].name.clone();
+    // Inline rename
+
+    /// The editor for entry `name`, when that entry is being renamed.
+    pub fn rename_input(&self, name: &str) -> Option<&Entity<InputState>> {
+        self.rename
+            .as_ref()
+            .filter(|rename| rename.name == name)
+            .map(|rename| &rename.input)
+    }
+
+    /// Name of the entry being renamed.
+    pub fn renaming(&self) -> Option<&str> {
+        self.rename.as_ref().map(|rename| rename.name.as_str())
+    }
+
+    /// Starts renaming the cursor row, or refocuses its editor when it is already
+    /// being renamed.
+    pub fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(position) = self.selection.cursor_position(&self.rows) else {
+            return;
+        };
+        let name = self.listing.entries[self.rows[position] as usize]
+            .name
+            .clone();
+        self.begin_rename(name, window, cx);
+    }
+
+    fn begin_rename(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_showing_previous_folder() {
+            return;
+        }
+        let Some(entry) = self.listing.entries.iter().find(|e| e.name == name) else {
+            return;
+        };
+        let selection = entry.rename_selection();
+        if let Some(rename) = &self.rename {
+            if rename.name == name {
+                let input = rename.input.clone();
+                input.update(cx, |input, cx| input.focus(window, cx));
+                return;
+            }
+            self.submit_rename(cx);
+            self.rename = None;
+        }
+        self.scroll_to_cursor();
+
+        let input = cx.new(|cx| InputState::new(window, cx));
+        input.update(cx, |input, cx| {
+            input.set_value(name.clone(), window, cx);
+            input.focus(window, cx);
+            input.set_selected_range(selection, cx);
+        });
+        let subscription =
+            cx.subscribe_in(&input, window, |pane, _, event, window, cx| match event {
+                InputEvent::PressEnter { .. } | InputEvent::Blur => pane.commit_rename(window, cx),
+                _ => {}
+            });
+        self.rename = Some(Rename {
+            dir: self.listing.dir.clone(),
+            name,
+            input,
+            window: window.window_handle(),
+            committing: false,
+            _subscription: subscription,
+        });
+        cx.notify();
+    }
+
+    /// Applies the typed name (Enter, or focus leaving the editor). Empty or
+    /// unchanged names close the editor without touching the filesystem.
+    fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.submit_rename(cx) {
+            self.cancel_rename(window, cx);
+        }
+    }
+
+    /// Closes the editor without renaming. The list takes focus back if the
+    /// editor had it.
+    pub fn cancel_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(rename) = self.rename.take() else {
+            return;
+        };
+        if rename.input.read(cx).focus_handle(cx).is_focused(window) {
+            window.focus(&self.focus, cx);
+        }
+        cx.notify();
+    }
+
+    /// Starts the filesystem rename for the typed name. Returns false when there is
+    /// nothing to apply.
+    fn submit_rename(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(rename) = &mut self.rename else {
+            return false;
+        };
+        if rename.committing {
+            return true;
+        }
+        let new_name = rename.input.read(cx).value().trim().to_string();
+        if new_name.is_empty() || new_name == rename.name {
+            return false;
+        }
+        rename.committing = true;
+        let request = RenameRequest {
+            dir: rename.dir.clone(),
+            old_name: rename.name.clone(),
+            new_name,
+            input: rename.input.clone(),
+        };
+        let window = rename.window;
         cx.spawn(async move |this, cx| {
             let result = {
-                let new_name = new_name.clone();
+                let (dir, old_name, new_name) = (
+                    request.dir.clone(),
+                    request.old_name.clone(),
+                    request.new_name.clone(),
+                );
                 cx.background_spawn(async move { fs::rename(&dir, &old_name, &new_name) })
                     .await
             };
-            this.update(cx, |pane, cx| match result {
-                Ok(target) => {
-                    pane.select_after_load = target
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned());
-                    pane.refresh(cx);
-                }
-                Err(error) => cx.emit(PaneEvent::Failed(format!("Rename failed: {error}"))),
-            })
-            .ok();
+            window
+                .update(cx, |_, window, cx| {
+                    this.update(cx, |pane, cx| {
+                        pane.finish_rename(request, result, window, cx)
+                    })
+                })
+                .ok();
         })
         .detach();
+        true
+    }
+
+    fn finish_rename(
+        &mut self,
+        request: RenameRequest,
+        result: Result<PathBuf, FsError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The editor may have been replaced or closed while the rename ran.
+        let current = self
+            .rename
+            .as_ref()
+            .is_some_and(|rename| rename.input == request.input);
+        match result {
+            Ok(target) => {
+                if current {
+                    self.cancel_rename(window, cx);
+                }
+                if self.dir() == request.dir {
+                    // Follow the entry to its new name unless the user moved on, for
+                    // example by clicking another row, which is what committed it.
+                    let cursor_on_entry = self
+                        .selection
+                        .cursor()
+                        .and_then(|entry| self.listing.entries.get(entry as usize))
+                        .is_some_and(|entry| entry.name == request.old_name);
+                    if cursor_on_entry {
+                        self.select_after_load = target
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned());
+                    }
+                    self.refresh(cx);
+                }
+            }
+            Err(error) => {
+                cx.emit(PaneEvent::Failed(format!(
+                    "Cannot rename {} to \"{}\": {error}",
+                    request.dir.join(&request.old_name).display(),
+                    request.new_name
+                )));
+                if let Some(rename) = self.rename.as_mut().filter(|_| current) {
+                    rename.committing = false;
+                    // Keep the typed text so it can be fixed. Take focus back only when
+                    // it is still in this pane, not after a click into another control.
+                    if self.focus.contains_focused(window, cx) {
+                        let input = rename.input.clone();
+                        input.update(cx, |input, cx| input.focus(window, cx));
+                    }
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// Applies a pending rename and closes the editor without a window, when the
+    /// pane leaves the folder.
+    fn leave_rename(&mut self, cx: &mut Context<Self>) {
+        self.submit_rename(cx);
+        self.abandon_rename(cx);
+    }
+
+    /// Drops the editor. Its input may hold focus and no longer renders, so the
+    /// list takes focus back on the next turn, when the window can be borrowed.
+    fn abandon_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(rename) = self.rename.take() else {
+            return;
+        };
+        let input_focus = rename.input.read(cx).focus_handle(cx).clone();
+        let list_focus = self.focus.clone();
+        let window = rename.window;
+        cx.spawn(async move |_, cx| {
+            window
+                .update(cx, |_, window, cx| {
+                    if input_focus.is_focused(window) {
+                        window.focus(&list_focus, cx);
+                    }
+                })
+                .ok();
+        })
+        .detach();
+        cx.notify();
     }
 
     pub fn trash_selected(&mut self, cx: &mut Context<Self>) {
