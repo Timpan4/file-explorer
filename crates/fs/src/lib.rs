@@ -7,6 +7,7 @@ mod listing;
 mod ops;
 mod places;
 pub mod search;
+pub mod transfer;
 mod watch;
 
 pub use inspector::{FileInspection, InspectKind, InspectLimits, PreviewContent, inspect};
@@ -14,6 +15,7 @@ pub use listing::{list_directory, read_metadata};
 pub use ops::{create_folder, rename, trash};
 pub use places::{Place, PlaceKind, Usage, home_dir, places, usage};
 pub use search::{SearchOptions, SearchStats, walk_search};
+pub use transfer::execute_transfer;
 pub use watch::{DirWatcher, watch_directory};
 
 /// Set by the owner when a newer request supersedes this one.
