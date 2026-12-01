@@ -571,6 +571,9 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &GoToFolder, window, cx| this.toggle_goto("", window, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &OpenSearch, window, cx| this.toggle_search(window, cx)),
+            )
             .child(self.render_sidebar(cx))
             .children(self.panels.iter().enumerate().map(|(index, slot)| {
                 div()
