@@ -65,7 +65,9 @@ pub fn enter<E>(
 where
     E: IntoElement + Styled + 'static,
 {
-    if !enabled(cx) {
+    let duration = duration(speed, cx);
+    // GPUI divides elapsed time by the duration, so a zero duration has no frames to play.
+    if !enabled(cx) || duration.is_zero() {
         return element.into_any_element();
     }
     let motion = &cx.theme().motion;
@@ -77,9 +79,16 @@ where
         Enter::FromLeft => (-motion.distance_medium.0, 0.0),
         Enter::FromRight => (motion.distance_medium.0, 0.0),
     };
-    let animation = Animation::new(duration(speed, cx)).with_easing(move |t| easing.sample(t));
+    // A sampled curve can end a rounding error short of 1, which would leave the
+    // element a fraction of a pixel off and slightly transparent for good.
+    let animation = Animation::new(duration)
+        .with_easing(move |t| if t >= 1.0 { 1.0 } else { easing.sample(t) });
     element
         .with_animation(id, animation, move |element, t| {
+            if t >= 1.0 {
+                // Settled: the same element motion-off callers get.
+                return element;
+            }
             let element = element.opacity(t.clamp(0.0, 1.0));
             if enter == Enter::Fade {
                 element

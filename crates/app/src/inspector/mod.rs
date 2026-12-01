@@ -7,6 +7,8 @@ mod text_preview;
 
 use crate::actions::ToggleInspector;
 use crate::format;
+use crate::glass::Glass;
+use crate::motion::{self, Enter, Speed};
 use crate::pane::Pane;
 use crate::panel::BAR_HEIGHT;
 use file_explorer_core::EntryKind;
@@ -357,7 +359,7 @@ impl Inspector {
             .px_3()
             .py_2()
             .border_b_1()
-            .border_color(theme.border)
+            .border_color(Glass::of(cx).hairline)
             .child(
                 div()
                     .flex()
@@ -422,7 +424,7 @@ impl Inspector {
                 image,
                 width,
                 height,
-            }) => frame.child(self.render_image_preview(image, *width, *height, cx)),
+            }) => frame.child(self.render_image_preview(path, image, *width, *height, cx)),
             Some(Preview::Text {
                 text,
                 truncated,
@@ -481,7 +483,7 @@ impl Inspector {
                 .py_2()
                 .gap_0p5()
                 .border_t_1()
-                .border_color(theme.border)
+                .border_color(Glass::of(cx).hairline)
                 .text_xs()
                 .children(rows.into_iter().map(|(label, value)| {
                     div()
@@ -517,6 +519,7 @@ impl Drop for Inspector {
 impl Render for Inspector {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let glass = Glass::of(cx);
         let header = div()
             .flex()
             .flex_none()
@@ -525,9 +528,8 @@ impl Render for Inspector {
             .h(px(BAR_HEIGHT))
             .pl_3()
             .pr_1()
-            .bg(theme.tab_bar)
             .border_b_1()
-            .border_color(theme.border)
+            .border_color(glass.hairline)
             .text_sm()
             .text_color(theme.muted_foreground)
             .child("Inspector")
@@ -561,6 +563,16 @@ impl Render for Inspector {
                     .into_any_element()
             }
         };
+        let content = div()
+            .debug_selector(|| "inspector-content".into())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(header)
+            .child(body);
+        // The dock paints no fill: it sits on the window sheet. Its width is final
+        // at once, so the panels reflow a single time, and only the content moves.
         div()
             .id("inspector")
             .debug_selector(|| "inspector-dock".into())
@@ -569,11 +581,15 @@ impl Render for Inspector {
             .flex_none()
             .w(px(WIDTH))
             .h_full()
-            .bg(theme.sidebar)
             .border_l_1()
-            .border_color(theme.border)
-            .child(header)
-            .child(body)
+            .border_color(glass.hairline)
+            .child(motion::enter(
+                content,
+                "inspector-enter",
+                Enter::FromRight,
+                Speed::Normal,
+                cx,
+            ))
     }
 }
 

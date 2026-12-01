@@ -2,6 +2,7 @@
 //! fuzzy-filtered as you type.
 
 use crate::actions::{COMMANDS, CommandSpec, OpenCommandPalette};
+use crate::glass::Glass;
 use crate::overlay::{self, OverlayEvent};
 use file_explorer_core::fuzzy_rank;
 use gpui_kit::base::actions::Cancel;
@@ -115,7 +116,7 @@ impl Render for Palette {
                     .gap_3()
                     .px_3()
                     .border_t_1()
-                    .border_color(cx.theme().border)
+                    .border_color(Glass::of(cx).hairline)
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(hint("↑↓", "Navigate"))

@@ -4,6 +4,7 @@
 //! from an older walk are dropped. Enter reveals the highlighted entry in its folder.
 
 use crate::actions::{SEARCH, ToggleSearchHidden, ToggleSearchIgnored};
+use crate::glass::Glass;
 use crate::overlay::{self, OverlayEvent};
 use file_explorer_core::{SearchCandidate, SearchHit, display_path, rank_hits};
 use file_explorer_fs::{CancelFlag, FsError, SearchOptions, SearchStats, walk_search};
@@ -430,6 +431,7 @@ impl Search {
 
     fn render_row(&self, index: usize, hit: &SearchHit, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
+        let glass = Glass::of(cx);
         let highlighted = self.highlight == Some(index);
         let candidate = &hit.candidate;
         let (icon, icon_color) = if candidate.is_dir {
@@ -453,9 +455,7 @@ impl Search {
             .when(highlighted, |el| {
                 el.bg(theme.accent).text_color(theme.accent_foreground)
             })
-            .when(!highlighted, |el| {
-                el.hover(|style| style.bg(theme.list_hover))
-            })
+            .when(!highlighted, |el| el.hover(|style| style.bg(glass.hover)))
             .child(Icon::new(icon).small().text_color(icon_color))
             .child(
                 div()
@@ -532,6 +532,7 @@ impl Render for Search {
         let (status, warn) = self.status();
         let root = display_path(&self.root, &self.home);
         let theme = cx.theme();
+        let glass = Glass::of(cx);
         let hint = |key: &'static str, label: &'static str| {
             h_flex()
                 .gap_1()
@@ -567,7 +568,7 @@ impl Render for Search {
                         .flex_none()
                         .px_3()
                         .border_b_1()
-                        .border_color(theme.border)
+                        .border_color(glass.hairline)
                         .child(
                             Input::new(&self.input)
                                 .prefix(
@@ -584,7 +585,7 @@ impl Render for Search {
                         .px_3()
                         .py_1p5()
                         .border_b_1()
-                        .border_color(theme.border)
+                        .border_color(glass.hairline)
                         .child(ignored)
                         .child(hidden)
                         .child(
@@ -605,7 +606,7 @@ impl Render for Search {
                         .px_3()
                         .py_1p5()
                         .border_t_1()
-                        .border_color(theme.border)
+                        .border_color(glass.hairline)
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(hint("↑↓", "navigate"))

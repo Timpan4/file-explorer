@@ -1,10 +1,12 @@
 //! What the command palette and GoTo bar share: the events they send the workspace
 //! and the frame they float in.
 
+use crate::glass::{Glass, GlassStyled as _};
+use crate::motion::{self, Enter, Speed};
 use gpui_kit::component::{ActiveTheme as _, ThemeStyled as _};
 use gpui_kit::{
     Action, App, Context, Div, ElementId, EventEmitter, FocusHandle, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement as _, Stateful, Styled as _, Subscription, Window, div, px,
+    IntoElement, ParentElement as _, Stateful, Styled, Subscription, Window, div, px,
 };
 use std::path::PathBuf;
 
@@ -41,13 +43,15 @@ const PANEL_WIDTH: f32 = 560.0;
 pub const PANEL_TOP: f32 = 84.0;
 
 pub fn surface(cx: &App) -> Hsla {
-    let theme = cx.theme();
-    theme.popover.blend(theme.muted_foreground.opacity(0.10))
+    Glass::of(cx).floating
 }
 
 /// The floating surface. Callers add their key context, focus tracking and content.
+///
+/// The shadow draws the dark outer ring and the border the lit inner line.
 pub fn panel(cx: &App) -> Div {
     div()
+        .debug_selector(|| "overlay-panel".into())
         .flex()
         .flex_col()
         .flex_none()
@@ -55,28 +59,44 @@ pub fn panel(cx: &App) -> Div {
         .max_w_full()
         .overflow_hidden()
         .popover_style(cx)
-        .bg(surface(cx))
+        .glass_floating(cx)
         .border_1()
-        .border_color(cx.theme().ring.opacity(0.55))
+        .border_color(Glass::of(cx).specular)
         .rounded(cx.theme().radius_lg)
 }
 
 /// A dimmed layer over the window, like the kit's dialogs, that blocks pointer input to the list
 /// underneath and holds `panel` centered near the top.
-pub fn frame(id: impl Into<ElementId>, panel: impl IntoElement, cx: &App) -> Stateful<Div> {
-    let theme = cx.theme();
+///
+/// The dim layer fades in and `panel` drops in. Both keep their element state while
+/// the overlay stays open, so typing a query does not replay the entrance.
+pub fn frame<P>(id: impl Into<ElementId>, panel: P, cx: &App) -> Stateful<Div>
+where
+    P: IntoElement + Styled + 'static,
+{
+    let scrim = div().absolute().inset_0().bg(Glass::of(cx).scrim);
     div()
         .id(id)
         .absolute()
         .inset_0()
         .occlude()
-        .bg(theme
-            .overlay
-            .alpha(if theme.is_dark() { 0.32 } else { 0.16 }))
         .flex()
         .flex_col()
         .items_center()
         .px_4()
         .pt(px(PANEL_TOP))
-        .child(panel)
+        .child(motion::enter(
+            scrim,
+            "overlay-scrim",
+            Enter::Fade,
+            Speed::Fast,
+            cx,
+        ))
+        .child(motion::enter(
+            panel,
+            "overlay-panel",
+            Enter::Drop,
+            Speed::Fast,
+            cx,
+        ))
 }
