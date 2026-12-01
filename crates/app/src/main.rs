@@ -1,8 +1,11 @@
 use file_explorer::Workspace;
+use file_explorer::glass::Backdrop;
 use file_explorer::persistence::{AppLocations, StartupState};
 use file_explorer_fs::state_store::Locations;
 use gpui_kit::component::Theme;
-use gpui_kit::{App, AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
+use gpui_kit::{
+    App, AppContext as _, Bounds, WindowBackgroundAppearance, WindowBounds, WindowOptions, px, size,
+};
 use std::path::PathBuf;
 
 fn main() {
@@ -16,6 +19,8 @@ fn main() {
         .run(move |cx| {
             file_explorer::init(cx);
             file_explorer::motion::enable(cx);
+            // Must match `window_background` in `open_window`.
+            file_explorer::glass::set_backdrop(Backdrop::Translucent, cx);
             cx.set_global(file_explorer::DesktopLauncher::System);
             if let Some(locations) = Locations::from_environment() {
                 cx.set_global(AppLocations(locations));
@@ -34,6 +39,7 @@ fn open_window(startup: StartupState, cx: &mut App) {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         app_id: Some("dev.file-explorer".into()),
+        window_background: WindowBackgroundAppearance::Blurred,
         ..Default::default()
     };
     gpui_kit::open_window(options, cx, |window, cx| {

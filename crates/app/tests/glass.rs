@@ -1,0 +1,182 @@
+//! The glass surface tokens, and the sidebar that sits on the window sheet.
+
+use file_explorer::Workspace;
+use file_explorer::glass::{self, Backdrop, Glass};
+use file_explorer::pane::LiveRefresh;
+use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
+use gpui_kit::{Bounds, Modifiers, Pixels, TestAppContext, VisualTestContext, px, size};
+use std::time::Duration;
+
+const MODES: [ThemeMode; 2] = [ThemeMode::Light, ThemeMode::Dark];
+
+fn init(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        file_explorer::init(cx);
+        cx.set_global(LiveRefresh(false));
+    });
+}
+
+fn tokens(cx: &mut TestAppContext, mode: ThemeMode, backdrop: Backdrop) -> Glass {
+    cx.update(|cx| {
+        Theme::change(mode, None, cx);
+        glass::set_backdrop(backdrop, cx);
+        Glass::of(cx)
+    })
+}
+
+#[gpui_kit::test]
+fn the_backdrop_is_opaque_until_the_window_declares_otherwise(cx: &mut TestAppContext) {
+    init(cx);
+    cx.update(|cx| {
+        assert_eq!(glass::backdrop(cx), Backdrop::Opaque);
+        glass::set_backdrop(Backdrop::Translucent, cx);
+        assert_eq!(glass::backdrop(cx), Backdrop::Translucent);
+        glass::set_backdrop(Backdrop::Opaque, cx);
+        assert_eq!(glass::backdrop(cx), Backdrop::Opaque);
+    });
+}
+
+#[gpui_kit::test]
+fn only_the_sheet_lets_the_backdrop_through(cx: &mut TestAppContext) {
+    init(cx);
+    for mode in MODES {
+        let opaque = tokens(cx, mode, Backdrop::Opaque);
+        for fill in [opaque.sheet, opaque.content, opaque.raised, opaque.floating] {
+            assert_eq!(fill.a, 1.0, "{mode:?}: every fill is solid by default");
+        }
+
+        let translucent = tokens(cx, mode, Backdrop::Translucent);
+        assert!(
+            translucent.sheet.a < 1.0,
+            "{mode:?}: the sheet is see-through"
+        );
+        assert_eq!(
+            translucent.sheet.alpha(1.0),
+            opaque.sheet,
+            "{mode:?}: the sheet keeps its colour and gives up only alpha"
+        );
+        assert_eq!(
+            Glass {
+                sheet: opaque.sheet,
+                ..translucent
+            },
+            opaque,
+            "{mode:?}: no other token depends on the backdrop"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn each_layer_separates_from_the_one_below_in_both_themes(cx: &mut TestAppContext) {
+    init(cx);
+    for mode in MODES {
+        let glass = tokens(cx, mode, Backdrop::Opaque);
+        if mode.is_dark() {
+            assert!(
+                glass.content.l < glass.sheet.l,
+                "the content well is cut in"
+            );
+            assert!(glass.raised.l > glass.sheet.l, "raised pills are lit");
+            assert!(
+                glass.floating.l > glass.content.l,
+                "overlays lift off the list"
+            );
+        } else {
+            assert!(glass.content.l > glass.sheet.l, "the content well is paper");
+            assert!(glass.raised.l > glass.sheet.l, "raised pills are lit");
+            assert!(
+                glass.floating.l < glass.content.l,
+                "overlays tint against the list"
+            );
+        }
+        for surface in [glass.sheet, glass.content] {
+            assert_ne!(glass.hairline, surface, "{mode:?}: dividers show");
+        }
+    }
+}
+
+fn open(cx: &mut TestAppContext) -> (tempfile::TempDir, &mut VisualTestContext) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().to_path_buf();
+    let (_, cx) = cx.add_window_view(|window, cx| Workspace::new(path, window, cx));
+    cx.update(|window, _| window.activate_window());
+    cx.simulate_resize(size(px(960.0), px(640.0)));
+    cx.run_until_parked();
+    (dir, cx)
+}
+
+fn bounds(cx: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixels> {
+    cx.debug_bounds(selector).expect(selector)
+}
+
+fn toggle_sidebar(cx: &mut VisualTestContext) {
+    let toggle = bounds(cx, "sidebar-toggle");
+    cx.simulate_click(toggle.center(), Modifiers::none());
+    cx.run_until_parked();
+}
+
+/// Lets `elapsed` pass and delivers the frame a running transition asked for.
+fn next_frame_after(cx: &mut VisualTestContext, elapsed: Duration) {
+    cx.executor().advance_clock(elapsed);
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn collapsing_the_sidebar_hands_its_width_to_the_panel_at_once(cx: &mut TestAppContext) {
+    init(cx);
+    let (_dir, cx) = open(cx);
+    let open_sidebar = bounds(cx, "sidebar");
+    let open_filter = bounds(cx, "filter-input");
+    assert_eq!(bounds(cx, "sidebar-items").left(), open_sidebar.left());
+
+    toggle_sidebar(cx);
+    let collapsed = bounds(cx, "sidebar");
+    assert!(cx.debug_bounds("sidebar-items").is_none());
+    assert!(cx.debug_bounds("sidebar-toggle").is_some());
+    assert!(collapsed.size.width < open_sidebar.size.width);
+    assert_eq!(
+        open_filter.left() - bounds(cx, "filter-input").left(),
+        open_sidebar.size.width - collapsed.size.width,
+        "the panel takes exactly the width the sidebar gave up"
+    );
+
+    toggle_sidebar(cx);
+    assert_eq!(bounds(cx, "sidebar"), open_sidebar);
+    assert_eq!(bounds(cx, "filter-input"), open_filter);
+    assert_eq!(bounds(cx, "sidebar-items").left(), open_sidebar.left());
+}
+
+#[gpui_kit::test]
+fn a_reopened_sidebar_slides_its_items_in_without_moving_the_panel(cx: &mut TestAppContext) {
+    init(cx);
+    cx.update(file_explorer::motion::enable);
+    let (_dir, cx) = open(cx);
+    let settle = cx.update(|_, cx| cx.theme().motion.duration_fast);
+    let open_sidebar = bounds(cx, "sidebar");
+    let open_filter = bounds(cx, "filter-input");
+    assert_eq!(
+        bounds(cx, "sidebar-items").left(),
+        open_sidebar.left(),
+        "nothing animates when the window opens"
+    );
+
+    toggle_sidebar(cx);
+    assert!(
+        cx.debug_bounds("sidebar-items").is_none(),
+        "collapse is instant"
+    );
+    next_frame_after(cx, settle);
+
+    toggle_sidebar(cx);
+    assert_eq!(bounds(cx, "sidebar"), open_sidebar, "the width snaps back");
+    assert_eq!(bounds(cx, "filter-input"), open_filter);
+    assert!(
+        bounds(cx, "sidebar-items").left() < open_sidebar.left(),
+        "the items start left of their place"
+    );
+
+    next_frame_after(cx, settle);
+    assert_eq!(bounds(cx, "sidebar-items").left(), open_sidebar.left());
+    assert_eq!(bounds(cx, "filter-input"), open_filter);
+}

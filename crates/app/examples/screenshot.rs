@@ -19,12 +19,17 @@
 //!   --search TEXT    open the recursive folder search and type TEXT into it, waiting
 //!                    for the walk and ranking to settle
 //!   --lock           lock the active tab, as Ctrl+Shift+L does
+//!   --glass          render as the live window does over a compositor without blur:
+//!                    a translucent sheet over light and dark desktop quadrants
 
 use file_explorer::Workspace;
+use file_explorer::glass::{self, Backdrop};
 use file_explorer_core::{GridDensity, ViewMode};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{
-    App, AppContext as _, HeadlessAppContext, Keystroke, Modifiers, Window, base::Root, px, size,
+    AnyView, App, AppContext as _, Context, Entity, HeadlessAppContext, IntoElement, Keystroke,
+    Modifiers, ParentElement as _, Render, Styled as _, Window, base::Root, black, div, px, size,
+    white,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -47,11 +52,44 @@ struct Options {
     search: Option<String>,
     grid: bool,
     lock: bool,
+    glass: bool,
+}
+
+/// Stands in for the desktop behind a translucent window. The quadrants alternate
+/// white and black, so the sidebar, the top band and a right-hand dock each cross
+/// both, which is the hardest backdrop the sheet has to stay readable over.
+struct Desktop {
+    workspace: Entity<Workspace>,
+}
+
+impl Render for Desktop {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let row = |left, right| {
+            div()
+                .flex()
+                .flex_1()
+                .child(div().flex_1().bg(left))
+                .child(div().flex_1().bg(right))
+        };
+        div()
+            .relative()
+            .size_full()
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .flex_col()
+                    .child(row(white(), black()))
+                    .child(row(black(), white())),
+            )
+            .child(self.workspace.clone())
+    }
 }
 
 fn parse_options() -> Options {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: screenshot <dir> <out.png> [--size WxH] [--scale F] [--light] [--select N] [--filter TEXT] [--split] [--rename] [--visit DIR]... [--palette] [--query TEXT] [--goto TEXT] [--inspector] [--search TEXT] [--grid] [--lock]";
+    let usage = "usage: screenshot <dir> <out.png> [--size WxH] [--scale F] [--light] [--select N] [--filter TEXT] [--split] [--rename] [--visit DIR]... [--palette] [--query TEXT] [--goto TEXT] [--inspector] [--search TEXT] [--grid] [--lock] [--glass]";
     let dir = PathBuf::from(args.next().expect(usage));
     let out = PathBuf::from(args.next().expect(usage));
     let mut options = Options {
@@ -72,6 +110,7 @@ fn parse_options() -> Options {
         search: None,
         grid: false,
         lock: false,
+        glass: false,
     };
     while let Some(flag) = args.next() {
         let mut value = || args.next().expect(usage);
@@ -96,6 +135,7 @@ fn parse_options() -> Options {
             "--search" => options.search = Some(value()),
             "--grid" => options.grid = true,
             "--lock" => options.lock = true,
+            "--glass" => options.glass = true,
             _ => panic!("{usage}"),
         }
     }
@@ -130,6 +170,9 @@ fn main() -> anyhow::Result<()> {
     cx.update(|cx| {
         file_explorer::init(cx);
         Theme::change(options.mode, None, cx);
+        if options.glass {
+            glass::set_backdrop(Backdrop::Translucent, cx);
+        }
     });
 
     let dir = options.dir.canonicalize()?;
@@ -137,7 +180,12 @@ fn main() -> anyhow::Result<()> {
     let window = cx.open_window(size(px(options.width), px(options.height)), |window, cx| {
         let view = cx.new(|cx| Workspace::new(dir, window, cx));
         workspace = Some(view.clone());
-        cx.new(|cx| Root::new(view, window, cx))
+        let content: AnyView = if options.glass {
+            cx.new(|_| Desktop { workspace: view }).into()
+        } else {
+            view.into()
+        };
+        cx.new(|cx| Root::new(content, window, cx))
     })?;
     let workspace = workspace.expect("window built the workspace");
     if options.scale != 1.0 {

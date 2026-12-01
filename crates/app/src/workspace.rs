@@ -8,7 +8,9 @@ use crate::actions::*;
 use crate::file_list::ROW_HEIGHT;
 use crate::file_ops::{FileClipboard, FileCommand, FileOpsQueue, Finished};
 use crate::format;
+use crate::glass::{Glass, GlassStyled as _};
 use crate::inspector::Inspector;
+use crate::motion::{self, Speed};
 use crate::pane::Pane;
 use crate::panel::{BAR_HEIGHT, Panel, PanelEvent};
 use crate::persistence::{self, Persistence, StartupState};
@@ -24,7 +26,7 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Si
 use gpui_kit::{
     Action, AppContext as _, Context, ElementId, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, div, prelude::FluentBuilder as _, px, relative,
+    Subscription, Task, Window, div, prelude::FluentBuilder as _, px, relative, rems,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -32,6 +34,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub(crate) const SIDEBAR_WIDTH: f32 = 210.0;
+/// Corner radius of a sidebar row.
+const ITEM_RADIUS: f32 = 4.0;
+/// How far the content fill covers the panel that does not hold focus in a split.
+const INACTIVE_PANEL_DIM: f32 = 0.20;
 
 struct PanelSlot {
     panel: Entity<Panel>,
@@ -718,8 +724,9 @@ impl Workspace {
             .flex()
             .items_center()
             .h(px(ROW_HEIGHT))
+            .rounded(px(ITEM_RADIUS))
             .when(path.as_os_str() == current.as_os_str(), |el| {
-                el.bg(theme.sidebar_accent)
+                el.glass_raised(cx)
             })
             .child(
                 Button::new("open")
@@ -805,7 +812,6 @@ impl Workspace {
             )
             .collect();
         (!warnings.is_empty()).then(|| {
-            let theme = cx.theme();
             div()
                 .id("persistence-warning")
                 .debug_selector(|| "persistence-warning".into())
@@ -813,10 +819,8 @@ impl Workspace {
                 .bottom(px(BAR_HEIGHT))
                 .left_0()
                 .right_0()
-                .border_t_1()
-                .border_color(theme.sidebar_border)
-                .bg(theme.sidebar)
-                .text_color(theme.warning)
+                .glass_floating(cx)
+                .text_color(cx.theme().warning)
                 .text_xs()
                 .px_2()
                 .py_1()
@@ -824,10 +828,20 @@ impl Workspace {
         })
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let glass = Glass::of(cx);
         let current = self.active_pane(cx).read(cx).dir().to_path_buf();
         let sidebar_open = self.sidebar_open;
+        // Sampled while collapsed too: the transition's state lives only as long as
+        // it is sampled, and reopening animates from the collapsed value.
+        let reveal = motion::value(
+            ("sidebar", "reveal"),
+            if sidebar_open { 1.0_f32 } else { 0.0 },
+            Speed::Fast,
+            window,
+            cx,
+        );
         let sidebar_label = if sidebar_open {
             "Hide sidebar"
         } else {
@@ -840,9 +854,8 @@ impl Workspace {
             .h(px(BAR_HEIGHT))
             .px_1()
             .gap_2()
-            .bg(theme.tab_bar)
             .border_b_1()
-            .border_color(theme.sidebar_border)
+            .border_color(glass.hairline)
             .child(
                 Button::new("sidebar-toggle")
                     .debug_selector(|| "sidebar-toggle".into())
@@ -868,6 +881,7 @@ impl Workspace {
             .when(sidebar_open, |el| el.child("Folders"));
         let shell = div()
             .id("sidebar")
+            .debug_selector(|| "sidebar".into())
             .flex()
             .flex_col()
             .flex_none()
@@ -877,9 +891,8 @@ impl Workspace {
                 BAR_HEIGHT
             }))
             .h_full()
-            .bg(theme.sidebar)
             .border_r_1()
-            .border_color(theme.sidebar_border)
+            .border_color(glass.hairline)
             .text_sm()
             .child(header);
         if !sidebar_open {
@@ -913,11 +926,11 @@ impl Workspace {
                 .h(px(ROW_HEIGHT))
                 .w_full()
                 .px_2()
-                .rounded(px(4.0))
+                .rounded(px(ITEM_RADIUS))
                 .accessibility_label(label.clone())
                 .tooltip(path.display().to_string())
                 .text_color(cx.theme().sidebar_foreground)
-                .when(active, |el| el.bg(cx.theme().sidebar_accent))
+                .when(active, |el| el.glass_raised(cx))
                 .child(
                     Icon::new(icon)
                         .small()
@@ -940,7 +953,7 @@ impl Workspace {
                                     .h(px(4.0))
                                     .w_full()
                                     .rounded_full()
-                                    .bg(cx.theme().sidebar_border)
+                                    .bg(glass.edge)
                                     .child(
                                         div()
                                             .h_full()
@@ -1011,9 +1024,11 @@ impl Workspace {
                 this.recents_open = !this.recents_open;
                 cx.notify();
             }));
+        let slide = theme.motion.distance_short.0;
         shell.child(
             div()
                 .id("sidebar-items")
+                .debug_selector(|| "sidebar-items".into())
                 .flex()
                 .flex_col()
                 .flex_1()
@@ -1021,6 +1036,9 @@ impl Workspace {
                 .px_2()
                 .pb_2()
                 .overflow_y_scroll()
+                .when(reveal < 1.0, |el| {
+                    el.opacity(reveal).left(rems(-(1.0 - reveal) * slide))
+                })
                 .child(self.render_bookmarks(&current, cx))
                 .child(section("Places"))
                 .children(places(false, cx))
@@ -1045,16 +1063,17 @@ impl Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let sidebar = self.render_sidebar(window, cx).into_any_element();
+        let content = self.render_content(window, cx).into_any_element();
         div()
             .id("workspace")
             .key_context(WORKSPACE)
             .flex()
             .relative()
             .size_full()
-            .bg(theme.background)
-            .text_color(theme.foreground)
+            .bg(Glass::of(cx).sheet)
+            .text_color(cx.theme().foreground)
             .on_action(cx.listener(Self::toggle_split))
             .on_action(cx.listener(Self::focus_other_panel))
             .on_action(cx.listener(Self::toggle_inspector))
@@ -1089,7 +1108,7 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &OpenSearch, window, cx| this.toggle_search(window, cx)),
             )
-            .child(self.render_sidebar(cx))
+            .child(sidebar)
             .child(
                 div()
                     .flex()
@@ -1098,7 +1117,7 @@ impl Render for Workspace {
                     .min_w_0()
                     .relative()
                     .h_full()
-                    .child(self.render_content(cx))
+                    .child(content)
                     .child(self.file_ops.clone())
                     .children(self.render_persistence_warnings(cx)),
             )
@@ -1109,8 +1128,8 @@ impl Render for Workspace {
 impl Workspace {
     /// The panels and the inspector. The file-operations bar sits below them only
     /// while it has something to show.
-    fn render_content(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
+    fn render_content(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let glass = Glass::of(cx);
         let split = self.panels.len() > 1;
         let active = self.active;
         div()
@@ -1118,15 +1137,23 @@ impl Workspace {
             .flex_1()
             .min_h_0()
             .children(self.panels.iter().enumerate().map(|(index, slot)| {
+                // 1 on the active panel, 0 on the other.
+                let on = motion::value(
+                    (("panel", index), "active"),
+                    if index == active { 1.0_f32 } else { 0.0 },
+                    Speed::Fast,
+                    window,
+                    cx,
+                );
                 div()
                     .flex()
                     .relative()
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .when(index > 0, |el| el.border_l_1().border_color(theme.border))
+                    .when(index > 0, |el| el.border_l_1().border_color(glass.hairline))
                     .child(slot.panel.clone())
-                    .when(split && index == active, |el| {
+                    .when(split && on > 0.0, |el| {
                         el.child(
                             div()
                                 .absolute()
@@ -1134,15 +1161,15 @@ impl Workspace {
                                 .left_0()
                                 .right_0()
                                 .h(px(2.0))
-                                .bg(theme.blue),
+                                .bg(glass.accent.opacity(on)),
                         )
                     })
-                    .when(split && index != active, |el| {
+                    .when(split && on < 1.0, |el| {
                         el.child(
                             div()
                                 .absolute()
                                 .inset_0()
-                                .bg(theme.background.opacity(0.20)),
+                                .bg(glass.content.opacity(INACTIVE_PANEL_DIM * (1.0 - on))),
                         )
                     })
             }))
