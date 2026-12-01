@@ -47,7 +47,7 @@ These are targets. No benchmark harness measures them yet (Phase 0).
 - No large lists without virtualization.
 - No heavy metadata on first paint.
 - No filesystem IO on the foreground thread.
-- No sorting or filtering of real directories on the foreground thread. Initial loads comply, and so do user changes in folders of 500 or more entries. Smaller folders still project on the foreground thread; see [TODOs](TODOS.md).
+- No sorting or filtering of real directories on the foreground thread. Initial loads comply. Sort, filter, and hidden-toggle changes in folders of 500 or more entries project in the background. Smaller folders, and reveal at any size, still project on the foreground thread; see [TODOs](TODOS.md).
 - No long-running work inline with navigation.
 - No filesystem, sort, or filter logic in `crates/app` views. Views call `crates/core` and `crates/fs`.
 - `crates/core` stays free of IO and GPUI.
@@ -61,7 +61,7 @@ Goal: set the crate boundaries and the tooling that later phases rely on.
 - [x] Unit tests for the core model (projection, selection, history, natural order) and for fs (listing, metadata, rename, folder creation, places).
 - [x] CI on Ubuntu for format, clippy, and tests. Portable crate tests on Windows.
 - [x] Docs index, engineering handbook, and ADR directory.
-- [x] Split the pane state into `crates/app/src/pane/` submodules for load, rename, file operations, create, and reveal. Each file is under the 500-line soft cap.
+- [x] Split the pane state into `crates/app/src/pane/` submodules for load, rename, file operations, create, and reveal. `pane/load.rs` (515 lines) is past the 500-line soft cap; see [TODOs](TODOS.md).
 - [x] Large-folder listing benchmark example.
 - [ ] Benchmark harness for startup, navigation, search, sort, and file operations.
 
@@ -89,7 +89,7 @@ Goal: a fast single-window explorer for daily browsing and basic file work.
 - [x] Places sidebar: Home, the XDG folders that exist, the root, and mounts. Devices show free space bars.
 - [x] Back, forward, up, and refresh. Selection follows entry names across refresh.
 - [x] Live folder watching. Changes in the open folder refresh the rows. The watcher starts off the UI thread.
-- [x] Details and grid views (Ctrl+1 and Ctrl+2). The grid decodes thumbnails for PNG, JPEG, GIF, and WebP files in the background, and a bounded cache holds them. Ctrl+=, Ctrl+-, and Ctrl+0 change the tile size. Each panel keeps its view mode and density in the session.
+- [x] Details and grid views (Ctrl+1 and Ctrl+2). The grid decodes thumbnails for PNG, JPEG, GIF, and WebP files in the background, and a bounded cache holds them. Ctrl+=, Ctrl+-, and Ctrl+0 change the tile size. Each panel keeps its view mode and grid tile size in the session.
 
 ## Phase 2: navigation
 
@@ -124,7 +124,7 @@ Safety and file operations:
 - [ ] Native clipboard formats: `text/uri-list` and the GNOME copy and cut format. Waits on clipboard support in the GPUI backend.
 - [ ] Confirmation or undo for delete. Trash is the only safety net today.
 - [x] Open With and Open in Terminal ([ADR 0004](docs/decisions/0004-desktop-process-launch.md) is accepted). Open With lists the GIO handlers for a file and launches the one picked. Open in Terminal runs `xdg-terminal-exec --dir=<path>` and falls back to a fixed list of terminals. Both are in the context menu.
-- [x] Persistent bookmarks and session restore ([ADR 0005](docs/decisions/0005-persistent-bookmarks-and-session.md) is accepted). Bookmarks live in the XDG config directory and the session in the XDG state directory, as versioned JSON with atomic writes. The session holds the panels, tabs, split layout, sidebar state, view modes, densities, and inspector state. A deleted or corrupt file resets only its own state.
+- [x] Persistent bookmarks and session restore ([ADR 0005](docs/decisions/0005-persistent-bookmarks-and-session.md) is accepted). Bookmarks live in the XDG config directory and the session in the XDG state directory, as versioned JSON with atomic writes. The session holds each panel's tabs, active tab, and view mode (with the grid tile size), the active panel, and the sidebar and inspector open states. Restore falls back to the nearest existing ancestor folder. A deleted or corrupt file resets only its own state.
 - [ ] ADR before exposing plugin execution or any shell execution beyond the launches in ADR 0004.
 
 UX and fidelity:
@@ -133,14 +133,14 @@ UX and fidelity:
 - [x] No row is selected on load.
 - [x] Same-folder refresh keeps rows visible and swaps them in one step.
 - [x] The theme follows the system light or dark appearance at launch and while the app runs.
-- [ ] Sort and filter off the foreground thread for user changes. Initial loads already project off the foreground thread, and folders of 500 or more entries project off it too. Smaller folders still project on the foreground thread.
+- [ ] Sort and filter off the foreground thread for user changes. Initial loads already project off the foreground thread, and sort, filter, and hidden-toggle changes in folders of 500 or more entries do too. Smaller folders, and reveal at any size, still project on the foreground thread.
 - [ ] Clear the selection on an empty-space click. Escape clears it today.
 - [x] Symlinks carry a link mark after the name, and the Type column reads "Link" or "Folder link".
 - [x] Context menu for files and folders, opened with Shift+F10 or a right-click. It includes Open With, Open in Terminal, the clipboard actions, and Properties.
 - [x] Inactive split panels are dimmed under a translucent overlay.
 - [x] The sidebar runs the full window height, and its Recents section collapses.
 - [x] Row icons resolve through the freedesktop icon theme chain. A COSMIC session is detected from `XDG_CURRENT_DESKTOP`.
-- [x] Drag and drop. Drag rows to a panel to copy them, or hold Shift to move them. Files dragged in from other applications are copied into the folder.
+- [x] Drag and drop. Drag rows onto another panel's list, or onto a folder row, to copy them there. Hold Shift when you release to move them instead. Files dragged in from other applications are copied into the folder they land on.
 
 Maintainer discipline:
 

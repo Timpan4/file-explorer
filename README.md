@@ -14,7 +14,7 @@ The app can:
 - search a folder recursively, and reveal a result in its own folder
 - preview the cursor row in the inspector: text (long lines wrap by default), images, and properties
 - copy, cut, paste, duplicate, and move to trash through a queue with progress, cancel, and a conflict prompt
-- drag rows to another panel to copy them, or hold Shift to move them. Files dragged in from other applications are copied.
+- drag rows onto another panel or a folder row to copy them there, and hold Shift when you release to move them. Files dragged in from other applications are copied into the folder they land on.
 - open files with the default application, pick a handler with Open With, and open a terminal in the current folder
 - restore bookmarks and the session (panels, tabs, view mode, and inspector) on the next start
 - follow the system light or dark appearance
@@ -61,7 +61,7 @@ cargo test --workspace
 
 The desktop entry in `packaging/linux/file-explorer.desktop` adds File Explorer to your application launcher and makes it a handler for folders. Its `Exec` line runs `file-explorer` from `PATH`, so install the binary first.
 
-1. Install the binary into `~/.cargo/bin`, which rustup adds to `PATH`:
+1. Install the binary into `~/.cargo/bin`. A rustup shell setup adds that directory to `PATH`, but a desktop session can start without it. Launchers need `file-explorer` on the session's `PATH`.
 
    ```sh
    cargo install --path crates/app --locked

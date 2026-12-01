@@ -4,7 +4,7 @@ Near-term work. [ROADMAP.md](ROADMAP.md) has the phases, the open milestones, an
 
 ## Immediate
 
-- [ ] Move sort, filter, and hidden-toggle projection off the foreground thread for folders of every size. Folders of 500 or more entries already project in the background (`REPROJECT_THRESHOLD` in `crates/app/src/pane/load.rs`). Smaller folders still project on the foreground thread.
+- [ ] Move sort, filter, hidden-toggle, and reveal projection off the foreground thread for folders of every size. Sort, filter, and hidden-toggle already project in the background for folders of 500 or more entries (`REPROJECT_THRESHOLD` in `crates/app/src/pane/load.rs`). Smaller folders still project on the foreground thread. `Pane::reveal` (`crates/app/src/pane/reveal.rs`) calls the synchronous `reproject()` at any size.
 - [ ] Clear the selection on an empty-space click. Escape clears it today.
 - [ ] Split `crates/app/src/workspace.rs` (1251 lines). It is past the 800-line hard cap in [file size and split triggers](docs/handbook/file-size-and-split.md), so split it before adding behavior.
 - [ ] Split `crates/fs/src/state_store.rs` (803 lines). It is past the 800-line hard cap, so split it before adding behavior.
