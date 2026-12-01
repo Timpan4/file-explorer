@@ -2,8 +2,9 @@
 //!
 //! One sheet lies behind the sidebar, the tab strips and the docks. Content is
 //! opaque on top of it, and raised or floating surfaces are opaque with a lit edge.
-//! The sheet is translucent only when the window itself was opened translucent;
-//! tests and offscreen screenshots always get solid colours.
+//! The sheet is translucent only after `set_backdrop` declares the window
+//! translucent, which `main.rs` does. Tests and offscreen screenshots get solid
+//! colours unless they set the backdrop themselves.
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{App, BoxShadow, Global, Hsla, Styled, black, px};
@@ -59,7 +60,11 @@ impl Glass {
         let dark = theme.is_dark();
         let sheet = match backdrop(cx) {
             Backdrop::Opaque => theme.tab_bar,
-            Backdrop::Translucent => theme.tab_bar.alpha(if dark { 0.86 } else { 0.88 }),
+            // Set for a compositor without blur, where the desktop shows through
+            // sharp. Over a white desktop the dark sheet keeps muted labels above
+            // WCAG AA (4.5:1). Light muted labels are below that on the solid sheet
+            // already, so the light sheet gives up less.
+            Backdrop::Translucent => theme.tab_bar.alpha(if dark { 0.86 } else { 0.94 }),
         };
         Self {
             sheet,

@@ -10,7 +10,7 @@ A compact, keyboard-first file explorer for Linux. It should feel calm, dense, a
 
 The app is not a flashy alternative file manager, a web app in a desktop window, or a dashboard. It uses the [File Pilot](https://filepilot.tech) model: keyboard first, panels and tabs, and fast selection. Visual weight stays low.
 
-Avoid heavy surfaces, decorative layering, and slow-feeling chrome. The interface should look built for speed.
+Avoid heavy surfaces, decorative layering, and slow-feeling chrome. The frosted window sheet and its lit edges separate chrome from content; they are not decoration. The interface should look built for speed.
 
 ## Hard constraints
 
@@ -42,6 +42,7 @@ Rules:
 - Use compact rows.
 - Make the active row obvious but quiet.
 - Prefer collapsible groups over extra nesting.
+- The sidebar paints no fill of its own. It sits on the window sheet, and its active row is a raised pill.
 - Do not use cards, oversized surfaces, or website-style navigation.
 
 ## Address bar and filter
@@ -89,19 +90,36 @@ Tabs are utility chrome, not browser chrome.
 
 Both themes need deliberate palettes. Do not design dark mode first and invert it.
 
-Use restrained surface levels:
+The window is built from five layers, back to front:
 
-- app background
-- sidebar surface
-- tab bar and status bar surfaces
-- content surface
-- selected state surface
+1. Backdrop. The desktop behind the window. The compositor blurs it where it supports that.
+2. Sheet. One fill behind the sidebar, the tab strips, and the inspector dock. It is the only translucent surface, and only in a window that was opened translucent.
+3. Content. The opaque well that holds the toolbar, the file list or grid, and the bottom bar.
+4. Raised. Opaque pills and cards: the active tab, the active sidebar row, the active view toggle, thumbnail cards. Each has a lit top edge, a hairline ring, and a short shadow.
+5. Floating. Opaque surfaces over content: the command palette, GoTo, search, the file-operation issue list, banners. Each has a hairline ring and a deeper shadow.
 
-Dark mode should be calm, precise, low-glare, and contrasty enough for long sessions. Avoid neon accents, glow, all-blue surfaces, and glass effects.
+Rules:
+
+- Only the sheet lets the desktop through. File names, metadata, and previews sit on an opaque layer.
+- GPUI cannot blur what is inside the window. Depth comes from lit edges, hairlines, and shadows, not from one surface blurring another.
+- The sheet must stay readable with no blur at all. X11 and some Wayland compositors give plain transparency.
+- Tests and offscreen screenshots render every layer solid by default. The screenshot example's `--glass` flag renders the translucent sheet over a stand-in desktop.
+- Take fills and lines from `Glass::of(cx)` and other colors from the theme tokens (`cx.theme()`), not from literal values.
+
+Dark mode should be calm, precise, low-glare, and contrasty enough for long sessions. Avoid neon accents, glow, and all-blue surfaces.
 
 Light mode should be crisp, clean, and structured. Avoid pure-white emptiness, weak hierarchy, and borderless flatness.
 
-Take colors from the theme tokens (`cx.theme()`), not from literal values.
+## Motion
+
+Motion shows where something came from. It never makes the user wait.
+
+- Durations, easing, and distances come from the theme motion tokens (`cx.theme().motion`).
+- Things that appear fade and slide a short distance. Nothing scales.
+- Exits are instant. Closing an overlay returns focus in the same frame.
+- Dock widths snap. The sidebar and the inspector take their final width at once and their content fades in, so the file list reflows once.
+- Hover and selection on rows and tiles are instant.
+- The system reduce-motion setting turns all motion off.
 
 ## Typography and color
 
@@ -140,7 +158,7 @@ The UI should look like it was designed by people who care about frame time.
 Avoid:
 
 - nested decorative surfaces
-- translucency or blur
+- translucency on anything but the window sheet
 - oversized shadows
 - heavy animation
 - complex transitions
@@ -150,8 +168,8 @@ Avoid:
 
 Prefer:
 
-- flat or lightly layered surfaces
-- subtle motion
+- the five layers in "Theme", and no others
+- short motion that follows the rules in "Motion"
 - compact hit areas with enough breathing room
 - strong alignment and hierarchy
 - stable status slots that do not shift layout
