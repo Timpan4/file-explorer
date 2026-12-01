@@ -9,16 +9,17 @@ use crate::actions::ToggleInspector;
 use crate::format;
 use crate::pane::Pane;
 use crate::panel::BAR_HEIGHT;
+use file_explorer_core::EntryKind;
 use file_explorer_fs::{
     CancelFlag, FileInspection, FsError, InspectKind, InspectLimits, PreviewContent, inspect,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::label::Label;
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _};
 use gpui_kit::{
-    Action as _, AnyElement, AppContext as _, Context, Entity, EntityId, InteractiveElement as _,
-    IntoElement, ObjectFit, ParentElement as _, Render, RenderImage, SharedString, Styled as _,
-    StyledImage as _, Subscription, Task, WeakEntity, Window, div, img,
-    prelude::FluentBuilder as _, px,
+    Action as _, AnyElement, AppContext as _, Context, Div, Entity, EntityId,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, RenderImage, SharedString,
+    Styled as _, Subscription, Task, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -75,6 +76,7 @@ struct Snapshot {
 
 struct Details {
     kind: InspectKind,
+    kind_label: SharedString,
     size: u64,
     mode: Option<u32>,
     uid: Option<u32>,
@@ -144,6 +146,7 @@ impl Snapshot {
         Self {
             details: Some(Details {
                 kind: inspection.kind,
+                kind_label: kind_label(inspection.kind, &inspection.path),
                 size: inspection.size,
                 mode: inspection.mode,
                 uid: inspection.uid,
@@ -184,6 +187,7 @@ pub struct Inspector {
     loading: bool,
     /// Text previews wrap long lines unless the user switched to horizontal scrolling.
     wrap_text: bool,
+    image_zoom: image::Zoom,
     /// Set when the running inspection is superseded or the dock closes.
     cancel: Arc<CancelFlag>,
     _load: Option<Task<()>>,
@@ -204,6 +208,7 @@ impl Inspector {
             snapshot: None,
             loading: false,
             wrap_text: true,
+            image_zoom: image::Zoom::Fit,
             cancel: Arc::default(),
             _load: None,
             _observe_pane: cx.observe(pane, Self::sync),
@@ -268,6 +273,7 @@ impl Inspector {
             (Target::One(request), Some(snapshot)) if request.path == snapshot.path
         );
         if !keep {
+            self.image_zoom = image::Zoom::Fit;
             self.replace_snapshot(None, cx);
         }
         self.target = target;
@@ -360,7 +366,7 @@ impl Inspector {
                     .min_w_0()
                     .child(
                         div()
-                            .flex_1()
+                            .flex_auto()
                             .min_w_0()
                             .truncate()
                             .text_sm()
@@ -369,14 +375,15 @@ impl Inspector {
                     )
                     .when_some(details, |el, details| {
                         el.child(
-                            div()
-                                .flex_none()
+                            Label::new(details.kind_label.clone())
+                                .id("inspector-header-kind")
+                                .min_w_0()
+                                .truncate()
                                 .px_1p5()
                                 .rounded(px(4.0))
                                 .bg(theme.secondary)
                                 .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(kind_label(details.kind)),
+                                .text_color(theme.muted_foreground),
                         )
                     }),
             )
@@ -403,53 +410,34 @@ impl Inspector {
             )
     }
 
-    fn render_preview(&self, path: &Path, cx: &Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let Some(snapshot) = self
+    fn render_preview(&self, path: &Path, cx: &Context<Self>) -> Div {
+        let frame = div().flex().flex_col().min_h_0();
+        let preview = self
             .snapshot
             .as_ref()
             .filter(|snapshot| snapshot.path == path)
-        else {
-            return status_message("Loading…", "inspector-loading", cx);
-        };
-        match &snapshot.preview {
-            Preview::Text {
-                text,
-                truncated,
-                line_count,
-            } => self.render_text_preview(text, *truncated, *line_count, cx),
-            Preview::Image {
+            .map(|snapshot| &snapshot.preview);
+        match preview {
+            Some(Preview::Image {
                 image,
                 width,
                 height,
-            } => div()
-                .flex()
-                .flex_col()
-                .size_full()
-                .p_2()
-                .gap_1()
-                .child(
-                    div()
-                        .debug_selector(|| "inspector-image".into())
-                        .flex_1()
-                        .min_h_0()
-                        .child(
-                            img(image.clone())
-                                .size_full()
-                                .object_fit(ObjectFit::Contain),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(format!("{width} × {height}")),
-                )
-                .into_any_element(),
-            Preview::Status(message) => {
-                status_message(message.clone(), "inspector-preview-status", cx)
-            }
+            }) => frame.child(self.render_image_preview(image, *width, *height, cx)),
+            Some(Preview::Text {
+                text,
+                truncated,
+                line_count,
+            }) => frame
+                .flex_1()
+                .child(self.render_text_preview(text, *truncated, *line_count, cx)),
+            Some(Preview::Status(message)) => frame.flex_1().child(status_message(
+                message.clone(),
+                "inspector-preview-status",
+                cx,
+            )),
+            None => frame
+                .flex_1()
+                .child(status_message("Loading…", "inspector-loading", cx)),
         }
     }
 
@@ -461,18 +449,18 @@ impl Inspector {
             .details
             .as_ref()?;
         let theme = cx.theme();
-        let mut rows: Vec<(&'static str, String)> = vec![("Kind", kind_label(details.kind).into())];
+        let mut rows = vec![("Kind", details.kind_label.clone())];
         if details.kind != InspectKind::Directory {
-            rows.push(("Size", size_label(details.size)));
+            rows.push(("Size", size_label(details.size).into()));
         }
         if let Some(mode) = details.mode {
-            rows.push(("Permissions", format!("{mode:04o}  {}", rwx(mode))));
+            rows.push(("Permissions", format!("{mode:04o}  {}", rwx(mode)).into()));
         }
         if let Some(uid) = details.uid {
-            rows.push(("Owner", format!("uid {uid}")));
+            rows.push(("Owner", format!("uid {uid}").into()));
         }
         if let Some(gid) = details.gid {
-            rows.push(("Group", format!("gid {gid}")));
+            rows.push(("Group", format!("gid {gid}").into()));
         }
         for (label, time) in [
             ("Modified", details.modified),
@@ -480,7 +468,7 @@ impl Inspector {
             ("Created", details.created),
         ] {
             if let Some(time) = time {
-                rows.push((label, format::modified(time)));
+                rows.push((label, format::modified(time).into()));
             }
         }
         Some(
@@ -507,12 +495,12 @@ impl Inspector {
                                 .child(label),
                         )
                         .child(
-                            div()
+                            Label::new(value)
+                                .id(label)
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_color(theme.foreground)
-                                .child(value),
+                                .text_color(theme.foreground),
                         )
                 })),
         )
@@ -568,14 +556,7 @@ impl Render for Inspector {
                     .flex_1()
                     .min_h_0()
                     .child(self.render_header(&path, cx))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_h_0()
-                            .child(self.render_preview(&path, cx)),
-                    )
+                    .child(self.render_preview(&path, cx))
                     .children(self.render_properties(&path, cx))
                     .into_any_element()
             }
@@ -626,17 +607,21 @@ fn display_name(name: &str) -> String {
     name.replace('\n', "\\n").replace('\r', "\\r")
 }
 
-fn kind_label(kind: InspectKind) -> &'static str {
-    match kind {
-        InspectKind::File => "File",
-        InspectKind::Directory => "Folder",
-        InspectKind::Symlink => "Symlink",
-        InspectKind::Fifo => "Named pipe",
-        InspectKind::Socket => "Socket",
-        InspectKind::BlockDevice => "Block device",
-        InspectKind::CharDevice => "Character device",
-        InspectKind::Other => "Other",
-    }
+fn kind_label(kind: InspectKind, path: &Path) -> SharedString {
+    let entry_kind = match kind {
+        InspectKind::File => EntryKind::File,
+        InspectKind::Directory => EntryKind::Directory,
+        InspectKind::Symlink => EntryKind::Symlink,
+        InspectKind::Fifo => return "FIFO".into(),
+        InspectKind::Socket => return "Socket".into(),
+        InspectKind::BlockDevice => return "Block device".into(),
+        InspectKind::CharDevice => return "Char device".into(),
+        InspectKind::Other => EntryKind::Other,
+    };
+    format::entry_type(
+        entry_kind,
+        &path.file_name().unwrap_or_default().to_string_lossy(),
+    )
 }
 
 fn size_label(bytes: u64) -> String {

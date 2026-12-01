@@ -5,7 +5,11 @@ use file_explorer::Workspace;
 use file_explorer::actions::{ShowInspector, ToggleSplit};
 use file_explorer::inspector::Status;
 use gpui_kit::base::Root;
-use gpui_kit::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext};
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{
+    AppContext as _, Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext,
+    VisualTestContext, point, px, size,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -71,6 +75,147 @@ fn shown_path(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Opti
 
 fn rendered(cx: &mut VisualTestContext, selector: &'static str) -> bool {
     cx.debug_bounds(selector).is_some()
+}
+
+fn write_png(path: &Path, width: u32, height: u32) {
+    image::RgbImage::from_pixel(width, height, image::Rgb([32, 96, 160]))
+        .save(path)
+        .expect("write PNG");
+}
+
+#[gpui_kit::test]
+fn inspector_names_the_file_type_in_both_places(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    write_png(&dir.path().join("photo.png"), 2, 1);
+    fs::write(dir.path().join("readme.md"), "notes").expect("write Markdown");
+    fs::write(dir.path().join("source.rs"), "fn main() {}").expect("write Rust");
+    fs::create_dir(dir.path().join("folder.rs")).expect("create folder");
+    let (workspace, cx) = open(cx, dir.path());
+    cx.simulate_keystrokes("ctrl-i");
+
+    for (name, label) in [
+        ("folder.rs", "Folder"),
+        ("photo.png", "PNG image"),
+        ("readme.md", "Markdown"),
+        ("source.rs", "Rust source"),
+    ] {
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        assert_eq!(shown_path(&workspace, cx), Some(dir.path().join(name)));
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("inspector-header-kind").value(), Some(label));
+            assert_eq!(window.find("Kind").value(), Some(label));
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn image_preview_fits_zooms_scrolls_and_resets(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    write_png(&dir.path().join("landscape.png"), 600, 300);
+    write_png(&dir.path().join("portrait.png"), 300, 600);
+    let (workspace, cx) = open(cx, dir.path());
+    cx.simulate_resize(size(px(960.0), px(720.0)));
+    cx.simulate_keystrokes("ctrl-i down");
+    cx.run_until_parked();
+
+    let bounds = |cx: &mut VisualTestContext, selector| {
+        cx.debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} is not rendered"))
+    };
+    let level = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window
+                .find("inspector-zoom-label")
+                .value()
+                .unwrap()
+                .to_owned()
+        })
+    };
+    let click = |cx: &mut VisualTestContext, selector| {
+        let center = bounds(cx, selector).center();
+        cx.simulate_click(center, Modifiers::none());
+        cx.run_until_parked();
+    };
+
+    let frame = bounds(cx, "inspector-image-frame");
+    let caption = bounds(cx, "inspector-image-caption");
+    // GPUI snaps both edges to device pixels after laying out the image.
+    let device_pixel = cx.update(|window, _| px(1.0 / window.scale_factor()));
+    assert_eq!(level(cx), "Fit");
+    assert!((frame.size.width / 2.0 - frame.size.height).abs() <= device_pixel);
+    assert_eq!(bounds(cx, "inspector-image"), frame);
+    assert_eq!(caption.top(), frame.bottom());
+    assert!(bounds(cx, "inspector-properties").top() >= caption.bottom());
+
+    for (control, label, factor) in [
+        ("inspector-zoom-in", "100%", 1.0),
+        ("inspector-zoom-in", "150%", 1.5),
+        ("inspector-zoom-in", "200%", 2.0),
+        ("inspector-zoom-in", "200%", 2.0),
+        ("inspector-zoom-out", "150%", 1.5),
+    ] {
+        click(cx, control);
+        assert_eq!(level(cx), label);
+        assert_eq!(bounds(cx, "inspector-image-frame"), frame);
+        let pixels = bounds(cx, "inspector-image").size;
+        assert!((pixels.width - px(600.0 * factor)).abs() <= device_pixel);
+        assert!((pixels.height - px(300.0 * factor)).abs() <= device_pixel);
+    }
+    let before_scroll = bounds(cx, "inspector-image");
+    assert_eq!(before_scroll.origin, frame.origin);
+    for (x, y) in [(-1.0, 0.0), (0.0, -1.0)] {
+        cx.simulate_event(ScrollEvent {
+            position: frame.center(),
+            delta: ScrollDelta::Lines(point(x, y)),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    }
+    let scrolled = bounds(cx, "inspector-image");
+    assert!(scrolled.left() < before_scroll.left());
+    assert!(scrolled.top() < before_scroll.top());
+
+    click(cx, "inspector-zoom-fit");
+    assert_eq!(level(cx), "Fit");
+    assert_eq!(bounds(cx, "inspector-image"), frame);
+
+    click(cx, "inspector-zoom-in");
+    click(cx, "inspector-zoom-out");
+    click(cx, "inspector-zoom-out");
+    assert_eq!(level(cx), "Fit");
+    click(cx, "inspector-zoom-in");
+    assert_eq!(level(cx), "100%");
+    assert!(list_focused(&workspace, cx));
+
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    assert_eq!(
+        shown_path(&workspace, cx),
+        Some(dir.path().join("portrait.png"))
+    );
+    let portrait = bounds(cx, "inspector-image-frame");
+    assert_eq!(level(cx), "Fit");
+    assert_eq!(portrait.size.height, portrait.size.width);
+    let fitted = bounds(cx, "inspector-image");
+    assert_eq!(fitted.size.height, portrait.size.height);
+    assert!((fitted.size.width - fitted.size.height / 2.0).abs() <= device_pixel);
+    assert!((fitted.center().x - portrait.center().x).abs() <= device_pixel);
+    assert_eq!(
+        bounds(cx, "inspector-image-caption").top(),
+        portrait.bottom()
+    );
+    assert!(bounds(cx, "inspector-properties").bottom() <= bounds(cx, "inspector-dock").bottom());
+
+    cx.simulate_resize(size(px(960.0), px(440.0)));
+    cx.run_until_parked();
+    let short = bounds(cx, "inspector-image-frame");
+    assert!(short.size.height < portrait.size.height);
+    let fitted = bounds(cx, "inspector-image");
+    assert!((fitted.size.width - fitted.size.height / 2.0).abs() <= device_pixel);
+    assert!(bounds(cx, "inspector-properties").bottom() <= bounds(cx, "inspector-dock").bottom());
 }
 
 #[gpui_kit::test]
