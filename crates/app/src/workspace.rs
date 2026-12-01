@@ -5,7 +5,6 @@
 mod overlays;
 
 use crate::actions::*;
-use crate::file_list::ROW_HEIGHT;
 use crate::file_ops::{FileClipboard, FileCommand, FileOpsQueue, Finished};
 use crate::format;
 use crate::glass::{Glass, GlassStyled as _};
@@ -22,11 +21,12 @@ use file_explorer_core::{RecentFolders, TransferRequest};
 use file_explorer_fs::{Place, PlaceKind, Usage, places, usage};
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _};
+use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, Theme};
 use gpui_kit::{
-    Action, AppContext as _, Context, ElementId, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, div, prelude::FluentBuilder as _, px, relative, rems,
+    Action, AppContext as _, Context, ElementId, Entity, Hsla, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, Window, div, prelude::FluentBuilder as _, px, relative, rems,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -34,6 +34,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub(crate) const SIDEBAR_WIDTH: f32 = 210.0;
+/// Height of a sidebar row and of a section heading.
+const SIDEBAR_ROW: f32 = 24.0;
+/// Font size of a sidebar row label.
+const SIDEBAR_LABEL: f32 = 12.5;
+/// Left inset of a row, which puts its icon under the section heading's label.
+const SIDEBAR_INDENT: f32 = 22.0;
+/// Height of the sidebar filter row. Equal to the panel toolbar's, so the two
+/// dividers meet in one line.
+const SIDEBAR_FILTER_ROW: f32 = BAR_HEIGHT + 2.0;
 /// Corner radius of a sidebar row.
 const ITEM_RADIUS: f32 = 4.0;
 /// How far the content fill covers the panel that does not hold focus in a split.
@@ -52,8 +61,12 @@ pub struct Workspace {
     /// Capacity of each device place, filled in by a background read.
     usage: HashMap<PathBuf, Usage>,
     sidebar_open: bool,
+    /// Narrows every sidebar section to the rows whose label contains its text.
+    sidebar_filter: Entity<InputState>,
     recents_open: bool,
     bookmarks_open: bool,
+    places_open: bool,
+    devices_open: bool,
     bookmarks: Vec<Bookmark>,
     unavailable_bookmarks: HashSet<OsString>,
     bookmark_probe: Option<Task<()>>,
@@ -70,11 +83,33 @@ pub struct Workspace {
     inspector: Option<Entity<Inspector>>,
     clipboard: Entity<FileClipboard>,
     file_ops: Entity<FileOpsQueue>,
-    _file_ops_subscription: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
 fn is_device(place: &Place) -> bool {
     matches!(place.kind, PlaceKind::Root | PlaceKind::Mount)
+}
+
+/// Whether a sidebar row passes the filter. `needle` is trimmed and lowercased.
+fn label_matches(label: &str, needle: &str) -> bool {
+    needle.is_empty() || label.to_lowercase().contains(needle)
+}
+
+fn recent_label(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// One navigation row of the sidebar.
+struct SidebarItem<'a> {
+    id: ElementId,
+    path: &'a Path,
+    label: SharedString,
+    icon: AssetIcon,
+    tint: Hsla,
+    usage: Option<Usage>,
 }
 
 impl Workspace {
@@ -100,7 +135,11 @@ impl Workspace {
         } = startup;
         let clipboard = cx.new(|_| FileClipboard::default());
         let file_ops = cx.new(|cx| FileOpsQueue::new(clipboard.clone(), cx));
-        let file_ops_subscription = cx.subscribe(&file_ops, Self::on_file_ops_finished);
+        let sidebar_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter..."));
+        let subscriptions = [
+            cx.subscribe(&file_ops, Self::on_file_ops_finished),
+            cx.subscribe_in(&sidebar_filter, window, Self::on_sidebar_filter_event),
+        ];
         let persistence = locations.map(|locations| Persistence::attach(locations, cx));
         let persistence_subscription = persistence
             .as_ref()
@@ -115,8 +154,11 @@ impl Workspace {
             places: places(),
             usage: HashMap::new(),
             sidebar_open: true,
+            sidebar_filter,
             recents_open: true,
             bookmarks_open: true,
+            places_open: true,
+            devices_open: true,
             bookmarks,
             unavailable_bookmarks: unavailable,
             bookmark_probe: None,
@@ -131,7 +173,7 @@ impl Workspace {
             inspector: None,
             clipboard,
             file_ops,
-            _file_ops_subscription: file_ops_subscription,
+            _subscriptions: subscriptions,
         };
         let restored = session.is_some();
         if let Some(session) = session {
@@ -607,9 +649,85 @@ impl Workspace {
         }));
     }
 
-    fn render_bookmarks(&self, current: &Path, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The filter text, trimmed and lowercased for [`label_matches`].
+    fn sidebar_needle(&self, cx: &gpui_kit::App) -> String {
+        self.sidebar_filter.read(cx).value().trim().to_lowercase()
+    }
+
+    fn places_in<'a>(
+        &'a self,
+        devices: bool,
+        needle: &'a str,
+    ) -> impl Iterator<Item = (usize, &'a Place)> {
+        self.places.iter().enumerate().filter(move |(_, place)| {
+            is_device(place) == devices && label_matches(&place.label, needle)
+        })
+    }
+
+    fn recents_in<'a>(&'a self, needle: &'a str) -> impl Iterator<Item = &'a PathBuf> {
+        self.recent
+            .paths()
+            .iter()
+            .filter(move |path| label_matches(&recent_label(path), needle))
+    }
+
+    fn on_sidebar_filter_event(
+        &mut self,
+        _: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Change => cx.notify(),
+            InputEvent::PressEnter { .. } => self.open_first_sidebar_match(window, cx),
+            _ => {}
+        }
+    }
+
+    /// Enter in the filter opens the topmost row that is left and hands the keys
+    /// back to the list.
+    fn open_first_sidebar_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let needle = self.sidebar_needle(cx);
+        if !needle.is_empty() {
+            let bookmark = self
+                .bookmarks
+                .iter()
+                .find(|bookmark| label_matches(&bookmark.label, &needle))
+                .map(|bookmark| bookmark.path.clone());
+            let folder = self
+                .places_in(false, &needle)
+                .chain(self.places_in(true, &needle))
+                .map(|(_, place)| &place.path)
+                .chain(self.recents_in(&needle))
+                .next()
+                .cloned();
+            if let Some(path) = bookmark {
+                self.open_bookmark(path, window, cx);
+            } else if let Some(path) = folder {
+                self.active_panel()
+                    .update(cx, |panel, cx| panel.navigate(path, window, cx));
+            }
+        }
+        self.focus_list(window, cx);
+    }
+
+    fn clear_sidebar_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_filter
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.focus_list(window, cx);
+        cx.notify();
+    }
+
+    fn render_bookmarks(
+        &self,
+        current: &Path,
+        needle: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let open = self.bookmarks_open;
+        let filtering = !needle.is_empty();
+        let open = self.bookmarks_open || filtering;
         let pinned = self
             .bookmarks
             .iter()
@@ -619,38 +737,26 @@ impl Workspace {
         } else {
             "Bookmark current folder"
         };
-        let disclosure = Button::new("bookmarks-toggle")
-            .debug_selector(|| "bookmarks-toggle".into())
-            .ghost()
-            .xsmall()
-            .flex_1()
-            .h(px(ROW_HEIGHT))
-            .px_2()
-            .text_color(theme.muted_foreground)
-            .aria_expanded(open)
-            .accessibility_label("Bookmarks")
-            .child(
-                Icon::new(if open {
-                    IconName::ChevronDown
-                } else {
-                    IconName::ChevronRight
-                })
-                .xsmall(),
-            )
-            .child(div().flex_1().child("Bookmarks"))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.bookmarks_open = !this.bookmarks_open;
-                if this.bookmarks_open {
-                    this.refresh_bookmarks(cx);
-                }
-                cx.notify();
-            }));
+        let disclosure = section_heading(
+            "bookmarks-toggle",
+            "Bookmarks",
+            AssetIcon::Bookmark,
+            open,
+            theme.muted_foreground,
+        )
+        .flex_1()
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.bookmarks_open = !this.bookmarks_open;
+            if this.bookmarks_open {
+                this.refresh_bookmarks(cx);
+            }
+            cx.notify();
+        }));
 
         div()
             .flex()
             .flex_none()
             .flex_col()
-            .mt_2()
             .child(
                 div().flex().items_center().child(disclosure).child(
                     Button::new("bookmark-current")
@@ -676,18 +782,24 @@ impl Workspace {
                         .debug_selector(|| "bookmarks-empty".into())
                         .flex()
                         .items_center()
-                        .h(px(ROW_HEIGHT))
-                        .px_2()
+                        .h(px(SIDEBAR_ROW))
+                        .pl(px(SIDEBAR_INDENT))
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child("No bookmarks (Ctrl+B)"),
                 )
             })
             .when(open, |el| {
+                // Rows keep their position in the full list: it names their
+                // selectors and bounds the reorder buttons.
                 el.children(
-                    self.bookmarks.iter().enumerate().map(|(index, bookmark)| {
-                        self.render_bookmark(index, bookmark, current, cx)
-                    }),
+                    self.bookmarks
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, bookmark)| label_matches(&bookmark.label, needle))
+                        .map(|(index, bookmark)| {
+                            self.render_bookmark(index, bookmark, current, cx)
+                        }),
                 )
             })
     }
@@ -723,7 +835,7 @@ impl Workspace {
             .id(format!("bookmark:{:?}", path.as_os_str()))
             .flex()
             .items_center()
-            .h(px(ROW_HEIGHT))
+            .h(px(SIDEBAR_ROW))
             .rounded(px(ITEM_RADIUS))
             .when(path.as_os_str() == current.as_os_str(), |el| {
                 el.glass_raised(cx)
@@ -738,11 +850,12 @@ impl Workspace {
                         }
                     })
                     .ghost()
-                    .small()
+                    .xsmall()
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .px_2()
+                    .pl(px(SIDEBAR_INDENT))
+                    .pr_1()
                     .text_color(if unavailable {
                         theme.muted_foreground
                     } else {
@@ -750,20 +863,21 @@ impl Workspace {
                     })
                     .accessibility_label(label.clone())
                     .tooltip(format!("{label}\n{}", path.display()))
-                    .child(
-                        Icon::new(if unavailable {
-                            AssetIcon::TriangleAlert
-                        } else {
-                            AssetIcon::Folder
-                        })
-                        .text_color(theme.muted_foreground)
-                        .xsmall(),
-                    )
+                    .child(if unavailable {
+                        Icon::new(AssetIcon::TriangleAlert)
+                            .small()
+                            .text_color(theme.warning)
+                    } else {
+                        Icon::new(AssetIcon::Folder)
+                            .small()
+                            .text_color(theme.yellow)
+                    })
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
+                            .text_size(px(SIDEBAR_LABEL))
                             .child(bookmark.label.clone()),
                     )
                     .on_click(cx.listener({
@@ -878,7 +992,16 @@ impl Workspace {
                         cx.notify();
                     })),
             )
-            .when(sidebar_open, |el| el.child("Folders"));
+            .when(sidebar_open, |el| {
+                el.child(
+                    div()
+                        .text_size(px(SIDEBAR_LABEL))
+                        .text_color(theme.muted_foreground)
+                        .child("Folders"),
+                )
+            });
+        // The sidebar paints the window sheet itself. Nothing paints it under the
+        // content well, whose own fill is translucent over a translucent backdrop.
         let shell = div()
             .id("sidebar")
             .debug_selector(|| "sidebar".into())
@@ -893,139 +1016,155 @@ impl Workspace {
             .h_full()
             .border_r_1()
             .border_color(glass.hairline)
-            .text_sm()
+            .bg(glass.sheet)
+            .text_xs()
             .child(header);
         if !sidebar_open {
             return shell;
         }
 
-        let section = |label: &'static str| {
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .h(px(ROW_HEIGHT))
-                .px_2()
-                .mt_2()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(label)
-        };
-        let item = |id: ElementId,
-                    path: &Path,
-                    label: SharedString,
-                    icon,
-                    usage: Option<Usage>,
-                    cx: &mut Context<Self>| {
-            let active = path == current;
-            let path = path.to_path_buf();
-            Button::new(id)
-                .ghost()
-                .small()
-                .flex_none()
-                .h(px(ROW_HEIGHT))
-                .w_full()
-                .px_2()
-                .rounded(px(ITEM_RADIUS))
-                .accessibility_label(label.clone())
-                .tooltip(path.display().to_string())
-                .text_color(cx.theme().sidebar_foreground)
-                .when(active, |el| el.glass_raised(cx))
-                .child(
-                    Icon::new(icon)
-                        .small()
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .when(usage.is_none(), |el| {
-                    el.child(div().flex_1().min_w_0().truncate().child(label.clone()))
-                })
-                .when_some(usage, |el, usage| {
-                    el.h_auto().py_1().child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .child(div().truncate().child(label))
-                            .child(
-                                div()
-                                    .h(px(4.0))
-                                    .w_full()
-                                    .rounded_full()
-                                    .bg(glass.edge)
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .rounded_full()
-                                            .bg(cx.theme().blue)
-                                            .w(relative(usage.used_fraction())),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!(
-                                        "{} free of {}",
-                                        format::size(usage.free),
-                                        format::size(usage.total)
-                                    )),
-                            ),
-                    )
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    let path = path.clone();
-                    this.active_panel()
-                        .update(cx, |panel, cx| panel.navigate(path, window, cx));
-                }))
-        };
+        let needle = self.sidebar_needle(cx);
+        let filtering = !needle.is_empty();
+        let filter = div()
+            .debug_selector(|| "sidebar-filter".into())
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(SIDEBAR_FILTER_ROW))
+            .px_1()
+            .border_b_1()
+            .border_color(glass.hairline)
+            .when(reveal < 1.0, |el| el.opacity(reveal))
+            .on_action(
+                cx.listener(|this, _: &Escape, window, cx| this.clear_sidebar_filter(window, cx)),
+            )
+            .child(
+                Input::new(&self.sidebar_filter)
+                    .xsmall()
+                    .appearance(false)
+                    .cleanable(true)
+                    .prefix(
+                        Icon::new(AssetIcon::Search)
+                            .small()
+                            .text_color(theme.muted_foreground),
+                    ),
+            );
 
-        let places = |devices: bool, cx: &mut Context<Self>| {
-            self.places
+        let bookmarks = (!filtering
+            || self
+                .bookmarks
                 .iter()
-                .enumerate()
-                .filter(|(_, place)| is_device(place) == devices)
+                .any(|bookmark| label_matches(&bookmark.label, &needle)))
+        .then(|| {
+            self.render_bookmarks(&current, &needle, cx)
+                .into_any_element()
+        });
+        let place_rows = |devices: bool, cx: &mut Context<Self>| {
+            self.places_in(devices, &needle)
                 .map(|(index, place)| {
-                    item(
-                        ("place", index).into(),
-                        &place.path,
-                        place.label.clone().into(),
-                        place_icon(place.kind),
-                        self.usage.get(&place.path).copied(),
+                    self.render_sidebar_item(
+                        SidebarItem {
+                            id: ("place", index).into(),
+                            path: &place.path,
+                            label: place.label.clone().into(),
+                            icon: place_icon(place.kind),
+                            tint: place_tint(place.kind, &theme),
+                            usage: self.usage.get(&place.path).copied(),
+                        },
+                        &current,
                         cx,
                     )
                 })
                 .collect::<Vec<_>>()
         };
-        let recents_open = self.recents_open;
-        let recents = Button::new("recents-toggle")
-            .debug_selector(|| "recents-toggle".into())
-            .ghost()
-            .xsmall()
-            .flex_none()
-            .h(px(ROW_HEIGHT))
-            .w_full()
-            .px_2()
-            .text_color(theme.muted_foreground)
-            .aria_expanded(recents_open)
-            .accessibility_label("Recents")
-            .child(
-                Icon::new(if recents_open {
-                    IconName::ChevronDown
-                } else {
-                    IconName::ChevronRight
-                })
-                .xsmall(),
+        let places = place_rows(false, cx);
+        let devices = place_rows(true, cx);
+        let recents: Vec<_> = self
+            .recents_in(&needle)
+            .map(|path| {
+                self.render_sidebar_item(
+                    SidebarItem {
+                        id: Arc::<Path>::from(path.as_path()).into(),
+                        path,
+                        label: recent_label(path).into(),
+                        icon: AssetIcon::Folder,
+                        tint: theme.yellow,
+                        usage: None,
+                    },
+                    &current,
+                    cx,
+                )
+            })
+            .collect();
+        let no_matches =
+            bookmarks.is_none() && places.is_empty() && devices.is_empty() && recents.is_empty();
+
+        // A section with no rows left is dropped, heading and all. The filter
+        // shows its matches whether or not their section is collapsed.
+        let section = |heading: Button, open: bool, rows: Vec<Button>| {
+            (!rows.is_empty()).then(|| {
+                div()
+                    .flex()
+                    .flex_none()
+                    .flex_col()
+                    .child(heading.flex_none().w_full())
+                    .when(open || filtering, |el| el.children(rows))
+            })
+        };
+        let heading = |selector, label, icon, open: bool| {
+            section_heading(
+                selector,
+                label,
+                icon,
+                open || filtering,
+                theme.muted_foreground,
             )
-            .child(div().flex_1().child("Recents"))
+        };
+        let places = section(
+            heading(
+                "places-toggle",
+                "Places",
+                AssetIcon::Folder,
+                self.places_open,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.places_open = !this.places_open;
+                cx.notify();
+            })),
+            self.places_open,
+            places,
+        );
+        let devices = section(
+            heading(
+                "devices-toggle",
+                "Devices",
+                AssetIcon::HardDrive,
+                self.devices_open,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.devices_open = !this.devices_open;
+                cx.notify();
+            })),
+            self.devices_open,
+            devices,
+        );
+        let recents = section(
+            heading(
+                "recents-toggle",
+                "Recents",
+                AssetIcon::Clock,
+                self.recents_open,
+            )
             .on_click(cx.listener(|this, _, _, cx| {
                 this.recents_open = !this.recents_open;
                 cx.notify();
-            }));
+            })),
+            self.recents_open,
+            recents,
+        );
+
         let slide = theme.motion.distance_short.0;
-        shell.child(
+        shell.child(filter).child(
             div()
                 .id("sidebar-items")
                 .debug_selector(|| "sidebar-items".into())
@@ -1033,33 +1172,151 @@ impl Workspace {
                 .flex_col()
                 .flex_1()
                 .min_h_0()
-                .px_2()
-                .pb_2()
+                .gap_1p5()
+                .px_1p5()
+                .py_1p5()
                 .overflow_y_scroll()
                 .when(reveal < 1.0, |el| {
                     el.opacity(reveal).left(rems(-(1.0 - reveal) * slide))
                 })
-                .child(self.render_bookmarks(&current, cx))
-                .child(section("Places"))
-                .children(places(false, cx))
-                .child(section("Devices"))
-                .children(places(true, cx))
-                .child(recents.mt_2())
-                .when(recents_open, |el| {
-                    el.children(self.recent.paths().iter().map(|path| {
-                        let label = path.file_name().unwrap_or(path.as_os_str());
-                        item(
-                            Arc::<Path>::from(path.as_path()).into(),
-                            path,
-                            label.to_string_lossy().into_owned().into(),
-                            IconName::Folder,
-                            None,
-                            cx,
-                        )
-                    }))
+                .children(bookmarks)
+                .children(places)
+                .children(devices)
+                .children(recents)
+                .when(no_matches, |el| {
+                    el.child(
+                        div()
+                            .debug_selector(|| "sidebar-no-matches".into())
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .h(px(SIDEBAR_ROW))
+                            .px_1p5()
+                            .text_color(theme.muted_foreground)
+                            .child("No matches"),
+                    )
                 }),
         )
     }
+
+    fn render_sidebar_item(
+        &self,
+        item: SidebarItem<'_>,
+        current: &Path,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let SidebarItem {
+            id,
+            path,
+            label,
+            icon,
+            tint,
+            usage,
+        } = item;
+        let glass = Glass::of(cx);
+        let foreground = cx.theme().sidebar_foreground;
+        let muted = cx.theme().muted_foreground;
+        let active = path == current;
+        let path = path.to_path_buf();
+        let name = div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_size(px(SIDEBAR_LABEL))
+            .child(label.clone());
+        let tooltip = match usage {
+            Some(usage) => format!(
+                "{}\n{} free of {}",
+                path.display(),
+                format::size(usage.free),
+                format::size(usage.total)
+            ),
+            None => path.display().to_string(),
+        };
+        Button::new(id)
+            .ghost()
+            .xsmall()
+            .flex_none()
+            .h(px(SIDEBAR_ROW))
+            .w_full()
+            .pl(px(SIDEBAR_INDENT))
+            .pr_2()
+            .rounded(px(ITEM_RADIUS))
+            .accessibility_label(label)
+            .tooltip(tooltip)
+            .text_color(foreground)
+            .when(active, |el| el.glass_raised(cx))
+            .child(Icon::new(icon).small().text_color(tint))
+            .map(|el| match usage {
+                None => el.child(name),
+                // A device row grows by the bar under its label.
+                Some(usage) => el.h_auto().py_1().child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(3.0))
+                        .child(
+                            div().flex().items_center().gap_2().child(name).child(
+                                div()
+                                    .flex_none()
+                                    .text_color(muted)
+                                    .child(format!("{} free", format::size(usage.free))),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .h(px(3.0))
+                                .w_full()
+                                .rounded_full()
+                                .bg(glass.edge)
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .rounded_full()
+                                        .bg(glass.accent)
+                                        .w(relative(usage.used_fraction())),
+                                ),
+                        ),
+                ),
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let path = path.clone();
+                this.active_panel()
+                    .update(cx, |panel, cx| panel.navigate(path, window, cx));
+            }))
+    }
+}
+
+/// A section heading: its icon, its label, and a chevron showing whether the
+/// section is open.
+fn section_heading(
+    selector: &'static str,
+    label: &'static str,
+    icon: AssetIcon,
+    open: bool,
+    color: Hsla,
+) -> Button {
+    Button::new(selector)
+        .debug_selector(move || selector.into())
+        .ghost()
+        .xsmall()
+        .h(px(SIDEBAR_ROW))
+        .px_1p5()
+        .text_color(color)
+        .aria_expanded(open)
+        .accessibility_label(label)
+        .child(Icon::new(icon).xsmall())
+        .child(div().flex_1().child(label))
+        .child(
+            Icon::new(if open {
+                AssetIcon::ChevronDown
+            } else {
+                AssetIcon::ChevronRight
+            })
+            .xsmall(),
+        )
 }
 
 impl Render for Workspace {
@@ -1072,7 +1329,6 @@ impl Render for Workspace {
             .flex()
             .relative()
             .size_full()
-            .bg(Glass::of(cx).sheet)
             .text_color(cx.theme().foreground)
             .on_action(cx.listener(Self::toggle_split))
             .on_action(cx.listener(Self::focus_other_panel))
@@ -1128,6 +1384,10 @@ impl Render for Workspace {
 impl Workspace {
     /// The panels and the inspector. The file-operations bar sits below them only
     /// while it has something to show.
+    ///
+    /// A panel and the inspector paint no fill behind their chrome, so the sheet
+    /// goes under each here: a band the height of the tab strip above a panel's
+    /// content well, and the whole inspector dock.
     fn render_content(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let glass = Glass::of(cx);
         let split = self.panels.len() > 1;
@@ -1152,6 +1412,15 @@ impl Workspace {
                     .min_w_0()
                     .h_full()
                     .when(index > 0, |el| el.border_l_1().border_color(glass.hairline))
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(BAR_HEIGHT))
+                            .bg(glass.sheet),
+                    )
                     .child(slot.panel.clone())
                     .when(split && on > 0.0, |el| {
                         el.child(
@@ -1173,20 +1442,42 @@ impl Workspace {
                         )
                     })
             }))
-            .children(self.inspector.clone())
+            .children(self.inspector.clone().map(|inspector| {
+                div()
+                    .flex()
+                    .flex_none()
+                    .h_full()
+                    .bg(glass.sheet)
+                    .child(inspector)
+            }))
     }
 }
 
-fn place_icon(kind: PlaceKind) -> IconName {
+fn place_icon(kind: PlaceKind) -> AssetIcon {
     match kind {
-        PlaceKind::Home => IconName::Inbox,
-        PlaceKind::Root | PlaceKind::Mount => IconName::HardDrive,
-        PlaceKind::Desktop => IconName::LayoutDashboard,
-        PlaceKind::Documents => IconName::FileText,
-        PlaceKind::Downloads => IconName::ArrowDown,
-        PlaceKind::Music => IconName::Mic,
-        PlaceKind::Pictures => IconName::Frame,
-        PlaceKind::Videos => IconName::Play,
+        PlaceKind::Home => AssetIcon::House,
+        PlaceKind::Root | PlaceKind::Mount => AssetIcon::HardDrive,
+        PlaceKind::Desktop => AssetIcon::Monitor,
+        PlaceKind::Documents => AssetIcon::FileText,
+        PlaceKind::Downloads => AssetIcon::Download,
+        PlaceKind::Music => AssetIcon::Music,
+        PlaceKind::Pictures => AssetIcon::Image,
+        PlaceKind::Videos => AssetIcon::Video,
+    }
+}
+
+/// The colour of a place's icon. Each kind keeps one hue, so a place is found by
+/// colour as well as by shape; the label still names it.
+fn place_tint(kind: PlaceKind, theme: &Theme) -> Hsla {
+    match kind {
+        PlaceKind::Home => theme.yellow,
+        PlaceKind::Root | PlaceKind::Mount => theme.sidebar_foreground,
+        PlaceKind::Desktop => theme.blue,
+        PlaceKind::Documents => theme.cyan,
+        PlaceKind::Downloads => theme.green,
+        PlaceKind::Music => theme.magenta,
+        PlaceKind::Pictures => theme.blue_light,
+        PlaceKind::Videos => theme.red,
     }
 }
 
@@ -1302,7 +1593,7 @@ mod tests {
             );
         }
         let recents = cx.debug_bounds("recents-toggle").expect("Recents heading");
-        let previous_folder = point(recents.center().x, recents.bottom() + px(1.5 * ROW_HEIGHT));
+        let previous_folder = point(recents.center().x, recents.bottom() + px(1.5 * SIDEBAR_ROW));
         cx.simulate_click(previous_folder, Modifiers::none());
         cx.run_until_parked();
 
