@@ -20,12 +20,14 @@ const CRUMB_PAD: Pixels = px(6.0);
 pub(super) const CRUMB_INSET: Pixels = px(4.0);
 const CRUMB_MENU: Pixels = px(24.0);
 
-/// Shaped width of each breadcrumb label, including its padding.
+/// Laid-out width of each breadcrumb label, including its padding. GPUI rounds a
+/// text element's width up to a whole pixel, so the shaped width is rounded the
+/// same way; the fractions would otherwise add up to a truncated current folder.
 pub(super) fn crumb_widths(segments: &[(SharedString, PathBuf)], window: &Window) -> Vec<Pixels> {
     let font_size = window.text_style().font_size.to_pixels(window.rem_size());
     segments
         .iter()
-        .map(|(label, _)| shaped_width(window, label.clone(), font_size) + CRUMB_PAD * 2.0)
+        .map(|(label, _)| shaped_width(window, label.clone(), font_size).ceil() + CRUMB_PAD * 2.0)
         .collect()
 }
 
@@ -246,6 +248,43 @@ mod tests {
         assert!(breadcrumb_fits(&widths, px(86.0)));
         assert!(breadcrumb_fits(&widths, px(50.0)));
         assert!(!breadcrumb_fits(&widths, px(49.0)));
+    }
+
+    /// Segment widths must match the laid-out labels at every panel width: the
+    /// current folder keeps its whole label while an ancestor or the overflow menu
+    /// shows beside it.
+    #[gpui_kit::test]
+    fn current_folder_is_whole_beside_an_ancestor(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::size;
+
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.set_global(crate::pane::LiveRefresh(false));
+        });
+        let root = tempfile::tempdir().expect("temp dir");
+        let current = root
+            .path()
+            .join("worktrees/file-explorer/quarterly reports/crates/app/src");
+        std::fs::create_dir_all(&current).expect("create folder chain");
+        let (_panel, cx) = cx.add_window_view(|window, cx| Panel::new(current, window, cx));
+        cx.update(|window, _| window.activate_window());
+        let bounds = |cx: &mut gpui_kit::VisualTestContext, selector| {
+            cx.debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} is not rendered"))
+        };
+        cx.simulate_resize(size(px(2400.0), px(480.0)));
+        cx.run_until_parked();
+        let whole = bounds(cx, "breadcrumb-current").size.width;
+
+        for width in (260..=900).rev() {
+            cx.simulate_resize(size(px(width as f32), px(480.0)));
+            cx.run_until_parked();
+            let breadcrumb = bounds(cx, "breadcrumb");
+            let label = bounds(cx, "breadcrumb-current");
+            if label.left() > breadcrumb.left() + CRUMB_INSET {
+                assert_eq!(label.size.width, whole, "truncated at {width}px");
+            }
+        }
     }
 
     #[gpui_kit::test]
