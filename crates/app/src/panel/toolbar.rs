@@ -21,9 +21,11 @@ use gpui_kit::{
 };
 use std::path::{Path, PathBuf};
 
-const TOOL_BUTTON: Pixels = px(28.0);
+const TOOL_BUTTON: Pixels = px(26.0);
 /// `gap_1` between toolbar items.
 pub(super) const TOOL_GAP: Pixels = px(4.0);
+/// `gap_0p5` inside the navigation cluster, which leaves the breadcrumb more room.
+const NAV_GAP: Pixels = px(2.0);
 
 impl Panel {
     pub(super) fn edit_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -138,35 +140,43 @@ impl Panel {
             .border_b_1()
             .border_color(cx.theme().border)
             .text_sm()
-            .child(tool_button(
-                "back",
-                IconName::ArrowLeft,
-                can_back,
-                cx,
-                |this, _, cx| this.with_pane(cx, |pane, cx| pane.go_back(cx)),
-            ))
-            .child(tool_button(
-                "forward",
-                IconName::ArrowRight,
-                can_forward,
-                cx,
-                |this, _, cx| this.with_pane(cx, |pane, cx| pane.go_forward(cx)),
-            ))
-            .child(self.history_menu(cx))
-            .child(tool_button(
-                "up",
-                IconName::ArrowUp,
-                can_up,
-                cx,
-                |this, _, cx| this.with_pane(cx, |pane, cx| pane.go_up(cx)),
-            ))
-            .child(tool_button(
-                "refresh",
-                IconName::RefreshCw,
-                true,
-                cx,
-                |this, _, cx| this.with_pane(cx, |pane, cx| pane.refresh(cx)),
-            ))
+            .child(
+                div()
+                    .debug_selector(|| "nav-buttons".into())
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(NAV_GAP)
+                    .child(tool_button(
+                        "back",
+                        IconName::ArrowLeft,
+                        can_back,
+                        cx,
+                        |this, _, cx| this.with_pane(cx, |pane, cx| pane.go_back(cx)),
+                    ))
+                    .child(tool_button(
+                        "forward",
+                        IconName::ArrowRight,
+                        can_forward,
+                        cx,
+                        |this, _, cx| this.with_pane(cx, |pane, cx| pane.go_forward(cx)),
+                    ))
+                    .child(self.history_menu(cx))
+                    .child(tool_button(
+                        "up",
+                        IconName::ArrowUp,
+                        can_up,
+                        cx,
+                        |this, _, cx| this.with_pane(cx, |pane, cx| pane.go_up(cx)),
+                    ))
+                    .child(tool_button(
+                        "refresh",
+                        IconName::RefreshCw,
+                        true,
+                        cx,
+                        |this, _, cx| this.with_pane(cx, |pane, cx| pane.refresh(cx)),
+                    )),
+            )
             .child(div().w(px(1.0)).h(px(18.0)).mx_1().bg(cx.theme().border))
             .child(div().flex_1().min_w_0().h_full().child(container_query(
                 move |size, window, cx| {
@@ -228,7 +238,7 @@ fn history_rows(history: &History) -> Vec<(String, Option<Hop>)> {
 }
 
 impl Panel {
-    /// A caret beside Back/Forward that lists the tab's history; picking a folder
+    /// A history button beside Back/Forward that lists the tab's history; picking a folder
     /// jumps there in a single navigation. Disabled, with no menu, while the tab
     /// has nowhere to go back or forward to.
     fn history_menu(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -242,9 +252,9 @@ impl Panel {
             .ghost()
             .xsmall()
             .flex_none()
-            .icon(IconName::ChevronDown)
-            .accessibility_label("Recent folders in this tab")
-            .tooltip("Recent folders")
+            .icon(AssetIcon::Clock)
+            .accessibility_label("History")
+            .tooltip("History")
             .disabled(!enabled);
         if !enabled {
             return button.into_any_element();
