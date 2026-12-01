@@ -12,7 +12,7 @@ The app can:
 - type a path in the address bar (`~` expands to home), and go back, forward, up, and refresh
 - sort by column, show or hide dotfiles, and filter names by substring or fuzzy match
 - search a folder recursively, and reveal a result in its own folder
-- preview the cursor row in the inspector: text (long lines wrap by default), images, and properties
+- preview the cursor row in the inspector: text (long lines wrap by default), images (fitted to the dock, with zoom from Fit to 200%), and properties
 - copy, cut, paste, duplicate, and move to trash through a queue with progress, cancel, and a conflict prompt
 - drag rows onto another panel or a folder row to copy them there, and hold Shift when you release to move them. Files dragged in from other applications are copied into the folder they land on.
 - open files with the default application, pick a handler with Open With, and open a terminal in the current folder

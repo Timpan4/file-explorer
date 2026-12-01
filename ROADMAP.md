@@ -110,7 +110,7 @@ Goal: find files across the drive from one input.
 
 ## Phase 4: extras
 
-- [x] Preview inspector. Ctrl+I toggles the dock, and Space toggles it from the file list. The dock shows text and image previews and the properties of the cursor row. Text previews wrap long lines by default, with a toggle. Previews load in the background, and a superseded load never shows. Image files up to 16 MiB and decoded images up to 25 million pixels are previewed. Covered by `crates/app/tests/inspector.rs`.
+- [x] Preview inspector. Ctrl+I toggles the dock, and Space toggles it from the file list. The dock shows text and image previews and the properties of the cursor row. Image previews fit the dock by default and zoom in 50% steps from 100% to 200%. Text previews wrap long lines by default, with a toggle. Previews load in the background, and a superseded load never shows. Image files up to 16 MiB and decoded images up to 25 million pixels are previewed. Covered by `crates/app/tests/inspector.rs`.
 - [ ] Batch rename.
 - [ ] Saved layouts.
 - [ ] Themes. The app follows the system light or dark appearance at launch and while it runs. Custom themes are not built.
