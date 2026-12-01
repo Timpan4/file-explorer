@@ -7,6 +7,11 @@
 //!   --light          light theme (default dark)
 //!   --select N       select N rows starting at the second row
 //!   --filter TEXT    type TEXT into the filter
+//!   --visit DIR      navigate to DIR before the shot, so it lands in recent
+//!                    folders (repeatable; the last visit stays open)
+//!   --palette        open the command palette
+//!   --query TEXT     type TEXT into the command palette
+//!   --goto TEXT      open the GoTo bar with TEXT typed ("" shows recent folders)
 
 use file_explorer::Workspace;
 use gpui_kit::component::{Theme, ThemeMode};
@@ -23,11 +28,14 @@ struct Options {
     mode: ThemeMode,
     select: usize,
     filter: Option<String>,
+    visit: Vec<PathBuf>,
+    palette: Option<String>,
+    goto: Option<String>,
 }
 
 fn parse_options() -> Options {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: screenshot <dir> <out.png> [--size WxH] [--scale F] [--light] [--select N] [--filter TEXT]";
+    let usage = "usage: screenshot <dir> <out.png> [--size WxH] [--scale F] [--light] [--select N] [--filter TEXT] [--visit DIR]... [--palette] [--query TEXT] [--goto TEXT]";
     let dir = PathBuf::from(args.next().expect(usage));
     let out = PathBuf::from(args.next().expect(usage));
     let mut options = Options {
@@ -39,6 +47,9 @@ fn parse_options() -> Options {
         mode: ThemeMode::Dark,
         select: 0,
         filter: None,
+        visit: Vec::new(),
+        palette: None,
+        goto: None,
     };
     while let Some(flag) = args.next() {
         let mut value = || args.next().expect(usage);
@@ -53,6 +64,10 @@ fn parse_options() -> Options {
             "--light" => options.mode = ThemeMode::Light,
             "--select" => options.select = value().parse().expect(usage),
             "--filter" => options.filter = Some(value()),
+            "--visit" => options.visit.push(PathBuf::from(value())),
+            "--palette" => options.palette = Some(options.palette.unwrap_or_default()),
+            "--query" => options.palette = Some(value()),
+            "--goto" => options.goto = Some(value()),
             _ => panic!("{usage}"),
         }
     }
@@ -86,6 +101,15 @@ fn main() -> anyhow::Result<()> {
     }
     cx.run_until_parked();
 
+    for dir in &options.visit {
+        let dir = dir.canonicalize()?;
+        cx.update(|cx| {
+            let pane = workspace.read(cx).active_pane().clone();
+            pane.update(cx, |pane, cx| pane.navigate(dir, cx));
+        });
+        cx.run_until_parked();
+    }
+
     cx.update(|cx| {
         let pane = workspace.read(cx).active_pane().clone();
         pane.update(cx, |pane, cx| {
@@ -99,6 +123,23 @@ fn main() -> anyhow::Result<()> {
         });
     });
     cx.run_until_parked();
+
+    cx.update_window(window.into(), |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            if let Some(query) = &options.palette {
+                workspace.toggle_palette(query, window, cx);
+            }
+            if let Some(query) = &options.goto {
+                workspace.toggle_goto(query, window, cx);
+            }
+        })
+    })?;
+    // One pass renders the overlay; the next settles reads it started and the
+    // layout that depends on its first frame.
+    for _ in 0..2 {
+        cx.run_until_parked();
+        cx.capture_screenshot(window.into())?;
+    }
 
     let image = cx.capture_screenshot(window.into())?;
     image.save(&options.out)?;

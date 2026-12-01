@@ -3,15 +3,19 @@
 
 use crate::actions::*;
 use crate::file_list::{self, ROW_HEIGHT};
+use crate::goto::GoTo;
+use crate::overlay::OverlayEvent;
+use crate::palette::Palette;
 use crate::pane::{LoadState, Pane, PaneEvent};
+use file_explorer_core::RecentFolders;
 use file_explorer_fs::{Place, PlaceKind, places};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
-    AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, div, prelude::FluentBuilder as _, px,
+    AnyView, AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 use std::path::{Path, PathBuf};
 
@@ -23,6 +27,12 @@ struct Tab {
     _subscription: Subscription,
 }
 
+/// The open command palette or GoTo bar.
+struct Overlay {
+    view: AnyView,
+    _subscription: Subscription,
+}
+
 pub struct Workspace {
     tabs: Vec<Tab>,
     active: usize,
@@ -31,6 +41,9 @@ pub struct Workspace {
     places: Vec<Place>,
     /// Last failed action, shown in the status bar until the next navigation.
     error: Option<String>,
+    /// Folders visited this session, for GoTo.
+    recent: RecentFolders,
+    overlay: Option<Overlay>,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -50,6 +63,8 @@ impl Workspace {
             filter,
             places: places(),
             error: None,
+            recent: RecentFolders::default(),
+            overlay: None,
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
@@ -62,6 +77,7 @@ impl Workspace {
     }
 
     fn open_tab(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.recent.visit(&dir);
         let pane = cx.new(|cx| Pane::new(dir, cx));
         let subscription = cx.subscribe_in(&pane, window, Self::on_pane_event);
         self.tabs.push(Tab {
@@ -104,6 +120,7 @@ impl Workspace {
         match event {
             PaneEvent::Navigated => {
                 self.error = None;
+                self.recent.visit(pane.read(cx).dir());
                 if pane == self.active_pane() {
                     self.sync_inputs(window, cx);
                 }
@@ -198,6 +215,89 @@ impl Workspace {
         let count = self.tabs.len() as isize;
         let index = (self.active as isize + step).rem_euclid(count) as usize;
         self.activate(index, window, cx);
+    }
+
+    // Overlays
+
+    /// Whether the command palette or GoTo bar is open.
+    pub fn overlay_open(&self) -> bool {
+        self.overlay.is_some()
+    }
+
+    /// Opens the command palette with `query` typed, or closes it if it is open.
+    pub fn toggle_palette(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let query = query.to_string();
+        self.toggle_overlay(window, cx, move |window, cx| {
+            Palette::new(&query, window, cx)
+        });
+    }
+
+    /// Opens the GoTo bar with `query` typed, or closes it if it is open.
+    pub fn toggle_goto(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.active_pane().read(cx).dir().to_path_buf();
+        let recent = self
+            .recent
+            .paths()
+            .iter()
+            .filter(|path| **path != current)
+            .cloned()
+            .collect();
+        let query = query.to_string();
+        self.toggle_overlay(window, cx, move |window, cx| {
+            GoTo::new(recent, file_explorer_fs::home_dir(), &query, window, cx)
+        });
+    }
+
+    fn toggle_overlay<V: Render + EventEmitter<OverlayEvent>>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        build: impl FnOnce(&mut Window, &mut Context<V>) -> V,
+    ) {
+        let was_open = self
+            .overlay
+            .take()
+            .is_some_and(|overlay| overlay.view.downcast::<V>().is_ok());
+        if was_open {
+            self.focus_list(window, cx);
+        } else {
+            let view = cx.new(|cx| build(window, cx));
+            let subscription = cx.subscribe_in(&view, window, Self::on_overlay_event);
+            self.overlay = Some(Overlay {
+                view: view.into(),
+                _subscription: subscription,
+            });
+        }
+        cx.notify();
+    }
+
+    fn on_overlay_event<V>(
+        &mut self,
+        _: &Entity<V>,
+        event: &OverlayEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.overlay = None;
+        match event {
+            OverlayEvent::Dismiss { refocus } => {
+                if *refocus {
+                    self.focus_list(window, cx);
+                }
+            }
+            OverlayEvent::Run(action) => {
+                // Dispatch is deferred and starts from the focused element, so the
+                // list must hold focus first for file list commands to reach it.
+                self.focus_list(window, cx);
+                window.dispatch_action(action.boxed_clone(), cx);
+            }
+            OverlayEvent::Navigate(path) => {
+                let path = path.clone();
+                self.with_pane(cx, |pane, cx| pane.navigate(path, cx));
+                self.focus_list(window, cx);
+            }
+        }
+        cx.notify();
     }
 
     // Rendering
@@ -512,6 +612,7 @@ impl Render for Workspace {
             .key_context(WORKSPACE)
             .track_focus(&self.focus)
             .flex()
+            .relative()
             .flex_col()
             .size_full()
             .bg(theme.background)
@@ -546,6 +647,12 @@ impl Render for Workspace {
                 this.filter.update(cx, |input, cx| input.focus(window, cx));
             }))
             .on_action(cx.listener(|this, _: &FocusList, window, cx| this.focus_list(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
+                this.toggle_palette("", window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &GoToFolder, window, cx| this.toggle_goto("", window, cx)),
+            )
             .child(self.render_tabs(cx))
             .child(self.render_toolbar(cx))
             .child(
@@ -557,6 +664,7 @@ impl Render for Workspace {
                     .child(self.render_list(cx)),
             )
             .child(self.render_status(cx))
+            .children(self.overlay.as_ref().map(|overlay| overlay.view.clone()))
     }
 }
 

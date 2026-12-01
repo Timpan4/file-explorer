@@ -1,0 +1,55 @@
+//! What the command palette and GoTo bar share: the events they send the workspace
+//! and the frame they float in.
+
+use gpui_kit::component::{ActiveTheme as _, ThemeStyled as _};
+use gpui_kit::{
+    Action, App, Div, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
+    Stateful, Styled as _, div, px,
+};
+use std::path::PathBuf;
+
+pub enum OverlayEvent {
+    /// Close the overlay. `refocus` returns focus to the file list; it is false when
+    /// focus already moved elsewhere, such as a click into the address bar.
+    Dismiss { refocus: bool },
+    /// Close the overlay, focus the file list, then run the action there so file
+    /// list commands reach the list.
+    Run(Box<dyn Action>),
+    /// Close the overlay and open `path` in the active pane.
+    Navigate(PathBuf),
+}
+
+const PANEL_WIDTH: f32 = 560.0;
+/// Clears the tab bar and toolbar so the address stays readable.
+const PANEL_TOP: f32 = 84.0;
+
+/// The floating surface. Callers add their key context, focus tracking and content.
+pub fn panel(cx: &App) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .w(px(PANEL_WIDTH))
+        .max_w_full()
+        .overflow_hidden()
+        .popover_style(cx)
+        .border_1()
+        .border_color(cx.theme().border)
+        .rounded(cx.theme().radius_lg)
+}
+
+/// A dimmed layer over the window, like the kit's dialogs, that blocks pointer input to the list
+/// underneath and holds `panel` centered near the top.
+pub fn frame(id: impl Into<ElementId>, panel: impl IntoElement, cx: &App) -> Stateful<Div> {
+    div()
+        .id(id)
+        .absolute()
+        .inset_0()
+        .occlude()
+        .bg(cx.theme().overlay)
+        .flex()
+        .flex_col()
+        .items_center()
+        .px_4()
+        .pt(px(PANEL_TOP))
+        .child(panel)
+}
