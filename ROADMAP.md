@@ -2,24 +2,29 @@
 
 ## Goal
 
-Build a Windows-first file explorer that feels faster than Files by keeping the navigation hot path in Rust and using Tauri/Svelte as a thin desktop shell.
+Build a keyboard-first, Linux-first file explorer in the spirit of File Pilot. The app runs on GPUI through GPUI Kit. COSMIC on Wayland comes first. Windows follows later behind the same crate boundaries ([ADR 0002](docs/decisions/0002-gpui-linux-first.md)).
 
-## Reading Context
+## Reading context
 
-- [Product Vision](docs/product-vision.md): product identity and UX posture.
-- [Architecture Blueprint](docs/architecture-blueprint.md): target module boundaries.
-- [Design Brief](DESIGN.md): visual and interaction authority.
-- [Development Workflow](docs/development-workflow.md): verification standard.
+- [Product vision](docs/product-vision.md): identity, navigation model, and safety posture.
+- [Architecture blueprint](docs/architecture-blueprint.md): crate boundaries and state ownership.
+- [Design brief](DESIGN.md): visual and interaction authority.
+- [Development workflow](docs/development-workflow.md): checks and CI.
 
-## Strategy
+## Feature order
 
-- Rust owns directory enumeration, sorting, filtering, search, file operations, archive handling, preview orchestration, caching, and job cancellation.
-- Tauri transports typed intents and incremental state updates.
-- Svelte renders panes, tabs, lists, path controls, menus, dialogs, and settings without owning filesystem logic.
-- Windows integrations live behind platform modules so future macOS/Linux support can share the core contracts.
-- Expensive enrichments stay off the navigation hot path and must be cancelable when they can race navigation.
+Features land in this order:
 
-## Performance Budgets
+1. Core: a fast virtualized list, tabs, panels, keyboard navigation, rename, trash, and new folder.
+2. Navigation: GoTo with recents and path completion, a command palette, and fuzzy filtering.
+3. Search: a drive-wide index with flattened results.
+4. Extras: a preview inspector, batch rename, saved layouts, and themes.
+
+`[x]` means the item is done at commit cdab0a5, verified in code. `[ ]` means it is not done. An item with partial work says what exists.
+
+## Performance budgets
+
+These are targets. No benchmark harness measures them yet (Phase 0).
 
 - Cold start to interactive shell: under 900 ms on a modern desktop.
 - Warm folder switch: first visible rows in under 100 ms.
@@ -28,104 +33,116 @@ Build a Windows-first file explorer that feels faster than Files by keeping the 
 - Details-view scrolling: stable 60 fps in virtualized lists.
 - Cancellation: stale navigation jobs never overwrite current view state.
 
-## Phase 0: Foundations
+## Non-negotiables
 
-Goal: establish the repo and architecture boundary for a Rust-owned explorer.
+- No `stat` calls on the first listing pass.
+- No large lists without virtualization.
+- No heavy metadata on first paint.
+- No filesystem IO on the foreground thread.
+- No sorting or filtering of real directories on the foreground thread. The current code breaks this rule; see the UX track.
+- No long-running work inline with navigation.
+- No filesystem, sort, or filter logic in `crates/app` views. Views call `crates/core` and `crates/fs`.
+- `crates/core` stays free of IO and GPUI.
 
-- [x] Define Rust crate boundaries.
-- [x] Define IPC around request ids, job ids, and streamed deltas for the first explorer slice.
-- [ ] Build benchmark harness for startup, navigation, search, sort, and file operations.
-- [x] Lock down renderer-only frontend rules for the Tauri/Svelte shell.
-- [x] Add docs, handbook, and ADR structure.
+## Phase 0: foundations
 
-## Phase 1: Fast Navigation Core
+Goal: set the crate boundaries and the tooling that later phases rely on.
 
-Goal: make local directory navigation fast, incremental, and stable.
+- [x] Split the explorer into `crates/core` (pure model), `crates/fs` (blocking IO), and `crates/app` (GPUI).
+- [x] Replace the Tauri and Svelte app with the GPUI app on Linux ([ADR 0002](docs/decisions/0002-gpui-linux-first.md)).
+- [x] Unit tests for the core model (projection, selection, history, natural order) and for fs (listing, metadata, rename, folder creation, places).
+- [x] CI on Ubuntu for format, clippy, and tests. Portable crate tests on Windows.
+- [x] Docs index, engineering handbook, and ADR directory.
+- [ ] Benchmark harness for startup, navigation, search, sort, and file operations.
 
-- [x] Create Rust directory engine with Windows-first enumeration for the current single-pane explorer slice.
-- [x] Return cheap item fields first and enrich later.
-- [x] Add snapshot cache and cancellation-aware job scheduler.
-- [x] Build a virtualized details view in Svelte.
-- [x] Support basic selection, focus, keyboard navigation, and breadcrumbs.
-- [x] Add Rust-owned in-folder filtering and sort specs.
+## Phase 1: core
 
-## Phase 2: Productivity Baseline
+Goal: a fast single-window explorer for daily browsing and basic file work.
 
-Goal: become useful as a daily-driver shell for common file work.
+- [x] Virtualized list with `uniform_list`. Row ids come from entry names.
+- [x] Two-pass listing: names and kinds first, with no `stat` on Linux regular files; then sizes and dates.
+- [x] Loads can be cancelled. Results from a superseded load are dropped by generation.
+- [x] Tabs: open, close, cycle, and open the current folder in a new tab.
+- [ ] Panels: a second pane beside the first. `Workspace` renders one active pane today.
+- [x] Keyboard navigation: arrows, Shift to extend, Page Up and Down, Home and End, Ctrl+A, Escape, Enter, and Backspace.
+- [x] Mouse selection: click, Ctrl+click, Shift+click, and double-click to open.
+- [ ] Rename. `fs::rename` and `Pane::rename_entry` exist. F2 is bound to `Rename`, but no handler calls them and there is no inline editor.
+- [x] Move to trash (Delete). It runs without a confirmation step.
+- [x] New folder (Ctrl+Shift+N), numbered when the name is taken.
+- [x] Sort by name, modified, type, and size from the column headers.
+- [x] Hidden-file toggle (Ctrl+H).
+- [x] Places sidebar: Home, the XDG folders that exist, the root, and mounts.
+- [x] Back, forward, up, and refresh. Selection follows entry names across refresh.
 
-- [x] Add tabs.
-- [x] Add rename, delete-to-recycle-bin, and create-folder actions.
-- [ ] Add dual-pane state model.
-- [ ] Add omnibar and command palette shell.
-- [ ] Add queued copy/move operations with progress and conflict handling.
-- [x] Add developer settings for artificial navigation delay and UI testing toggles.
-- [x] Add developer timing traces for navigation/render visibility.
-- [ ] Add persistent metrics collection for startup, navigation, sort, search, and scroll budgets.
-- [ ] Add native or shell-backed context menu flow.
-- [ ] Add full session restore across app restarts.
+## Phase 2: navigation
 
-## Phase 3: Rich File Workflows
+Goal: reach any folder from the keyboard in a few keystrokes.
 
-Goal: add deeper file management without slowing the navigation hot path.
+- [ ] GoTo with recent folders. The address bar takes a typed path (with `~`) and nothing more.
+- [ ] Path completion in GoTo.
+- [ ] Command palette.
+- [ ] Fuzzy filter. The current filter is a case-insensitive substring match.
 
-- [ ] Add preview pane with lazy adapters.
-- [ ] Add archive browsing, extraction, and creation.
-- [ ] Add file properties and hashes.
-- [ ] Add advanced columns.
-- [ ] Add tags.
-- [ ] Add keyboard remapping.
+## Phase 3: search
 
-## Phase 4: Integrations
+Goal: find files across the drive from one input.
 
-Goal: add optional external context behind explicit boundaries.
+- [ ] Drive-wide index. An ADR is required before the index is stored on disk ([ADR triggers](docs/decisions/README.md)).
+- [ ] Flattened search results.
 
-- [ ] Add Git status and branch actions.
-- [ ] Add cloud drive providers without polluting core navigation latency.
-- [ ] Add FTP/SFTP.
-- [ ] Define third-party integration boundaries and plugin safety rules.
-- [ ] Add ADRs for integrations that touch credentials, shell execution, or the navigation hot path.
+## Phase 4: extras
 
-## Phase 5: Future Portability
+- [ ] Preview inspector.
+- [ ] Batch rename.
+- [ ] Saved layouts.
+- [ ] Themes. The app follows the system light or dark appearance at launch. Live switching and custom themes are not built.
 
-Goal: preserve Windows excellence while making future platform backends possible.
-
-- [ ] Extract remaining Windows assumptions into platform modules.
-- [ ] Add portable core tests.
-- [ ] Define platform backend contracts.
-- [ ] Introduce macOS/Linux backends only after Windows performance targets are consistently met.
-
-## Cross-Cutting Tracks
+## Cross-cutting tracks
 
 Safety and file operations:
 
-- [x] Keep frontend filesystem behavior behind Tauri commands.
-- [x] Keep first navigation slice Rust-owned.
-- [ ] Make destructive operations queue-aware and progress-reporting.
-- [ ] Prefer recycle-bin behavior where Windows supports it.
-- [ ] Add ADR before exposing broad shell execution or plugin execution.
+- [x] File operations run in `crates/fs` on background tasks.
+- [ ] Queued copy and move with progress, cancellation, and conflict handling.
+- [ ] Confirmation or undo for delete. Trash is the only safety net today.
+- [ ] ADR before exposing shell execution or plugin execution beyond opening files with the system default application.
 
-UX and shell fidelity:
+UX and fidelity:
 
-- [x] Match system light/dark theme by default.
-- [x] Keep the main list virtualized.
-- [x] Keep same-path refresh stable rather than clearing the list.
-- [ ] Add shell-native context menu behavior.
-- [ ] Add drag/drop affordances.
-- [ ] Add dual-pane workflows.
+- [x] Keyboard first. Arrow keys work with no focused row.
+- [x] No row is selected on load.
+- [x] Same-folder refresh keeps rows visible and swaps them in one step.
+- [x] The theme follows the system appearance at launch.
+- [ ] Live theme switching while the app runs. `Theme::sync_system_appearance` runs once in `crates/app/src/main.rs`, and no observer re-syncs it.
+- [ ] Sort and filter off the foreground thread. `Pane::reproject` runs `core::project` on the foreground thread.
+- [ ] Clear the selection on an empty-space click.
+- [ ] Show symlinks by icon or state, not only by the Type column text.
+- [ ] Context menu for files and folders.
+- [ ] Drag and drop affordances.
 
-Agent and maintainer discipline:
+Maintainer discipline:
 
-- [x] Add docs index and agent guide.
-- [x] Add engineering handbook.
-- [x] Add architecture decision records directory.
-- [ ] Add checked-in pre-commit or validation hook if size/secrets checks need enforcement.
-- [ ] Keep roadmap/TODO items updated as milestones land.
+- [ ] Pre-commit or validation hook for size and secrets checks.
+- [ ] Keep ROADMAP and TODOS updated as milestones land.
 
-## Non-Negotiables
+## Later
 
-- No large one-shot folder payloads.
-- No non-virtualized large lists.
-- No heavy metadata on first paint.
-- No UI-thread sorting for real directories.
-- No long-running integrations inline with navigation.
-- No frontend-owned filesystem operations.
+These items have no phase yet. Items that touch the trigger list in [ADR triggers](docs/decisions/README.md) need an ADR first.
+
+- [ ] Session restore across restarts: tabs and folders.
+- [ ] Archive browsing, extraction, and creation.
+- [ ] File properties and hashes.
+- [ ] Tags.
+- [ ] Keyboard remapping.
+- [ ] Git status and branch actions.
+- [ ] Cloud drive providers. Needs an ADR.
+- [ ] FTP and SFTP. Needs an ADR.
+- [ ] Plugin or extension boundaries and safety rules. Needs an ADR.
+
+## Windows port
+
+Goal: a Windows backend behind the same crate boundaries, once the Linux build is solid.
+
+- [ ] Move Windows-only logic into a platform crate that joins the workspace. `crates/platform-windows` still holds the old Windows shell code and is excluded from the workspace.
+- [ ] Replace the Windows `TODO` in `crates/fs/src/ops.rs` with file-ID comparison for case-only rename.
+- [ ] Define platform backend contracts for listing, places, trash, and opening with the default application.
+- [ ] Add other platform backends, such as macOS, after the Windows port meets the budgets.

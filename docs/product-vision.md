@@ -1,104 +1,99 @@
-# Product Vision
+# Product vision
 
 ## Identity
 
-File Explorer is a Windows-first desktop file manager with a Rust filesystem core and a thin Tauri/Svelte renderer. It is not a generic web app in a desktop wrapper and not a flashy alternative shell.
+File Explorer is a keyboard-first desktop file explorer for Linux. It is written in Rust on GPUI through GPUI Kit. The target is a fast, panel-and-tab explorer in the spirit of [File Pilot](https://filepilot.tech). COSMIC on Wayland comes first.
 
-The product personality is native speed with quiet control: shell-level responsiveness, Explorer familiarity, and enough discipline that heavy metadata never slows ordinary navigation.
+The product personality is quiet speed. Navigation stays responsive because filesystem work runs off the UI thread and heavy metadata loads after the names appear.
 
 ## Positioning
 
-The app should feel like the file manager Windows should have shipped: native-feeling, theme-aware, compact, calm, modern, and visibly faster than Files.
+The app should feel calm, compact, and quick. Every action is reachable from the keyboard. Visual chrome stays quiet, and the window follows the system light or dark appearance.
 
-Explorer is the behavioral baseline. Files is useful inspiration for polish, but this project must avoid Files' visual heaviness and perceived latency.
+## Core jobs
 
-## Core Jobs
+1. Browse local folders quickly, including large ones.
+2. Do everyday file work (new folder, rename, trash, and later copy and move) with clear feedback and no silent data loss.
+3. Keep power navigation efficient with tabs, panels, keyboard selection, GoTo, a command palette, and search.
 
-1. Browse local folders quickly, including large directories.
-2. Perform everyday file operations with reliable progress, cancellation, and conflict handling.
-3. Keep power-user navigation efficient through tabs, panes, keyboard selection, shell actions, and restart-safe session restore.
+## Feature order
 
-## Navigation Model
+Features land in this order: core, navigation, search, then extras. The [roadmap](../ROADMAP.md) lists each item and what is done.
 
-Navigation is path-first and shell-familiar:
+## Navigation model
 
 ```text
-Window -> Tab -> Pane -> Directory snapshot -> Selection/focus
+Window -> Tab -> Pane -> Folder listing -> Selection and cursor
 ```
 
-The current path, selection, focus, and visible rows should remain stable through refreshes. Same-path refresh stages incoming data and swaps atomically only when the replacement snapshot is ready.
+Each tab owns one pane. A pane owns its history, listing, filter, sort, selection, and load state. The workspace owns the tabs, the address bar, the filter field, and the sidebar, and it routes actions to the active pane.
 
-The UI should support:
+Same-folder refresh keeps the current rows visible and swaps in the new listing in one step. Selection follows entry names across the refresh.
 
-- breadcrumb and editable path navigation
-- keyboard navigation even without a focused row
-- `Ctrl+A` selection for visible items
-- empty-space click to clear selection and focus outline
-- lightweight tabs
-- future dual-pane workflows without changing the core model
+Keyboard behavior:
+
+- Every action is reachable from the keyboard.
+- Arrow keys work with no focused row.
+- Ctrl+A selects the visible items.
+- Escape clears the selection.
+- No row is selected when a folder loads.
 
 ## Safety
 
-The app will manipulate real user files. Destructive actions must be deliberate, typed, and Rust-owned.
+The app manipulates real user files.
 
-- Svelte sends user intent.
-- Rust validates and executes filesystem operations.
-- UI state reflects progress, cancellation, conflicts, and errors.
-- Destructive flows need clear confirmation or recycle-bin/undo behavior where Windows supports it.
-
-No frontend component should perform filesystem work or shell execution directly.
+- Filesystem work runs in Rust, in `crates/fs`. The views send intent and show results.
+- Delete moves the selection to the trash. No confirmation step exists yet. Adding one is open work.
+- The rename code never overwrites an existing entry. Rename is not wired to the UI yet.
+- A new folder never reuses an existing name. It gets a number instead.
+- Failed actions show a message in the status bar. A folder that cannot load names the folder.
+- Opening a file uses the system default application. The app's own code starts no other process.
 
 ## Performance
 
-The hot path is directory navigation:
+The hot path is directory navigation.
 
-- enumerate cheap fields first
-- stream incremental rows
-- virtualize large lists
-- cache snapshots where useful
-- cancel stale jobs
-- defer heavy enrichments
+- Read names and kinds first. Load sizes and dates in a second pass.
+- Keep the list virtualized.
+- Cancel superseded loads, and drop their results.
+- Keep icons, thumbnails, Git state, hashes, previews, and cloud or network metadata off first paint.
 
-Thumbnails, Git status, hashes, archive previews, cloud metadata, and network providers are valuable only when they stay off first paint and remain cancelable.
+Two targets are not built yet: streaming rows as they arrive, and caching snapshots of directories. Today the first pass reads the whole directory before any row appears.
 
-## Visual Direction
+Budgets live in the [roadmap](../ROADMAP.md#performance-budgets).
 
-The default working surface is a compact Explorer-like shell:
+## Visual direction
 
-- left navigation sidebar
-- top navigation, path, and search controls
-- main virtualized details list
-- bottom status bar
+The default window is compact:
 
-The file list is the center of gravity. Filenames should be strongest; size, date, type, and secondary metadata should be quieter. Selection, hover, and focus states must be clear without being loud.
+- tab bar and toolbar at the top
+- a places sidebar on the left
+- a virtualized details list in the center
+- a status bar at the bottom with the filter field
+
+The file list is the center of gravity. Filenames are the strongest text. Size, date, type, and other metadata are quieter. Selection, hover, and focus stay clear without being loud. The [design brief](../DESIGN.md) has the rules.
 
 ## Theme
 
-The default theme follows the Windows system theme. Manual light/dark overrides are acceptable, but both modes must feel designed rather than inverted.
+The default theme follows the system light or dark appearance. Both modes must feel designed rather than inverted. Avoid decorative chrome, blur, oversized shadows, loud gradients, and card-heavy layouts.
 
-Avoid decorative chrome, excessive blur, oversized shadows, loud gradients, and card-heavy layouts. Use restrained surfaces and native-feeling controls.
+## Near-term direction
 
-## Near-Term Direction
+- Rename, wired to F2 and an inline editor.
+- Panels: a second pane beside the first.
+- GoTo with recent folders and path completion, and a command palette.
+- Fuzzy filtering.
+- Queued copy and move with progress, cancellation, and conflict handling.
 
-The next product work should turn fast single-pane browsing into a daily-driver baseline:
+## Long-term direction
 
-- queued copy/move operations with progress, cancellation, and conflict handling
-- dual-pane model
-- shell-backed context menu flow
-- startup, navigation, sort, search, and scroll metrics
-- full session restore across app restarts
+- Search across the drive, with flattened results.
+- A preview inspector and lazy preview adapters.
+- Batch rename and saved layouts.
+- Archive browsing and creation.
+- File properties and hashes.
+- Git state and actions.
+- Cloud providers, FTP, and SFTP.
+- A Windows backend behind the same crate boundaries.
 
-## Long-Term Direction
-
-Later milestones can add:
-
-- preview pane and lazy preview adapters
-- archive browsing and creation
-- file properties and hashes
-- Git state and actions
-- cloud providers
-- FTP/SFTP
-- plugin or extension boundaries
-- macOS/Linux platform backends
-
-Every extension follows the same rule: protect local navigation speed, keep file operations Rust-owned, and make integration boundaries explicit.
+Every extension follows the same rules. It must protect navigation speed, keep file operations in Rust, and make its integration boundary explicit.
