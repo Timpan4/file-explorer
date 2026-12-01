@@ -4,6 +4,7 @@
 use super::toolbar::TOOL_GAP;
 use super::{BAR_HEIGHT, DENSITY_STEP_PX, Panel, shaped_width};
 use crate::actions::*;
+use crate::glass::{Glass, GlassStyled as _};
 use crate::pane::LoadState;
 use file_explorer_core::ViewMode;
 use gpui_kit::assets::IconName as AssetIcon;
@@ -138,7 +139,7 @@ impl Panel {
             .h(px(BAR_HEIGHT))
             .px_2()
             .border_t_1()
-            .border_color(theme.border)
+            .border_color(Glass::of(cx).hairline)
             .text_xs()
             .text_color(theme.muted_foreground)
             .child(container_query(move |size, window, _| {
@@ -296,6 +297,7 @@ fn view_button(
     on_click: impl Fn(&mut Panel, &mut Context<Panel>) + 'static,
 ) -> Stateful<Div> {
     let theme = cx.theme();
+    let hover = Glass::of(cx).hover;
     div()
         .id(id)
         .debug_selector(move || id.into())
@@ -311,8 +313,10 @@ fn view_button(
         } else {
             theme.muted_foreground
         })
-        .when(active, |el| el.bg(theme.secondary))
-        .hover(|style| style.bg(theme.secondary_hover))
+        .when(active, |el| el.glass_raised(cx))
+        .when(!active, |el| {
+            el.hover(|style| style.bg(hover).text_color(theme.foreground))
+        })
         .child(Icon::new(icon).xsmall())
         .tooltip(move |window, cx| {
             Tooltip::new(label)

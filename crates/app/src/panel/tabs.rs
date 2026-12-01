@@ -3,15 +3,17 @@
 
 use super::{BAR_HEIGHT, Panel, PanelEvent, Tab};
 use crate::actions::{CloseOtherTabs, CloseTab, DuplicateTab, ToggleTabLock};
+use crate::glass::{self, Glass};
+use crate::motion::{self, Speed};
 use crate::pane::Pane;
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
-    AppContext as _, ClickEvent, Context, EntityId, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, StatefulInteractiveElement as _, Styled as _, WeakEntity,
-    Window, div, prelude::FluentBuilder as _, px,
+    AppContext as _, BoxShadow, ClickEvent, Context, EntityId, InteractiveElement as _,
+    IntoElement, MouseButton, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
+    WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 use std::path::PathBuf;
 
@@ -194,7 +196,25 @@ impl Panel {
         self.activate(index, window, cx);
     }
 
-    pub(super) fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_tabs(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        // How much of the raised pill each tab shows: 1 for the active tab, 0 for
+        // the others, and in between while a switch settles.
+        let lit: Vec<f32> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| {
+                let target = if index == self.active { 1.0_f32 } else { 0.0 };
+                let id = (("tab", tab.pane.entity_id()), "lit");
+                motion::value(id, target, Speed::Fast, window, cx).clamp(0.0, 1.0)
+            })
+            .collect();
+        let glass = Glass::of(cx);
+        let pill_shadow = glass::raised_shadow(cx);
         let theme = cx.theme();
         let panel = cx.weak_entity();
         let sole = self.tabs.len() == 1;
@@ -223,16 +243,16 @@ impl Panel {
             .id("tabs")
             .flex()
             .flex_none()
-            .items_end()
+            .items_center()
             .h(px(BAR_HEIGHT))
             .px_2()
             .gap_1()
             .overflow_x_scroll()
-            .bg(theme.tab_bar)
             .children(
                 tabs.into_iter()
                     .map(|(index, id, title, locked, others_closable)| {
                         let active = index == self.active;
+                        let lit = lit[index];
                         let trailing = if locked {
                             Button::new(("unlock-tab", id))
                                 .debug_selector(|| format!("tab-lock-{index}"))
@@ -273,18 +293,17 @@ impl Panel {
                             .flex_none()
                             .items_center()
                             .gap_2()
-                            .h(px(30.0))
+                            .h(px(28.0))
                             .px_3()
                             .max_w(px(220.0))
-                            .rounded_t(px(6.0))
+                            .rounded(px(6.0))
                             .text_sm()
                             .cursor_pointer()
-                            .when(active, |el| {
-                                el.bg(theme.background).text_color(theme.foreground)
-                            })
+                            .bg(glass.raised.opacity(lit))
+                            .text_color(theme.muted_foreground.blend(theme.foreground.opacity(lit)))
+                            .when(lit > 0.0, |el| el.shadow(faded_shadow(&pill_shadow, lit)))
                             .when(!active, |el| {
-                                el.text_color(theme.muted_foreground)
-                                    .hover(|style| style.bg(theme.tab))
+                                el.hover(|style| style.bg(glass.hover).text_color(theme.foreground))
                             })
                             .child(
                                 Icon::new(IconName::Folder)
@@ -322,11 +341,10 @@ impl Panel {
                     .items_center()
                     .justify_center()
                     .size(px(28.0))
-                    .mb(px(1.0))
                     .rounded(px(6.0))
                     .cursor_pointer()
                     .text_color(theme.muted_foreground)
-                    .hover(|style| style.bg(theme.tab))
+                    .hover(|style| style.bg(glass.hover).text_color(theme.foreground))
                     .child(Icon::new(IconName::Plus).small())
                     .on_click(cx.listener(|this, _, window, cx| {
                         let dir = this.active_pane().read(cx).dir().to_path_buf();
@@ -349,6 +367,20 @@ impl Panel {
         self.active = active;
         self.sync_filter(window, cx);
     }
+}
+
+/// `shadows` at `lit` of their strength. A drop shadow paints under the whole pill
+/// and the fill is translucent while a switch settles, so the ink follows the
+/// square of `lit` and stays out of the fill until that is nearly opaque.
+fn faded_shadow(shadows: &[BoxShadow], lit: f32) -> Vec<BoxShadow> {
+    shadows
+        .iter()
+        .cloned()
+        .map(|mut shadow| {
+            shadow.color = shadow.color.opacity(lit * lit);
+            shadow
+        })
+        .collect()
 }
 
 /// The right-click menu of one tab, captured at render time.
@@ -391,5 +423,51 @@ impl TabMenu {
                     .disabled(!self.closable),
             )
             .item(item("Close other tabs", TabCommand::CloseOthers).disabled(!self.others_closable))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Panel;
+    use gpui_kit::component::ActiveTheme as _;
+    use gpui_kit::{TestAppContext, VisualTestContext};
+
+    /// Motion is off in every other test, so this is the one that samples the pill
+    /// through keyed transition state from the panel's render.
+    #[gpui_kit::test]
+    fn tab_pill_animates_on_a_switch_and_not_on_mount(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::init(cx);
+            crate::motion::enable(cx);
+            cx.set_global(crate::pane::LiveRefresh(false));
+        });
+        let root = tempfile::tempdir().expect("temp dir");
+        let dir = root.path().to_path_buf();
+        let (panel, cx) = cx.add_window_view(|window, cx| Panel::new(dir.clone(), window, cx));
+        cx.update(|window, _| window.activate_window());
+        let next_frame =
+            |cx: &mut VisualTestContext| cx.update(|window, cx| window.simulate_next_frame(cx));
+        let settle = |cx: &mut VisualTestContext| {
+            let fast = cx.update(|_, cx| cx.theme().motion.duration_fast);
+            cx.executor().advance_clock(fast);
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+        };
+
+        cx.run_until_parked();
+        assert_eq!(next_frame(cx), 0, "a pill animated on mount");
+
+        panel.update_in(cx, |panel, window, cx| panel.open_tab(dir, window, cx));
+        cx.run_until_parked();
+        settle(cx);
+        assert_eq!(next_frame(cx), 0, "the pill never settled");
+
+        panel.update_in(cx, |panel, window, cx| panel.cycle_tab(1, window, cx));
+        cx.run_until_parked();
+        assert!(next_frame(cx) > 0, "the switch did not animate");
+        cx.run_until_parked();
+        settle(cx);
+        assert_eq!(next_frame(cx), 0, "the pill never settled");
+        assert_eq!(panel.read_with(cx, |panel, _| panel.active_tab_index()), 0);
     }
 }

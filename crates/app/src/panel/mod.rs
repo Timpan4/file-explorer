@@ -4,6 +4,7 @@
 
 use crate::actions::*;
 use crate::file_ops::{FileClipboard, FileCommand};
+use crate::glass::Glass;
 use crate::pane::{Pane, PaneEvent};
 use crate::thumbnails::Thumbnails;
 use context_menu::ContextMenu;
@@ -305,10 +306,20 @@ impl Render for Panel {
                 cx.listener(|this, _: &ZoomOut, _, cx| this.zoom(Some(-DENSITY_STEP_PX), cx)),
             )
             .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.zoom(None, cx)))
-            .child(self.render_tabs(cx))
-            .child(self.render_toolbar(cx))
-            .child(self.render_list(cx))
-            .child(self.render_bottom_bar(cx))
+            .child(self.render_tabs(window, cx))
+            .child(
+                // The opaque content well. The tab strip above it sits on the
+                // window sheet.
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .bg(Glass::of(cx).content)
+                    .child(self.render_toolbar(cx))
+                    .child(self.render_list(cx))
+                    .child(self.render_bottom_bar(cx)),
+            )
             .children(self.context_menu.as_ref().map(|menu| menu.render(window)))
     }
 }

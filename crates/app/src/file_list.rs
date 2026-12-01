@@ -2,13 +2,14 @@
 
 use crate::file_ops::FileClipboard;
 use crate::format;
+use crate::glass::Glass;
 use crate::pane::{LoadState, Pane};
 use crate::panel::Panel;
 use crate::panel::drag_drop::{DropTarget, drag_row};
 use file_explorer_core::{Entry, EntryKind, SortDirection, SortField};
 use file_explorer_fs::icons::{IconCatalog, IconNames};
 use gpui_kit::component::input::{Escape, Input};
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Theme};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
     AnyElement, App, Asset, ClickEvent, Div, ElementId, Entity, ImageCacheError, ImgResourceLoader,
     InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Pixels,
@@ -118,7 +119,7 @@ pub fn header(pane: &Entity<Pane>, columns: Columns, cx: &App) -> impl IntoEleme
         .text_xs()
         .text_color(theme.muted_foreground)
         .border_b_1()
-        .border_color(theme.border)
+        .border_color(Glass::of(cx).hairline)
         .child(
             column("col-name", "Name", SortField::Name)
                 .flex_1()
@@ -187,6 +188,7 @@ pub(crate) fn body(
             let pane = pane.clone();
             uniform_list("file-rows", row_count, move |range, _window, cx| {
                 let rows = pane.read(cx).rows();
+                let glass = Glass::of(cx);
                 range
                     .filter_map(|position| {
                         let entry_index = *rows.get(position)?;
@@ -196,6 +198,7 @@ pub(crate) fn body(
                             entry_index,
                             columns,
                             &interactions,
+                            glass,
                             cx,
                         ))
                     })
@@ -236,6 +239,7 @@ fn row(
     interactions: &Interactions<
         impl Fn(usize, &MouseDownEvent, &mut Window, &mut App) + Clone + 'static,
     >,
+    glass: Glass,
     cx: &App,
 ) -> AnyElement {
     let state = pane.read(cx);
@@ -270,10 +274,12 @@ fn row(
         .rounded(px(4.0))
         .text_sm()
         .border(px(BORDER_WIDTH))
-        .border_color(theme.border.opacity(0.0))
-        .when(selected, |el| el.bg(selection_fill(theme)))
-        .when(!selected, |el| el.hover(|style| style.bg(theme.list_hover)))
-        .when(cursor, |el| el.border_color(theme.blue))
+        .border_color(glass.hairline.opacity(0.0))
+        .when(selected, |el| {
+            el.bg(glass.selected).border_color(glass.selected_edge)
+        })
+        .when(!selected, |el| el.hover(|style| style.bg(glass.hover)))
+        .when(cursor, |el| el.border_color(glass.accent))
         .when(entry.hidden, |el| el.opacity(0.6));
     bind_entry(row, pane, position, entry_index, interactions, cx)
         .child(
@@ -504,14 +510,6 @@ fn cell(text: impl Into<SharedString>, width: f32, color: gpui_kit::Hsla) -> gpu
         .text_color(color)
         .truncate()
         .child(text.into())
-}
-
-/// Selected rows tint with the accent blue. Folder icons are blue too, so light mode
-/// keeps the tint faint enough that they stay distinct; dark backgrounds take more.
-pub(crate) fn selection_fill(theme: &Theme) -> gpui_kit::Hsla {
-    theme
-        .blue
-        .opacity(if theme.is_dark() { 0.35 } else { 0.18 })
 }
 
 #[cfg(test)]

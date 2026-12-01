@@ -7,6 +7,7 @@ use super::breadcrumb::{
 };
 use super::{BAR_HEIGHT, Panel};
 use crate::actions::*;
+use crate::glass::Glass;
 use file_explorer_core::{History, display_path};
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -90,6 +91,7 @@ impl Panel {
             });
         let edit = cx.listener(|this, _, window, cx| this.edit_address(window, cx));
         let panel = cx.entity().downgrade();
+        let glass = Glass::of(cx);
         let toggles = div()
             .flex()
             .flex_none()
@@ -138,7 +140,7 @@ impl Panel {
             .px_2()
             .gap_1()
             .border_b_1()
-            .border_color(cx.theme().border)
+            .border_color(glass.hairline)
             .text_sm()
             .child(
                 div()
@@ -177,7 +179,7 @@ impl Panel {
                         |this, _, cx| this.with_pane(cx, |pane, cx| pane.refresh(cx)),
                     )),
             )
-            .child(div().w(px(1.0)).h(px(18.0)).mx_1().bg(cx.theme().border))
+            .child(div().w(px(1.0)).h(px(18.0)).mx_1().bg(glass.hairline))
             .child(div().flex_1().min_w_0().h_full().child(container_query(
                 move |size, window, cx| {
                     let widths = crumb_widths(&segments, window);
@@ -298,6 +300,7 @@ fn tool_button(
     on_click: impl Fn(&mut Panel, &mut Window, &mut Context<Panel>) + 'static,
 ) -> Stateful<Div> {
     let theme = cx.theme();
+    let hover = Glass::of(cx).hover;
     div()
         .id(id)
         .debug_selector(move || id.into())
@@ -313,8 +316,7 @@ fn tool_button(
             theme.muted_foreground.opacity(0.5)
         })
         .when(enabled, |el| {
-            el.cursor_pointer()
-                .hover(|style| style.bg(theme.secondary_hover))
+            el.cursor_pointer().hover(|style| style.bg(hover))
         })
         .child(Icon::new(icon).small())
         .when(enabled, |el| {

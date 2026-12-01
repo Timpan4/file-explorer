@@ -2,6 +2,7 @@
 //! fold into the overflow menu when the toolbar is narrow.
 
 use super::{Panel, shaped_width};
+use crate::glass::{self, Glass};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
@@ -39,6 +40,8 @@ pub(super) fn render_breadcrumb(
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
+    let glass = Glass::of(cx);
+    let pill_shadow = glass::raised_shadow(cx);
     let (start, menu) = breadcrumb_start(widths, width);
     let last = segments.len() - 1;
     let (hidden, visible) = segments.split_at(start);
@@ -52,7 +55,7 @@ pub(super) fn render_breadcrumb(
         .items_center()
         .px(CRUMB_INSET)
         .rounded(px(6.0))
-        .hover(|style| style.bg(theme.secondary))
+        .hover(|style| style.bg(glass.hover))
         .when(menu, |el| {
             let hidden = hidden.to_vec();
             let panel = panel.clone();
@@ -89,6 +92,7 @@ pub(super) fn render_breadcrumb(
             let current = index == last;
             let panel = panel.clone();
             let path = path.clone();
+            let pill_shadow = pill_shadow.clone();
             div()
                 .flex()
                 .min_w_0()
@@ -120,7 +124,14 @@ pub(super) fn render_breadcrumb(
                         } else {
                             theme.muted_foreground
                         })
-                        .hover(|style| style.bg(theme.secondary_hover).text_color(theme.foreground))
+                        // The breadcrumb behind it already shows the hover fill, so
+                        // the segment under the pointer rises out of it as a pill.
+                        .hover(move |style| {
+                            style
+                                .bg(glass.raised)
+                                .shadow(pill_shadow)
+                                .text_color(theme.foreground)
+                        })
                         .child(label.clone())
                         .on_click(move |_, window, cx| {
                             panel
