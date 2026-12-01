@@ -1,7 +1,7 @@
 use super::{Panel, ROW_HEIGHT};
 use crate::actions::*;
 use crate::desktop_actions::{self, OpenWithApp};
-use crate::file_ops::FileCommand;
+use crate::file_ops::{ClipboardMode, FileCommand};
 use crate::pane::Pane;
 use file_explorer_core::{EntryKind, TransferKind};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
@@ -69,6 +69,11 @@ impl RowTarget {
 enum MenuAction {
     Open,
     OpenWith(OpenWithApp),
+    Properties,
+    Copy,
+    Cut,
+    Paste,
+    Duplicate,
     CopyPath,
     Rename,
     Trash,
@@ -228,6 +233,12 @@ impl Panel {
         } else {
             None
         };
+        // Selection commands act only while the selection the menu captured is still current.
+        let selection = target
+            .row
+            .as_ref()
+            .filter(|row| pane.selected_paths() == row.selection)
+            .map(|row| row.selection.clone());
         match action {
             MenuAction::Open => {
                 if let Some(position) = position {
@@ -244,10 +255,37 @@ impl Panel {
                     );
                 }
             }
+            MenuAction::Properties => {
+                if position.is_some() {
+                    self.focus_list(window, cx);
+                    window.dispatch_action(Box::new(ShowInspector), cx);
+                }
+            }
+            MenuAction::Copy => {
+                if let Some(paths) = selection {
+                    self.emit_file_command(FileCommand::Capture(ClipboardMode::Copy, paths), cx);
+                }
+            }
+            MenuAction::Cut => {
+                if let Some(paths) = selection {
+                    self.emit_file_command(FileCommand::Capture(ClipboardMode::Cut, paths), cx);
+                }
+            }
+            MenuAction::Paste => {
+                self.emit_file_command(FileCommand::Paste(target.dir.clone()), cx);
+            }
+            MenuAction::Duplicate => {
+                if let Some(paths) = selection {
+                    self.emit_file_command(
+                        FileCommand::Transfer(TransferKind::Duplicate, paths),
+                        cx,
+                    );
+                }
+            }
             MenuAction::CopyPath => {
-                if let Some(row) = &target.row {
-                    if pane.selected_paths() == row.selection {
-                        copy_paths(&row.selection, cx);
+                if target.row.is_some() {
+                    if let Some(paths) = selection {
+                        copy_paths(&paths, cx);
                     }
                 } else {
                     copy_paths(std::slice::from_ref(&target.dir), cx);
@@ -259,15 +297,8 @@ impl Panel {
                 }
             }
             MenuAction::Trash => {
-                if let Some(row) = target
-                    .row
-                    .as_ref()
-                    .filter(|row| pane.selected_paths() == row.selection)
-                {
-                    self.emit_file_command(
-                        FileCommand::Transfer(TransferKind::Trash, row.selection.clone()),
-                        cx,
-                    );
+                if let Some(paths) = selection {
+                    self.emit_file_command(FileCommand::Transfer(TransferKind::Trash, paths), cx);
                 }
             }
             MenuAction::NewFile => self.new_file(&NewFile, window, cx),
@@ -357,24 +388,40 @@ fn menu_items(
                 })
             });
         }
-        // Wave 2A: add Properties (ShowInspector) against this captured row.
-        // Wave 2B: add Copy, Cut, and Duplicate against the captured selection.
         menu = menu
+            .separator()
+            .item(item("Cut", MenuAction::Cut, Box::new(CutSelection)))
+            .item(item("Copy", MenuAction::Copy, Box::new(CopySelection)))
+            .item(item("Paste", MenuAction::Paste, Box::new(PasteSelection)))
+            .item(item(
+                "Duplicate",
+                MenuAction::Duplicate,
+                Box::new(DuplicateSelection),
+            ))
+            .separator()
             .item(item("Copy path", MenuAction::CopyPath, Box::new(CopyPath)))
             .item(item("Rename", MenuAction::Rename, Box::new(Rename)))
             .item(item("Move to trash", MenuAction::Trash, Box::new(TrashSelected)).danger())
             .separator();
     }
-    // Wave 2B: add Paste against the captured directory.
     menu = menu
         .item(item("New file", MenuAction::NewFile, Box::new(NewFile)))
         .item(item(
             "New folder",
             MenuAction::NewFolder,
             Box::new(NewFolder),
+        ))
+        .separator();
+    if target.row.is_some() {
+        menu = menu.item(item(
+            "Properties",
+            MenuAction::Properties,
+            Box::new(ShowInspector),
         ));
-    if target.row.is_none() {
+    } else {
         menu = menu
+            .item(item("Paste", MenuAction::Paste, Box::new(PasteSelection)))
+            .separator()
             .item(item(
                 "Open in terminal",
                 MenuAction::OpenInTerminal,

@@ -1,3 +1,4 @@
+use file_explorer::inspector::Status;
 use file_explorer::{Workspace, pane::LiveRefresh};
 use gpui_kit::component::input::InputState;
 use gpui_kit::{
@@ -117,7 +118,7 @@ fn row_and_empty_space_menus_keep_their_own_targets(cx: &mut TestAppContext) {
 
     keys(cx, "down shift-down");
     right_click(cx, alpha_row);
-    keys(cx, "down down enter");
+    keys(cx, "down down down down down down enter");
     assert_eq!(selected(&workspace, cx), [alpha.clone(), beta.clone()]);
     assert_eq!(
         copied(cx).unwrap(),
@@ -132,12 +133,12 @@ fn row_and_empty_space_menus_keep_their_own_targets(cx: &mut TestAppContext) {
             "empty-space menu did not take focus"
         );
     });
-    keys(cx, "down down down down enter");
+    keys(cx, "down down down down down enter");
     assert_eq!(copied(cx).unwrap(), dir.path().display().to_string());
     assert_eq!(selected(&workspace, cx), [alpha.clone(), beta.clone()]);
 
     right_click(cx, gamma_row);
-    keys(cx, "down down enter");
+    keys(cx, "down down down down down down enter");
     assert_eq!(copied(cx).unwrap(), gamma.display().to_string());
     assert_eq!(selected(&workspace, cx), [gamma]);
 
@@ -158,9 +159,9 @@ fn shift_f10_uses_the_cursor_or_the_folder_and_rejects_a_stale_row(cx: &mut Test
     std::fs::create_dir(&beta).unwrap();
     let (workspace, cx) = open(cx, dir.path());
 
-    keys(cx, "shift-f10 down down down down enter");
+    keys(cx, "shift-f10 down down down down down enter");
     assert_eq!(copied(cx).unwrap(), dir.path().display().to_string());
-    keys(cx, "end shift-f10 down down enter");
+    keys(cx, "end shift-f10 down down down down down down enter");
     assert_eq!(copied(cx).unwrap(), beta.display().to_string());
 
     keys(cx, "home shift-f10");
@@ -199,4 +200,57 @@ fn closing_background_tabs_preserves_active_pane_and_filter_focus(cx: &mut TestA
         });
     }
     assert!(cx.debug_bounds("tab-close-1").is_none());
+}
+
+#[gpui_kit::test]
+async fn menus_open_properties_and_copy_then_paste_into_a_folder(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let destination = dir.path().join("destination");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::create_dir(&destination).unwrap();
+    let notes = source.join("notes.txt");
+    std::fs::write(&notes, "data").unwrap();
+    cx.executor().allow_parking();
+    let (workspace, cx) = open(cx, &source);
+    let row = cx.debug_bounds("file-row-notes.txt").unwrap().center();
+
+    // Counted from the bottom: an "Open with" submenu may follow Open on a file row.
+    right_click(cx, row);
+    keys(cx, "up enter");
+    let shown = cx.update(|_, cx| {
+        let inspector = workspace.read(cx).inspector().cloned();
+        inspector.map(|inspector| match inspector.read(cx).status() {
+            Status::Ready(path) => Some(path.to_path_buf()),
+            _ => None,
+        })
+    });
+    assert_eq!(
+        shown,
+        Some(Some(notes.clone())),
+        "Properties opens the inspector"
+    );
+
+    right_click(cx, row);
+    keys(cx, "up up up up up up up up up enter");
+    cx.update(|window, cx| {
+        let panel = workspace.read(cx).active_panel().clone();
+        panel.update(cx, |panel, cx| {
+            panel.navigate(destination.clone(), window, cx)
+        });
+    });
+    cx.run_until_parked();
+
+    let body = cx.debug_bounds("file-list-body").unwrap().center();
+    right_click(cx, body);
+    keys(cx, "down down down enter");
+    let queue = cx.update(|_, cx| workspace.read(cx).file_operations().clone());
+    cx.condition(&queue, |queue, _| !queue.is_busy()).await;
+    cx.run_until_parked();
+
+    assert_eq!(
+        std::fs::read_to_string(destination.join("notes.txt")).unwrap(),
+        "data"
+    );
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "data");
 }
