@@ -27,20 +27,30 @@ const TILE_PADDING: f32 = 6.0;
 /// One `text_xs` line under the picture.
 const LABEL_HEIGHT: f32 = 18.0;
 
+/// Share of the picture square a type icon fills when there is no thumbnail.
+const ICON_SHARE: f32 = 0.75;
+
 /// How tiles of one density fill a list of a given width.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GridLayout {
     pub cols: usize,
     tile: f32,
+    /// Left offset of every row that splits the leftover width evenly on both
+    /// sides. Rows stay left-aligned after it, so a short last row keeps to the
+    /// columns above.
+    inset: f32,
 }
 
 impl GridLayout {
     pub fn fit(width: Pixels, density: GridDensity) -> Self {
         let tile = f32::from(density.tile_px());
         let inner = f32::from(width) - 2.0 * (BORDER_WIDTH + PADDING);
+        let cols = grid_columns(inner, tile, GAP);
+        let used = cols as f32 * tile + cols.saturating_sub(1) as f32 * GAP;
         Self {
-            cols: grid_columns(inner, tile, GAP),
+            cols,
             tile,
+            inset: ((inner - used) / 2.0).max(0.0).floor(),
         }
     }
 
@@ -130,6 +140,7 @@ pub(crate) fn body(
                         .flex()
                         .gap(px(GAP))
                         .h(px(layout.row_height()))
+                        .pl(px(layout.inset))
                         .pb(px(GAP));
                     while let Some(((position, entry_index, _), picture)) =
                         tiles.next_if(|((position, _, _), _)| *position < last)
@@ -204,13 +215,14 @@ fn tile(
         .is_cut(&state.entry_path(entry_index));
     let theme = cx.theme();
     let edge = layout.picture_edge();
+    let thumbnail = matches!(picture, Thumbnail::Ready(_));
     let picture = match picture {
         Thumbnail::Ready(image) => img(image)
             .size_full()
             .object_fit(ObjectFit::Contain)
             .into_any_element(),
         Thumbnail::Pending | Thumbnail::Unavailable => {
-            let icon_size = (edge / 2.0).round() as u16;
+            let icon_size = (edge * ICON_SHARE).round() as u16;
             let glyph = px(f32::from(icon_size));
             entry_icon(
                 pane,
@@ -276,11 +288,14 @@ fn tile(
                         .debug_selector(|| format!("cut-grid-tile-{}", entry.name))
                 })
                 .child(
+                    // Labels share one baseline across a row, so a type icon sits at
+                    // the bottom of the picture square, just above its label.
                     div()
                         .flex()
                         .flex_none()
-                        .items_center()
                         .justify_center()
+                        .when(thumbnail, |el| el.items_center())
+                        .when(!thumbnail, |el| el.items_end())
                         .size(px(edge))
                         .child(picture),
                 )
@@ -302,6 +317,60 @@ mod tests {
         assert_eq!(GridLayout::fit(px(three), density).cols, 3);
         assert_eq!(GridLayout::fit(px(three - 1.0), density).cols, 2);
         assert_eq!(GridLayout::fit(px(0.0), density).cols, 1);
+    }
+
+    #[test]
+    fn leftover_width_splits_evenly_and_never_goes_negative() {
+        let density = GridDensity::default();
+        let tile = f32::from(density.tile_px());
+        let chrome = 2.0 * (BORDER_WIDTH + PADDING);
+        let three = GridLayout::fit(px(chrome + 3.0 * tile + 2.0 * GAP + 41.0), density);
+        assert_eq!((three.cols, three.inset), (3, 20.0));
+        assert_eq!(GridLayout::fit(px(0.0), density).inset, 0.0);
+    }
+
+    #[gpui_kit::test]
+    fn rows_are_centered_and_a_short_last_row_keeps_the_columns(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{VisualTestContext, size};
+
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.set_global(crate::pane::LiveRefresh(false));
+        });
+        let root = tempfile::tempdir().expect("temp dir");
+        // A prime count leaves a short last row at any column count from 2 to 10.
+        let count = 11;
+        for index in 0..count {
+            std::fs::write(root.path().join(format!("f{index:02}.txt")), "x").expect("write");
+        }
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            crate::Workspace::new(root.path().to_path_buf(), window, cx)
+        });
+        cx.update(|window, _| window.activate_window());
+        let bounds = |cx: &mut VisualTestContext, selector: String| {
+            let selector: &'static str = selector.leak();
+            cx.debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} is not rendered"))
+        };
+        cx.simulate_keystrokes("ctrl-2");
+        for width in [700.0, 960.0, 1333.0, 1500.0] {
+            cx.simulate_resize(size(px(width), px(900.0)));
+            cx.run_until_parked();
+            let body = bounds(cx, "file-list-body".into());
+            let tiles: Vec<_> = (0..count)
+                .map(|index| bounds(cx, format!("grid-tile-f{index:02}.txt")))
+                .collect();
+            let cols = tiles.iter().filter(|t| t.top() == tiles[0].top()).count();
+            assert!((2..count).contains(&cols), "{cols} columns at {width}px");
+            let left = tiles[0].left() - body.left();
+            let right = body.right() - tiles[cols - 1].right();
+            assert!(
+                (left - right).abs() <= px(1.0),
+                "{left:?} left vs {right:?} right at {width}px"
+            );
+            let last_row = (count - 1) / cols * cols;
+            assert_eq!(tiles[last_row].left(), tiles[0].left());
+        }
     }
 
     #[test]

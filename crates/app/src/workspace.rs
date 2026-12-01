@@ -640,6 +640,19 @@ impl Workspace {
                         })),
                 ),
             )
+            .when(open && self.bookmarks.is_empty(), |el| {
+                el.child(
+                    div()
+                        .debug_selector(|| "bookmarks-empty".into())
+                        .flex()
+                        .items_center()
+                        .h(px(ROW_HEIGHT))
+                        .px_2()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("No bookmarks (Ctrl+B)"),
+                )
+            })
             .when(open, |el| {
                 el.children(
                     self.bookmarks.iter().enumerate().map(|(index, bookmark)| {
@@ -1247,5 +1260,37 @@ mod tests {
             assert_eq!(workspace.active, 1);
             assert_eq!(workspace.active_pane(cx).read(cx).dir(), root.path());
         });
+    }
+
+    #[gpui_kit::test]
+    fn empty_bookmarks_show_a_hint_until_one_is_added(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.set_global(crate::pane::LiveRefresh(false));
+        });
+        let root = tempfile::tempdir().expect("temp dir");
+        let (_, cx) =
+            cx.add_window_view(|window, cx| Workspace::new(root.path().to_path_buf(), window, cx));
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_resize(size(px(960.0), px(640.0)));
+        cx.run_until_parked();
+
+        let hint = cx.debug_bounds("bookmarks-empty").expect("empty hint");
+        let toggle = cx
+            .debug_bounds("bookmarks-toggle")
+            .expect("Bookmarks heading");
+        assert!(hint.top() >= toggle.bottom());
+        assert!(hint.size.height > px(0.0));
+        cx.simulate_keystrokes("ctrl-b");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("bookmarks-empty").is_none());
+        assert!(cx.debug_bounds("bookmark-open-0").is_some());
+        cx.simulate_keystrokes("ctrl-b");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("bookmarks-empty").is_some());
+
+        cx.simulate_click(toggle.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("bookmarks-empty").is_none());
     }
 }
