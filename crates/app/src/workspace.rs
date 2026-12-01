@@ -11,17 +11,23 @@ use crate::format;
 use crate::inspector::Inspector;
 use crate::pane::Pane;
 use crate::panel::{BAR_HEIGHT, Panel, PanelEvent};
+use crate::persistence::{self, Persistence, StartupState};
+use file_explorer_core::state::{
+    Bookmark, PanelSnapshot, SavedViewMode, SessionSnapshot, TabSnapshot, add_bookmark,
+    move_bookmark, remove_bookmark,
+};
 use file_explorer_core::{RecentFolders, TransferRequest};
 use file_explorer_fs::{Place, PlaceKind, Usage, places, usage};
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
     Action, AppContext as _, Context, ElementId, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, div, prelude::FluentBuilder as _, px, relative,
+    Subscription, Task, Window, div, prelude::FluentBuilder as _, px, relative,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -41,6 +47,16 @@ pub struct Workspace {
     usage: HashMap<PathBuf, Usage>,
     sidebar_open: bool,
     recents_open: bool,
+    bookmarks_open: bool,
+    bookmarks: Vec<Bookmark>,
+    unavailable_bookmarks: HashSet<OsString>,
+    bookmark_probe: Option<Task<()>>,
+    bookmark_navigation: Option<Task<()>>,
+    bookmark_error: Option<String>,
+    startup_warnings: Vec<String>,
+    persistence: Option<Entity<Persistence>>,
+    last_session: Option<SessionSnapshot>,
+    _persistence_subscription: Option<Subscription>,
     /// Folders visited this session in any panel.
     recent: RecentFolders,
     overlay: Option<overlays::Overlay>,
@@ -56,10 +72,33 @@ fn is_device(place: &Place) -> bool {
 }
 
 impl Workspace {
+    /// Opens a standalone workspace at the given directory.
     pub fn new(start: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_startup(StartupState::at(start), window, cx)
+    }
+
+    /// Opens a workspace using the startup state loaded by the app.
+    pub fn with_startup(
+        startup: StartupState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let StartupState {
+            locations,
+            home,
+            cli_dir,
+            session,
+            bookmarks,
+            unavailable,
+            warnings,
+        } = startup;
         let clipboard = cx.new(|_| FileClipboard::default());
         let file_ops = cx.new(|cx| FileOpsQueue::new(clipboard.clone(), cx));
         let file_ops_subscription = cx.subscribe(&file_ops, Self::on_file_ops_finished);
+        let persistence = locations.map(|locations| Persistence::attach(locations, cx));
+        let persistence_subscription = persistence
+            .as_ref()
+            .map(|writer| cx.observe(writer, |_, _, cx| cx.notify()));
         let queue = file_ops.downgrade();
         window.on_window_should_close(cx, move |_, cx| {
             queue.update(cx, FileOpsQueue::can_close).unwrap_or(true)
@@ -71,6 +110,16 @@ impl Workspace {
             usage: HashMap::new(),
             sidebar_open: true,
             recents_open: true,
+            bookmarks_open: true,
+            bookmarks,
+            unavailable_bookmarks: unavailable,
+            bookmark_probe: None,
+            bookmark_navigation: None,
+            bookmark_error: None,
+            startup_warnings: warnings,
+            persistence,
+            last_session: None,
+            _persistence_subscription: persistence_subscription,
             recent: RecentFolders::default(),
             overlay: None,
             inspector: None,
@@ -78,9 +127,97 @@ impl Workspace {
             file_ops,
             _file_ops_subscription: file_ops_subscription,
         };
-        workspace.add_panel(start, window, cx);
+        let restored = session.is_some();
+        if let Some(session) = session {
+            workspace.sidebar_open = !session.sidebar_collapsed;
+            for snapshot in session.panels {
+                let panel = cx.new(|cx| {
+                    let mut panel = Panel::empty(workspace.clipboard.clone(), window, cx);
+                    panel.restore_tabs(
+                        snapshot.tabs.into_iter().map(|tab| tab.dir),
+                        snapshot.active_tab,
+                        window,
+                        cx,
+                    );
+                    panel
+                });
+                workspace.register_panel(panel, window, cx);
+            }
+            workspace.active = session.active_panel;
+            if session.inspector_open {
+                workspace.open_inspector(cx);
+            }
+        } else {
+            let start = cli_dir.clone().unwrap_or(home);
+            let panel =
+                cx.new(|cx| Panel::with_clipboard(start, workspace.clipboard.clone(), window, cx));
+            workspace.register_panel(panel, window, cx);
+        }
+        let dir = workspace.active_pane(cx).read(cx).dir().to_path_buf();
+        workspace.recent.visit(&dir);
+        if cli_dir.is_none() || restored {
+            workspace.last_session = workspace
+                .persistence
+                .as_ref()
+                .map(|_| workspace.session_snapshot(cx));
+        }
+        if let Some(cli_dir) = cli_dir.filter(|path| restored && path != &dir) {
+            workspace
+                .active_panel()
+                .update(cx, |panel, cx| panel.navigate(cli_dir, window, cx));
+        } else {
+            workspace.focus_list(window, cx);
+        }
+        workspace.remember_session(cx);
         workspace.read_usage(cx);
         workspace
+    }
+
+    fn session_snapshot(&self, cx: &gpui_kit::App) -> SessionSnapshot {
+        SessionSnapshot {
+            panels: self
+                .panels
+                .iter()
+                .map(|slot| {
+                    let panel = slot.panel.read(cx);
+                    let active = panel.active_pane();
+                    let mut active_tab = 0;
+                    let tabs = panel
+                        .panes()
+                        .enumerate()
+                        .map(|(index, pane)| {
+                            if pane == active {
+                                active_tab = index;
+                            }
+                            TabSnapshot {
+                                dir: pane.read(cx).dir().to_path_buf(),
+                            }
+                        })
+                        .collect();
+                    PanelSnapshot {
+                        tabs,
+                        active_tab,
+                        view_mode: SavedViewMode::Details,
+                    }
+                })
+                .collect(),
+            active_panel: self.active,
+            sidebar_collapsed: !self.sidebar_open,
+            inspector_open: self.inspector.is_some(),
+        }
+    }
+
+    fn remember_session(&mut self, cx: &mut Context<Self>) {
+        let Some(persistence) = self.persistence.as_ref() else {
+            return;
+        };
+        let snapshot = self.session_snapshot(cx);
+        if self.last_session.as_ref() != Some(&snapshot) {
+            self.last_session = Some(snapshot.clone());
+            persistence.update(cx, |persistence, cx| {
+                persistence.schedule_session(snapshot, cx)
+            });
+        }
     }
 
     fn read_usage(&self, cx: &mut Context<Self>) {
@@ -162,7 +299,10 @@ impl Workspace {
             .panels
             .iter()
             .flat_map(|slot| slot.panel.read(cx).panes())
-            .filter(|pane| event.directories.contains(pane.read(cx).dir()))
+            .filter(|pane| {
+                let pane = pane.read(cx);
+                !pane.is_deferred() && event.directories.contains(pane.dir())
+            })
             .cloned()
             .collect();
         for pane in affected {
@@ -170,11 +310,23 @@ impl Workspace {
                 pane.refresh_after_transfer(&event.trashed, cx)
             });
         }
+        self.refresh_bookmarks(cx);
     }
 
     fn add_panel(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.recent.visit(&dir);
         let panel = cx.new(|cx| Panel::with_clipboard(dir, self.clipboard.clone(), window, cx));
+        self.register_panel(panel, window, cx);
+        self.active = self.panels.len() - 1;
+        self.focus_active(window, cx);
+    }
+
+    fn register_panel(
+        &mut self,
+        panel: Entity<Panel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let focus = panel.read(cx).focus_handle().clone();
         let panel_events =
             cx.subscribe_in(
@@ -184,6 +336,9 @@ impl Workspace {
                     PanelEvent::Closed => this.close_panel(panel, window, cx),
                     PanelEvent::Visited(dir) => {
                         this.recent.visit(dir);
+                        this.bookmark_navigation = None;
+                        this.bookmark_error = None;
+                        this.remember_session(cx);
                         cx.notify();
                     }
                     PanelEvent::FileOperation(command) => this.file_operation(command, cx),
@@ -197,21 +352,22 @@ impl Workspace {
                     && this.active != index
                 {
                     this.active = index;
+                    this.active_pane(cx).update(cx, Pane::ensure_loaded);
                     this.sync_inspector(cx);
+                    this.remember_session(cx);
                     cx.notify();
                 }
             }
         });
-        // Tab switches notify only the panel.
-        let changed = cx.observe(&panel, |this, _, cx| this.sync_inspector(cx));
+        let changed = cx.observe(&panel, |this, _, cx| {
+            this.sync_inspector(cx);
+            this.remember_session(cx);
+            cx.notify();
+        });
         self.panels.push(PanelSlot {
-            panel: panel.clone(),
+            panel,
             _subscriptions: [panel_events, focused, changed],
         });
-        self.active = self.panels.len() - 1;
-        panel.update(cx, |panel, cx| panel.focus_list(window, cx));
-        self.sync_inspector(cx);
-        cx.notify();
     }
 
     /// The inspector dock, while it is shown.
@@ -232,12 +388,14 @@ impl Workspace {
         if self.inspector.take().is_none() {
             self.open_inspector(cx);
         }
+        self.remember_session(cx);
         cx.notify();
     }
 
     fn show_inspector(&mut self, _: &ShowInspector, _: &mut Window, cx: &mut Context<Self>) {
         if self.inspector.is_none() {
             self.open_inspector(cx);
+            self.remember_session(cx);
             cx.notify();
         }
     }
@@ -263,6 +421,7 @@ impl Workspace {
     fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_list(window, cx);
         self.sync_inspector(cx);
+        self.remember_session(cx);
         cx.notify();
     }
 
@@ -318,6 +477,315 @@ impl Workspace {
         }
     }
 
+    fn toggle_bookmark(&mut self, _: &ToggleBookmark, _: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.active_pane(cx);
+        let pane = pane.read(cx);
+        let path = pane.dir().to_path_buf();
+        if !remove_bookmark(&mut self.bookmarks, &path) {
+            add_bookmark(
+                &mut self.bookmarks,
+                Bookmark {
+                    path,
+                    label: pane.title(),
+                },
+            );
+            self.bookmarks_open = true;
+        }
+        self.save_bookmarks(cx);
+    }
+
+    fn save_bookmarks(&mut self, cx: &mut Context<Self>) {
+        if let Some(persistence) = &self.persistence {
+            persistence.update(cx, |persistence, cx| {
+                persistence.write_bookmarks(self.bookmarks.clone(), cx)
+            });
+        }
+        self.refresh_bookmarks(cx);
+        cx.notify();
+    }
+
+    fn reorder_bookmark(&mut self, path: &Path, offset: isize, cx: &mut Context<Self>) {
+        let Some(index) = self
+            .bookmarks
+            .iter()
+            .position(|bookmark| bookmark.path.as_os_str() == path.as_os_str())
+        else {
+            return;
+        };
+        if let Some(to) = index.checked_add_signed(offset)
+            && move_bookmark(&mut self.bookmarks, index, to)
+        {
+            self.save_bookmarks(cx);
+        }
+    }
+
+    fn refresh_bookmarks(&mut self, cx: &mut Context<Self>) {
+        if self.bookmarks.is_empty() {
+            self.bookmark_probe = None;
+            self.unavailable_bookmarks.clear();
+            return;
+        }
+        let bookmarks = self.bookmarks.clone();
+        let task =
+            cx.background_spawn(async move { persistence::unavailable_bookmarks(&bookmarks) });
+        self.bookmark_probe = Some(cx.spawn(async move |this, cx| {
+            let unavailable = task.await;
+            this.update(cx, |this, cx| {
+                this.unavailable_bookmarks = unavailable;
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn open_bookmark(&mut self, path: PathBuf, window: &Window, cx: &mut Context<Self>) {
+        let pane = self.active_pane(cx);
+        let dir = pane.read(cx).dir().to_path_buf();
+        let task = cx.background_spawn({
+            let path = path.clone();
+            async move { persistence::bookmark_available(&path) }
+        });
+        self.bookmark_navigation = Some(cx.spawn_in(window, async move |this, cx| {
+            let available = task.await;
+            this.update_in(cx, |this, window, cx| {
+                let active = this.active_pane(cx);
+                if active != pane
+                    || active.read(cx).dir() != dir
+                    || !this
+                        .bookmarks
+                        .iter()
+                        .any(|bookmark| bookmark.path.as_os_str() == path.as_os_str())
+                {
+                    return;
+                }
+                if available {
+                    this.unavailable_bookmarks.remove(path.as_os_str());
+                    this.active_panel()
+                        .update(cx, |panel, cx| panel.navigate(path, window, cx));
+                } else {
+                    this.unavailable_bookmarks
+                        .insert(path.as_os_str().to_os_string());
+                    this.bookmark_error = Some(format!(
+                        "Could not open bookmark {}: folder unavailable",
+                        path.display()
+                    ));
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn render_bookmarks(&self, current: &Path, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let open = self.bookmarks_open;
+        let pinned = self
+            .bookmarks
+            .iter()
+            .any(|bookmark| bookmark.path.as_os_str() == current.as_os_str());
+        let pin_label = if pinned {
+            "Remove current folder bookmark"
+        } else {
+            "Bookmark current folder"
+        };
+        let disclosure = Button::new("bookmarks-toggle")
+            .debug_selector(|| "bookmarks-toggle".into())
+            .ghost()
+            .xsmall()
+            .flex_1()
+            .h(px(ROW_HEIGHT))
+            .px_2()
+            .text_color(theme.muted_foreground)
+            .aria_expanded(open)
+            .accessibility_label("Bookmarks")
+            .child(
+                Icon::new(if open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .xsmall(),
+            )
+            .child(div().flex_1().child("Bookmarks"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.bookmarks_open = !this.bookmarks_open;
+                if this.bookmarks_open {
+                    this.refresh_bookmarks(cx);
+                }
+                cx.notify();
+            }));
+
+        div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .mt_2()
+            .child(
+                div().flex().items_center().child(disclosure).child(
+                    Button::new("bookmark-current")
+                        .debug_selector(|| "bookmark-current".into())
+                        .ghost()
+                        .xsmall()
+                        .icon(if pinned {
+                            AssetIcon::StarFill
+                        } else {
+                            AssetIcon::Star
+                        })
+                        .toggled(pinned)
+                        .accessibility_label(pin_label)
+                        .tooltip_with_action(pin_label, &ToggleBookmark, Some(WORKSPACE))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_bookmark(&ToggleBookmark, window, cx)
+                        })),
+                ),
+            )
+            .when(open, |el| {
+                el.children(
+                    self.bookmarks.iter().enumerate().map(|(index, bookmark)| {
+                        self.render_bookmark(index, bookmark, current, cx)
+                    }),
+                )
+            })
+    }
+
+    fn render_bookmark(
+        &self,
+        index: usize,
+        bookmark: &Bookmark,
+        current: &Path,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
+        let path = &bookmark.path;
+        let unavailable = self.unavailable_bookmarks.contains(path.as_os_str());
+        let label = if unavailable {
+            format!("{} (unavailable)", bookmark.label)
+        } else {
+            bookmark.label.clone()
+        };
+        let control = |id, icon, name: &str| {
+            let label = format!("{name} {}", bookmark.label);
+            Button::new(id)
+                .debug_selector(move || format!("bookmark-{id}-{index}"))
+                .ghost()
+                .xsmall()
+                .flex_none()
+                .text_color(theme.muted_foreground)
+                .icon(icon)
+                .accessibility_label(label.clone())
+                .tooltip(label)
+        };
+        div()
+            .id(format!("bookmark:{:?}", path.as_os_str()))
+            .flex()
+            .items_center()
+            .h(px(ROW_HEIGHT))
+            .when(path.as_os_str() == current.as_os_str(), |el| {
+                el.bg(theme.sidebar_accent)
+            })
+            .child(
+                Button::new("open")
+                    .debug_selector(move || {
+                        if unavailable {
+                            format!("bookmark-unavailable-{index}")
+                        } else {
+                            format!("bookmark-open-{index}")
+                        }
+                    })
+                    .ghost()
+                    .small()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .px_2()
+                    .text_color(if unavailable {
+                        theme.muted_foreground
+                    } else {
+                        theme.sidebar_foreground
+                    })
+                    .accessibility_label(label.clone())
+                    .tooltip(format!("{label}\n{}", path.display()))
+                    .child(
+                        Icon::new(if unavailable {
+                            AssetIcon::TriangleAlert
+                        } else {
+                            AssetIcon::Folder
+                        })
+                        .text_color(theme.muted_foreground)
+                        .xsmall(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(bookmark.label.clone()),
+                    )
+                    .on_click(cx.listener({
+                        let path = path.clone();
+                        move |this, _, window, cx| this.open_bookmark(path.clone(), window, cx)
+                    })),
+            )
+            .child(
+                control("up", AssetIcon::ArrowUp, "Move up")
+                    .disabled(index == 0)
+                    .on_click(cx.listener({
+                        let path = path.clone();
+                        move |this, _, _, cx| this.reorder_bookmark(&path, -1, cx)
+                    })),
+            )
+            .child(
+                control("down", AssetIcon::ArrowDown, "Move down")
+                    .disabled(index + 1 == self.bookmarks.len())
+                    .on_click(cx.listener({
+                        let path = path.clone();
+                        move |this, _, _, cx| this.reorder_bookmark(&path, 1, cx)
+                    })),
+            )
+            .child(
+                control("remove", AssetIcon::Close, "Remove bookmark").on_click(cx.listener({
+                    let path = path.clone();
+                    move |this, _, _, cx| {
+                        if remove_bookmark(&mut this.bookmarks, &path) {
+                            this.save_bookmarks(cx);
+                        }
+                    }
+                })),
+            )
+    }
+
+    fn render_persistence_warnings(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let warnings: Vec<_> = self
+            .startup_warnings
+            .iter()
+            .cloned()
+            .chain(self.bookmark_error.iter().cloned())
+            .chain(
+                self.persistence
+                    .iter()
+                    .flat_map(|writer| writer.read(cx).warnings()),
+            )
+            .collect();
+        (!warnings.is_empty()).then(|| {
+            let theme = cx.theme();
+            div()
+                .id("persistence-warning")
+                .debug_selector(|| "persistence-warning".into())
+                .absolute()
+                .bottom(px(BAR_HEIGHT))
+                .left_0()
+                .right_0()
+                .border_t_1()
+                .border_color(theme.sidebar_border)
+                .bg(theme.sidebar)
+                .text_color(theme.warning)
+                .text_xs()
+                .px_2()
+                .py_1()
+                .children(warnings.into_iter().map(|warning| div().child(warning)))
+        })
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let current = self.active_pane(cx).read(cx).dir().to_path_buf();
@@ -352,6 +820,10 @@ impl Workspace {
                     .tooltip(sidebar_label)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.sidebar_open = !this.sidebar_open;
+                        if this.sidebar_open {
+                            this.refresh_bookmarks(cx);
+                        }
+                        this.remember_session(cx);
                         cx.notify();
                     })),
             )
@@ -511,6 +983,7 @@ impl Workspace {
                 .px_2()
                 .pb_2()
                 .overflow_y_scroll()
+                .child(self.render_bookmarks(&current, cx))
                 .child(section("Places"))
                 .children(places(false, cx))
                 .child(section("Devices"))
@@ -548,6 +1021,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::focus_other_panel))
             .on_action(cx.listener(Self::toggle_inspector))
             .on_action(cx.listener(Self::show_inspector))
+            .on_action(cx.listener(Self::toggle_bookmark))
             .on_action(cx.listener(|this, _: &FocusList, window, cx| this.focus_list(window, cx)))
             .on_action(cx.listener(|this, _: &FocusFileOperations, window, cx| {
                 this.file_ops
@@ -556,6 +1030,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::forward_to_panel::<GoBack>))
             .on_action(cx.listener(Self::forward_to_panel::<GoForward>))
             .on_action(cx.listener(Self::forward_to_panel::<GoUp>))
+            .capture_action(cx.listener(|this, _: &Refresh, _, cx| {
+                this.refresh_bookmarks(cx);
+            }))
             .on_action(cx.listener(Self::forward_to_panel::<Refresh>))
             .on_action(cx.listener(Self::forward_to_panel::<ToggleHidden>))
             .on_action(cx.listener(Self::forward_to_panel::<NewFolder>))
@@ -581,9 +1058,11 @@ impl Render for Workspace {
                     .flex_col()
                     .flex_1()
                     .min_w_0()
+                    .relative()
                     .h_full()
                     .child(self.render_content(cx))
-                    .child(self.file_ops.clone()),
+                    .child(self.file_ops.clone())
+                    .children(self.render_persistence_warnings(cx)),
             )
             .children(self.overlay.as_ref().map(|overlay| overlay.view.clone()))
     }

@@ -37,6 +37,17 @@ impl Panel {
         cx: &mut Context<Self>,
     ) {
         let pane = cx.new(|cx| Pane::new(dir, cx));
+        self.insert_pane(index, pane, window, cx);
+        self.activate(index, window, cx);
+    }
+
+    fn insert_pane(
+        &mut self,
+        index: usize,
+        pane: gpui_kit::Entity<Pane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let subscription = cx.subscribe_in(&pane, window, Self::on_pane_event);
         self.tabs.insert(
             index,
@@ -45,7 +56,6 @@ impl Panel {
                 _subscription: subscription,
             },
         );
-        self.activate(index, window, cx);
     }
 
     pub fn tab_count(&self) -> usize {
@@ -323,6 +333,21 @@ impl Panel {
                         this.open_tab(dir, window, cx);
                     })),
             )
+    }
+
+    pub(crate) fn restore_tabs(
+        &mut self,
+        dirs: impl IntoIterator<Item = PathBuf>,
+        active: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for dir in dirs {
+            let pane = cx.new(|cx| Pane::new_deferred(dir, cx));
+            self.insert_pane(self.tabs.len(), pane, window, cx);
+        }
+        self.active = active;
+        self.sync_filter(window, cx);
     }
 }
 

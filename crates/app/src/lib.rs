@@ -12,6 +12,7 @@ mod overlay;
 mod palette;
 pub mod pane;
 mod panel;
+pub mod persistence;
 pub mod search;
 pub mod workspace;
 

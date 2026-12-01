@@ -109,7 +109,13 @@ impl EventEmitter<PaneEvent> for Pane {}
 
 impl Pane {
     pub fn new(dir: PathBuf, cx: &mut Context<Self>) -> Self {
-        let mut pane = Self {
+        let mut pane = Self::new_deferred(dir, cx);
+        pane.ensure_loaded(cx);
+        pane
+    }
+
+    pub(crate) fn new_deferred(dir: PathBuf, cx: &mut Context<Self>) -> Self {
+        Self {
             history: History::new(dir.clone()),
             listing: Listing {
                 dir,
@@ -138,9 +144,7 @@ impl Pane {
             _load_task: None,
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
-        };
-        pane.load(cx);
-        pane
+        }
     }
 
     pub fn dir(&self) -> &Path {
@@ -412,6 +416,16 @@ impl Pane {
         if let Some(position) = self.selection.cursor_position(&self.rows) {
             self.scroll
                 .scroll_to_item(position, ScrollStrategy::Nearest);
+        }
+    }
+
+    pub(crate) fn is_deferred(&self) -> bool {
+        self.generation == 0
+    }
+
+    pub(crate) fn ensure_loaded(&mut self, cx: &mut Context<Self>) {
+        if self.is_deferred() {
+            self.load(cx);
         }
     }
 }

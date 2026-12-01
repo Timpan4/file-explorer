@@ -68,6 +68,16 @@ impl Panel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut panel = Self::empty(clipboard, window, cx);
+        panel.open_tab(start, window, cx);
+        panel
+    }
+
+    pub(crate) fn empty(
+        clipboard: Entity<FileClipboard>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let address = cx.new(|cx| InputState::new(window, cx));
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
         let subscriptions = vec![
@@ -75,7 +85,7 @@ impl Panel {
             cx.subscribe_in(&filter, window, Self::on_filter_event),
             cx.observe(&clipboard, |_, _, cx| cx.notify()),
         ];
-        let mut panel = Self {
+        Self {
             tabs: Vec::new(),
             active: 0,
             address,
@@ -86,9 +96,7 @@ impl Panel {
             clipboard,
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
-        };
-        panel.open_tab(start, window, cx);
-        panel
+        }
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {
@@ -119,7 +127,10 @@ impl Panel {
     }
 
     pub fn focus_list(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let focus = self.active_pane().read(cx).focus.clone();
+        let focus = self.active_pane().update(cx, |pane, cx| {
+            pane.ensure_loaded(cx);
+            pane.focus.clone()
+        });
         window.focus(&focus, cx);
     }
 

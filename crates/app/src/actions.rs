@@ -68,6 +68,7 @@ actions!(
         FocusOtherPanel,
         ToggleInspector,
         ShowInspector,
+        ToggleBookmark,
     ]
 );
 
@@ -124,6 +125,7 @@ commands! {
     "Focus other panel" => FocusOtherPanel [LIST: "tab"],
     "Toggle inspector" => ToggleInspector [WORKSPACE: "ctrl-i", LIST: "space"],
     "Show inspector" => ShowInspector [],
+    "Toggle bookmark for current folder" => ToggleBookmark [WORKSPACE: "ctrl-b"],
     "New tab" => NewTab [WORKSPACE: "ctrl-t"],
     "Close tab" => CloseTab [WORKSPACE: "ctrl-w"],
     "Lock or unlock tab" => ToggleTabLock [PANEL: "ctrl-shift-l"],
