@@ -8,6 +8,7 @@ ADRs capture decisions that should not change by accident during normal feature 
 - [0002: GPUI renderer, Linux first](0002-gpui-linux-first.md). The renderer decision. ADRs 0003 and 0004 extend it.
 - [0003: Queued file operations](0003-queued-file-operations.md). Copy, cut, paste, conflicts, no-overwrite publish, and Trash retirement.
 - [0004: Desktop process launch](0004-desktop-process-launch.md). Open With and Open in Terminal, with no shell execution.
+- [0005: Persistent bookmarks and session](0005-persistent-bookmarks-and-session.md). Bookmarks in XDG config and session state in XDG state, as versioned JSON with atomic writes.
 
 ## Add an ADR before changing
 
