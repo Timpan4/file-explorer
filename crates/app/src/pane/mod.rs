@@ -305,14 +305,14 @@ impl Pane {
         self.changed(cx);
     }
 
-    pub(super) fn reproject(&mut self) {
+    fn reproject(&mut self) {
         let rows = self.view.project(&self.listing.entries);
         self.set_rows(rows);
     }
 
     /// Takes rows a background task projected for `view`, or projects again here
     /// when the filter, sort, or hidden setting changed while that task ran.
-    pub(super) fn apply_rows(&mut self, (view, rows): (View, Vec<u32>)) {
+    fn apply_rows(&mut self, (view, rows): (View, Vec<u32>)) {
         if view == self.view {
             self.set_rows(rows);
         } else {
@@ -402,7 +402,7 @@ impl Pane {
         ((f32::from(viewport) / row_height).floor() as usize).max(1)
     }
 
-    pub(super) fn scroll_to_cursor(&mut self) {
+    fn scroll_to_cursor(&mut self) {
         if let Some(position) = self.selection.cursor_position(&self.rows) {
             self.scroll
                 .scroll_to_item(position, ScrollStrategy::Nearest);
