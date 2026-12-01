@@ -6,11 +6,12 @@ mod overlays;
 
 use crate::actions::*;
 use crate::file_list::ROW_HEIGHT;
+use crate::file_ops::{FileClipboard, FileCommand, FileOpsQueue, Finished};
 use crate::format;
 use crate::inspector::Inspector;
 use crate::pane::Pane;
 use crate::panel::{BAR_HEIGHT, Panel, PanelEvent};
-use file_explorer_core::RecentFolders;
+use file_explorer_core::{RecentFolders, TransferRequest};
 use file_explorer_fs::{Place, PlaceKind, Usage, places, usage};
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -45,6 +46,9 @@ pub struct Workspace {
     overlay: Option<overlays::Overlay>,
     /// The right-hand dock, following the active pane. `None` while hidden.
     inspector: Option<Entity<Inspector>>,
+    clipboard: Entity<FileClipboard>,
+    file_ops: Entity<FileOpsQueue>,
+    _file_ops_subscription: Subscription,
 }
 
 fn is_device(place: &Place) -> bool {
@@ -53,6 +57,13 @@ fn is_device(place: &Place) -> bool {
 
 impl Workspace {
     pub fn new(start: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let clipboard = cx.new(|_| FileClipboard::default());
+        let file_ops = cx.new(|cx| FileOpsQueue::new(clipboard.clone(), cx));
+        let file_ops_subscription = cx.subscribe(&file_ops, Self::on_file_ops_finished);
+        let queue = file_ops.downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            queue.update(cx, FileOpsQueue::can_close).unwrap_or(true)
+        });
         let mut workspace = Self {
             panels: Vec::new(),
             active: 0,
@@ -63,6 +74,9 @@ impl Workspace {
             recent: RecentFolders::default(),
             overlay: None,
             inspector: None,
+            clipboard,
+            file_ops,
+            _file_ops_subscription: file_ops_subscription,
         };
         workspace.add_panel(start, window, cx);
         workspace.read_usage(cx);
@@ -102,21 +116,77 @@ impl Workspace {
         self.active_panel().read(cx).active_pane().clone()
     }
 
+    pub fn file_operations(&self) -> &Entity<FileOpsQueue> {
+        &self.file_ops
+    }
+
+    /// Schedules a transfer using the supplied source and destination paths.
+    pub fn enqueue(&self, request: TransferRequest, cx: &mut Context<Self>) {
+        self.file_ops
+            .update(cx, |queue, cx| queue.enqueue(request, cx));
+    }
+
+    pub fn is_cut(&self, path: &Path, cx: &gpui_kit::App) -> bool {
+        self.clipboard.read(cx).is_cut(path)
+    }
+
+    fn file_operation(&self, command: &FileCommand, cx: &mut Context<Self>) {
+        match command {
+            FileCommand::Capture(mode, paths) => self.clipboard.update(cx, |clipboard, _| {
+                clipboard.capture(*mode, paths.clone());
+            }),
+            FileCommand::Paste(dir) => self.file_ops.update(cx, |queue, cx| {
+                queue.paste(dir.clone(), cx);
+            }),
+            FileCommand::Transfer(kind, paths) => self.enqueue(
+                TransferRequest {
+                    id: 0,
+                    kind: *kind,
+                    sources: paths.clone(),
+                    destination: None,
+                },
+                cx,
+            ),
+        }
+    }
+
+    fn on_file_ops_finished(
+        &mut self,
+        _: Entity<FileOpsQueue>,
+        event: &Finished,
+        cx: &mut Context<Self>,
+    ) {
+        let affected: Vec<_> = self
+            .panels
+            .iter()
+            .flat_map(|slot| slot.panel.read(cx).panes())
+            .filter(|pane| event.directories.contains(pane.read(cx).dir()))
+            .cloned()
+            .collect();
+        for pane in affected {
+            pane.update(cx, |pane, cx| {
+                pane.refresh_after_transfer(&event.trashed, cx)
+            });
+        }
+    }
+
     fn add_panel(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.recent.visit(&dir);
         let panel = cx.new(|cx| Panel::new(dir, window, cx));
         let focus = panel.read(cx).focus_handle().clone();
-        let closed = cx.subscribe_in(
-            &panel,
-            window,
-            |this, panel, event, window, cx| match event {
-                PanelEvent::Closed => this.close_panel(panel, window, cx),
-                PanelEvent::Visited(dir) => {
-                    this.recent.visit(dir);
-                    cx.notify();
-                }
-            },
-        );
+        let panel_events =
+            cx.subscribe_in(
+                &panel,
+                window,
+                |this, panel, event, window, cx| match event {
+                    PanelEvent::Closed => this.close_panel(panel, window, cx),
+                    PanelEvent::Visited(dir) => {
+                        this.recent.visit(dir);
+                        cx.notify();
+                    }
+                    PanelEvent::FileOperation(command) => this.file_operation(command, cx),
+                },
+            );
         let focused = cx.on_focus_in(&focus, window, {
             let panel = panel.downgrade();
             move |this, _window, cx| {
@@ -133,7 +203,7 @@ impl Workspace {
         let changed = cx.observe(&panel, |this, _, cx| this.sync_inspector(cx));
         self.panels.push(PanelSlot {
             panel: panel.clone(),
-            _subscriptions: [closed, focused, changed],
+            _subscriptions: [panel_events, focused, changed],
         });
         self.active = self.panels.len() - 1;
         panel.update(cx, |panel, cx| panel.focus_list(window, cx));
@@ -176,7 +246,9 @@ impl Workspace {
 
     fn close_panel(&mut self, panel: &Entity<Panel>, window: &mut Window, cx: &mut Context<Self>) {
         if self.panels.len() == 1 {
-            window.remove_window();
+            if self.file_ops.update(cx, FileOpsQueue::can_close) {
+                window.remove_window();
+            }
             return;
         }
         self.panels.retain(|slot| &slot.panel != panel);
@@ -469,6 +541,7 @@ impl Render for Workspace {
             .flex()
             .relative()
             .size_full()
+            .pb(px(BAR_HEIGHT))
             .bg(theme.background)
             .text_color(theme.foreground)
             .on_action(cx.listener(Self::toggle_split))
@@ -476,6 +549,10 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_inspector))
             .on_action(cx.listener(Self::show_inspector))
             .on_action(cx.listener(|this, _: &FocusList, window, cx| this.focus_list(window, cx)))
+            .on_action(cx.listener(|this, _: &FocusFileOperations, window, cx| {
+                this.file_ops
+                    .update(cx, |queue, cx| queue.focus(window, cx));
+            }))
             .on_action(cx.listener(Self::forward_to_panel::<GoBack>))
             .on_action(cx.listener(Self::forward_to_panel::<GoForward>))
             .on_action(cx.listener(Self::forward_to_panel::<GoUp>))
@@ -525,6 +602,14 @@ impl Render for Workspace {
                     })
             }))
             .children(self.inspector.clone())
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .child(self.file_ops.clone()),
+            )
             .children(self.overlay.as_ref().map(|overlay| overlay.view.clone()))
     }
 }

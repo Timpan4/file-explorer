@@ -31,6 +31,10 @@ actions!(
         Rename,
         TrashSelected,
         CopyPath,
+        CopySelection,
+        CutSelection,
+        PasteSelection,
+        DuplicateSelection,
     ]
 );
 
@@ -50,6 +54,7 @@ actions!(
         FocusAddress,
         FocusFilter,
         FocusList,
+        FocusFileOperations,
         OpenCommandPalette,
         GoToFolder,
         ToggleSplit,
@@ -99,6 +104,10 @@ commands! {
     "New folder" => NewFolder [WORKSPACE: "ctrl-shift-n"],
     "Rename" => Rename [LIST: "f2"],
     "Move to trash" => TrashSelected [LIST: "delete"],
+    "Copy" => CopySelection [LIST: "ctrl-c"],
+    "Cut" => CutSelection [LIST: "ctrl-x"],
+    "Paste" => PasteSelection [LIST: "ctrl-v"],
+    "Duplicate" => DuplicateSelection [LIST: "ctrl-d"],
     "Copy path" => CopyPath [LIST: "ctrl-shift-c"],
     "Toggle split view" => ToggleSplit [WORKSPACE: "ctrl-\\"],
     "Focus other panel" => FocusOtherPanel [LIST: "tab"],
@@ -111,6 +120,7 @@ commands! {
     "Focus address bar" => FocusAddress [WORKSPACE: "ctrl-l"],
     "Focus filter" => FocusFilter [WORKSPACE: "ctrl-f"],
     "Focus file list" => FocusList [],
+    "Focus file operations" => FocusFileOperations [WORKSPACE: "f6"],
     "Select all" => SelectAll [LIST: "ctrl-a"],
     "Clear selection" => ClearSelection [LIST: "escape"],
     "Select previous" => SelectPrevious [LIST: "up"],
