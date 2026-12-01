@@ -145,3 +145,41 @@ fn moving_focus_out_closes_the_overlay_without_refocusing_the_list(cx: &mut Test
     assert!(!cx.update(|_, cx| workspace.read(cx).overlay_open()));
     assert!(!list_focused(&workspace, cx));
 }
+
+#[gpui_kit::test]
+fn switching_windows_keeps_the_overlay_and_its_focus(cx: &mut TestAppContext) {
+    let dir = folder_with(&["alpha"]);
+    let (workspace, cx) = open(cx, dir.path());
+
+    for open_key in ["ctrl-shift-p", "ctrl-p"] {
+        cx.simulate_keystrokes(open_key);
+        cx.run_until_parked();
+        cx.deactivate_window();
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+
+        assert!(cx.update(|_, cx| workspace.read(cx).overlay_open()));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!cx.update(|_, cx| workspace.read(cx).overlay_open()));
+        assert!(list_focused(&workspace, cx));
+    }
+}
+
+#[gpui_kit::test]
+fn tab_keys_stay_inside_the_overlay(cx: &mut TestAppContext) {
+    let dir = folder_with(&["alpha"]);
+    let (workspace, cx) = open(cx, dir.path());
+
+    for open_key in ["ctrl-shift-p", "ctrl-p"] {
+        cx.simulate_keystrokes(open_key);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("tab shift-tab");
+        cx.run_until_parked();
+
+        assert!(cx.update(|_, cx| workspace.read(cx).overlay_open()));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(list_focused(&workspace, cx));
+    }
+}

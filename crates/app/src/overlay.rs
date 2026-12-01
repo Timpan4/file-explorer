@@ -3,8 +3,8 @@
 
 use gpui_kit::component::{ActiveTheme as _, ThemeStyled as _};
 use gpui_kit::{
-    Action, App, Div, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
-    Stateful, Styled as _, div, px,
+    Action, App, Context, Div, ElementId, EventEmitter, FocusHandle, InteractiveElement as _,
+    IntoElement, ParentElement as _, Stateful, Styled as _, Subscription, Window, div, px,
 };
 use std::path::PathBuf;
 
@@ -17,6 +17,23 @@ pub enum OverlayEvent {
     Run(Box<dyn Action>),
     /// Close the overlay and open `path` in the active pane.
     Navigate(PathBuf),
+}
+
+/// Closes the overlay when focus moves from `anchor` to another element.
+///
+/// A window losing activation also reports focus out, with focus left where it
+/// was; that keeps the overlay so it still has focus when the window returns.
+pub fn dismiss_on_focus_out<V: EventEmitter<OverlayEvent>>(
+    anchor: &FocusHandle,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) -> Subscription {
+    let anchor_for_check = anchor.clone();
+    cx.on_focus_out(anchor, window, move |_, _, window, cx| {
+        if !anchor_for_check.contains_focused(window, cx) {
+            cx.emit(OverlayEvent::Dismiss { refocus: false });
+        }
+    })
 }
 
 const PANEL_WIDTH: f32 = 560.0;

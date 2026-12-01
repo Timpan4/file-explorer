@@ -7,12 +7,12 @@ use file_explorer_core::{
 };
 use file_explorer_fs::{self as fs, FsError};
 use gpui_kit::component::input::{
-    Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp,
+    Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, OutdentInline,
 };
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
+    AppContext as _, Context, Entity, EventEmitter, Focusable as _, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, ScrollStrategy, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
     Window, div, prelude::FluentBuilder as _, px, uniform_list,
@@ -54,7 +54,6 @@ struct Listing {
 
 pub struct GoTo {
     input: Entity<InputState>,
-    focus: FocusHandle,
     home: PathBuf,
     recent: Vec<PathBuf>,
     candidates: Vec<Candidate>,
@@ -63,6 +62,8 @@ pub struct GoTo {
     listing: Option<Listing>,
     /// Folder whose read is in flight.
     reading: Option<PathBuf>,
+    /// Enter was pressed while a read was in flight; it applies when the read lands.
+    confirm_when_read: bool,
     /// Bumped per read; results from an older read are dropped.
     generation: u64,
     cancel: Arc<AtomicBool>,
@@ -88,16 +89,15 @@ impl GoTo {
             input
         });
         input.update(cx, |input, cx| input.focus(window, cx));
-        let focus = cx.focus_handle();
+        // The input is the only focusable element, so clicks on rows or the footer
+        // leave focus in it.
+        let input_focus = input.focus_handle(cx);
         let subscriptions = vec![
             cx.subscribe_in(&input, window, Self::on_input_event),
-            cx.on_focus_out(&focus, window, |_, _, _, cx| {
-                cx.emit(OverlayEvent::Dismiss { refocus: false })
-            }),
+            overlay::dismiss_on_focus_out(&input_focus, window, cx),
         ];
         let mut goto = Self {
             input,
-            focus,
             home,
             recent,
             candidates: Vec::new(),
@@ -105,6 +105,7 @@ impl GoTo {
             status: Status::Ready,
             listing: None,
             reading: None,
+            confirm_when_read: false,
             generation: 0,
             cancel: Arc::default(),
             _read_task: None,
@@ -130,25 +131,28 @@ impl GoTo {
     }
 
     /// Recomputes the candidates for the typed text, starting a folder read when
-    /// the folder being completed in is not the one last read.
+    /// the folder being completed in is not the one last read. While that read
+    /// runs, the previous rows stay (dimmed) so the list keeps its size.
     fn update_candidates(&mut self, cx: &mut Context<Self>) {
         let typed = self.input.read(cx).value().to_string();
-        self.candidates = match parse_path_query(&typed, &self.home) {
+        let candidates = match parse_path_query(&typed, &self.home) {
             None => {
                 self.status = Status::Ready;
+                self.confirm_when_read = false;
                 let labels: Vec<String> = self
                     .recent
                     .iter()
                     .map(|path| display_path(path, &self.home))
                     .collect();
-                fuzzy_rank(&typed, labels.iter().map(String::as_str))
+                let recent = fuzzy_rank(&typed, labels.iter().map(String::as_str))
                     .into_iter()
                     .map(|index| Candidate {
                         kind: CandidateKind::Recent,
                         label: labels[index].clone().into(),
                         path: self.recent[index].clone(),
                     })
-                    .collect()
+                    .collect();
+                Some(recent)
             }
             Some(query) => match &self.listing {
                 Some(listing) if listing.dir == query.parent => {
@@ -173,19 +177,22 @@ impl GoTo {
                                 }
                             }),
                     );
-                    candidates
+                    Some(candidates)
                 }
                 _ => {
                     if self.reading.as_deref() != Some(query.parent.as_path()) {
                         self.read_folder(query.parent, cx);
                     }
                     self.status = Status::Reading;
-                    Vec::new()
+                    None
                 }
             },
         };
-        self.highlight = (!self.candidates.is_empty()).then_some(0);
-        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        if let Some(candidates) = candidates {
+            self.candidates = candidates;
+            self.highlight = (!self.candidates.is_empty()).then_some(0);
+            self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
         cx.notify();
     }
 
@@ -230,9 +237,15 @@ impl GoTo {
                     names: Arc::new(names),
                 });
                 self.update_candidates(cx);
+                if std::mem::take(&mut self.confirm_when_read) {
+                    self.confirm(cx);
+                }
             }
             Err(FsError::Cancelled) => {}
             Err(error) => {
+                self.confirm_when_read = false;
+                self.candidates.clear();
+                self.highlight = None;
                 self.status = Status::Failed(format!(
                     "Cannot read {}: {error}",
                     display_path(&dir, &self.home)
@@ -275,6 +288,11 @@ impl GoTo {
     }
 
     fn confirm(&mut self, cx: &mut Context<Self>) {
+        // The rows on screen belong to the previous folder until the read lands.
+        if matches!(self.status, Status::Reading) {
+            self.confirm_when_read = true;
+            return;
+        }
         if let Some(candidate) = self.highlight.and_then(|index| self.candidates.get(index)) {
             cx.emit(OverlayEvent::Navigate(candidate.path.clone()));
         }
@@ -314,6 +332,7 @@ impl GoTo {
         }
         let count = self.candidates.len();
         let height = ROW_HEIGHT * count.min(VISIBLE_ROWS) as f32;
+        let stale = matches!(self.status, Status::Reading);
         uniform_list(
             "goto-candidates",
             count,
@@ -329,6 +348,7 @@ impl GoTo {
         .track_scroll(&self.scroll)
         .h(px(height))
         .m_1()
+        .when(stale, |list| list.opacity(0.5))
         .into_any_element()
     }
 
@@ -408,7 +428,6 @@ impl Render for GoTo {
             overlay::panel(cx)
                 .id("goto-panel")
                 .key_context("GoTo")
-                .track_focus(&self.focus)
                 .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
                     cx.stop_propagation();
                     this.move_highlight(-1, cx);
@@ -421,6 +440,8 @@ impl Render for GoTo {
                     cx.stop_propagation();
                     this.accept(window, cx);
                 }))
+                // The window's Tab focus cycling would carry focus out of GoTo.
+                .capture_action(|_: &OutdentInline, _, cx| cx.stop_propagation())
                 .capture_action(cx.listener(|this, _: &Escape, _, cx| this.dismiss(cx)))
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| this.dismiss(cx)))
                 .child(
@@ -462,9 +483,12 @@ impl Render for GoTo {
 #[cfg(test)]
 mod tests {
     use super::GoTo;
+    use crate::overlay::OverlayEvent;
     use file_explorer_core::{Entry, EntryKind};
     use gpui_kit::TestAppContext;
+    use std::cell::RefCell;
     use std::path::PathBuf;
+    use std::rc::Rc;
 
     #[gpui_kit::test]
     fn a_superseded_read_never_lands(cx: &mut TestAppContext) {
@@ -492,5 +516,40 @@ mod tests {
             assert_eq!(listing.dir, second);
             assert_eq!(*listing.names, vec!["from-second".to_string()]);
         });
+    }
+
+    #[gpui_kit::test]
+    fn enter_during_a_read_opens_the_match_once_it_lands(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let root = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir(root.path().join("projects")).expect("create folder");
+        let root = root.path().to_path_buf();
+        let typed = format!("{}/proj", root.display());
+
+        let (goto, cx) = cx.add_window_view(|window, cx| {
+            GoTo::new(Vec::new(), PathBuf::from("/"), "", window, cx)
+        });
+        let opened = Rc::new(RefCell::new(None));
+        let _subscription = cx.update(|_, cx| {
+            let opened = opened.clone();
+            cx.subscribe(&goto, move |_, event: &OverlayEvent, _| {
+                if let OverlayEvent::Navigate(path) = event {
+                    *opened.borrow_mut() = Some(path.clone());
+                }
+            })
+        });
+        // Typing starts the read of `root`; Enter in the same turn must wait for it.
+        cx.update(|window, cx| {
+            goto.update(cx, |goto, cx| {
+                goto.input
+                    .update(cx, |input, cx| input.set_value(typed, window, cx));
+                goto.update_candidates(cx);
+                goto.confirm(cx);
+            })
+        });
+        assert_eq!(*opened.borrow(), None);
+        cx.run_until_parked();
+
+        assert_eq!(*opened.borrow(), Some(root.join("projects")));
     }
 }

@@ -6,7 +6,7 @@ use crate::overlay::{self, OverlayEvent};
 use file_explorer_core::fuzzy_rank;
 use gpui_kit::base::actions::Cancel;
 use gpui_kit::component::command::{Command, CommandItem, CommandState};
-use gpui_kit::component::input::Escape;
+use gpui_kit::component::input::{Escape, IndentInline, OutdentInline};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::{ActiveTheme as _, h_flex};
 use gpui_kit::{
@@ -51,9 +51,7 @@ impl Palette {
             state
         });
         let focus = cx.focus_handle();
-        let focus_out = cx.on_focus_out(&focus, window, |_, _, _, cx| {
-            cx.emit(OverlayEvent::Dismiss { refocus: false })
-        });
+        let focus_out = overlay::dismiss_on_focus_out(&focus, window, cx);
         Self {
             command,
             focus,
@@ -118,6 +116,9 @@ impl Render for Palette {
                 .track_focus(&self.focus)
                 .capture_action(cx.listener(|this, _: &Escape, _, cx| this.dismiss(cx)))
                 .capture_action(cx.listener(|this, _: &Cancel, _, cx| this.dismiss(cx)))
+                // The window's Tab focus cycling would carry focus out of the palette.
+                .capture_action(|_: &IndentInline, _, cx| cx.stop_propagation())
+                .capture_action(|_: &OutdentInline, _, cx| cx.stop_propagation())
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| this.dismiss(cx)))
                 .child(command),
             cx,
