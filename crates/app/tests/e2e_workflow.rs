@@ -47,11 +47,7 @@ fn selected(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<Pa
 
 #[gpui_kit::test]
 async fn search_reveal_inspect_copy_and_paste_into_the_other_panel(cx: &mut TestAppContext) {
-    // A temp root without the default `.tmp` prefix, so nothing in it is hidden.
-    let temp = tempfile::Builder::new()
-        .prefix("e2e")
-        .tempdir()
-        .expect("temp dir");
+    let temp = tempfile::tempdir().expect("temp dir");
     let root = temp.path().canonicalize().expect("canonical temp dir");
     let project = root.join("project");
     let backup = root.join("backup");

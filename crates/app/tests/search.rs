@@ -29,8 +29,7 @@ fn open<'a>(
     (workspace.expect("window built the workspace"), cx)
 }
 
-/// A temp tree whose own path has no dot component (the default `.tmp` prefix
-/// would make every path in it hidden).
+/// A temp tree of empty-ish files at the given relative paths.
 fn tree(files: &[&str]) -> (TempDir, PathBuf) {
     let dir = tempfile::Builder::new()
         .prefix("search")
