@@ -1,7 +1,10 @@
 //! Rendering of one pane's grid view: virtualized rows of tiles, each showing a
-//! thumbnail or type icon above the entry name.
+//! thumbnail or type icon above the entry name and a quiet size line.
 
-use crate::file_list::{Interactions, bind_entry, empty_message, entry_icon, name_cell};
+use crate::file_list::{
+    Interactions, NAME_TEXT_SIZE, bind_entry, empty_message, entry_icon, name_cell,
+};
+use crate::format;
 use crate::glass::{self, Glass};
 use crate::pane::{LoadState, Pane};
 use crate::panel::drag_drop::DropTarget;
@@ -25,8 +28,12 @@ const GAP: f32 = 8.0;
 const PADDING: f32 = 8.0;
 const BORDER_WIDTH: f32 = 1.0;
 const TILE_PADDING: f32 = 6.0;
-/// One `text_xs` line under the picture.
-const LABEL_HEIGHT: f32 = 18.0;
+/// The name line under the picture.
+const NAME_HEIGHT: f32 = 18.0;
+/// The `text_xs` subtitle line under the name.
+const SUBTITLE_HEIGHT: f32 = 16.0;
+/// Both lines under the picture. The inline rename editor takes the whole block.
+const LABEL_HEIGHT: f32 = NAME_HEIGHT + SUBTITLE_HEIGHT;
 
 /// Share of the picture square a type icon fills when there is no thumbnail.
 const ICON_SHARE: f32 = 0.75;
@@ -242,42 +249,56 @@ fn tile(
     let picture = match picture {
         Thumbnail::Ready(image) => thumbnail_card(image, edge, chrome),
         Thumbnail::Pending | Thumbnail::Unavailable => {
-            let icon_size = (edge * ICON_SHARE).round() as u16;
-            let glyph = px(f32::from(icon_size));
-            entry_icon(
-                pane,
-                entry_index,
-                entry,
-                icon_size,
-                move |icon| icon.size(glyph),
-                cx,
-            )
-            .into_any_element()
+            entry_icon(entry, (edge * ICON_SHARE).round() as u16, cx)
         }
     };
+    let label = div().flex().flex_none().h(px(LABEL_HEIGHT));
     let label = if state.rename_input(&entry.raw_name).is_some() {
-        name_cell(pane, entry, cx)
+        label.items_center().child(name_cell(pane, entry, cx))
     } else {
         let link = matches!(
             entry.kind,
             EntryKind::Symlink | EntryKind::SymlinkToDirectory
         );
-        div()
-            .flex()
-            .justify_center()
-            .items_center()
-            .gap_1()
-            .w_full()
-            .child(div().min_w_0().truncate().child(entry.name.clone()))
-            .when(link, |el| {
-                el.child(
-                    Icon::new(IconName::ExternalLink)
-                        .xsmall()
-                        .flex_none()
-                        .text_color(theme.muted_foreground),
-                )
-            })
-            .into_any_element()
+        let subtitle = format::tile_subtitle(
+            entry.kind,
+            &entry.name,
+            entry.metadata.map(|metadata| metadata.size),
+        );
+        label
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .justify_center()
+                    .items_center()
+                    .gap_1()
+                    .h(px(NAME_HEIGHT))
+                    .child(div().min_w_0().truncate().child(entry.name.clone()))
+                    .when(link, |el| {
+                        el.child(
+                            Icon::new(IconName::ExternalLink)
+                                .xsmall()
+                                .flex_none()
+                                .text_color(theme.muted_foreground),
+                        )
+                    }),
+            )
+            .child(
+                // The line keeps its height while the size is unknown, so tiles do
+                // not move when the second listing pass lands.
+                div()
+                    .debug_selector(|| format!("grid-subtitle-{}", entry.name))
+                    .flex()
+                    .flex_none()
+                    .justify_center()
+                    .items_center()
+                    .h(px(SUBTITLE_HEIGHT))
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(div().min_w_0().truncate().child(subtitle)),
+            )
     };
 
     let element = div()
@@ -290,12 +311,12 @@ fn tile(
         .h(px(layout.tile + LABEL_HEIGHT))
         .p(px(TILE_PADDING))
         .rounded(px(6.0))
-        .text_xs()
+        .text_size(px(NAME_TEXT_SIZE))
+        // Selected tiles carry the fill alone. Only the cursor tile is ringed, so a
+        // multi-selection is not a wall of boxes.
         .border(px(BORDER_WIDTH))
-        .border_color(glass.hairline.opacity(0.0))
-        .when(selected, |el| {
-            el.bg(glass.selected).border_color(glass.selected_edge)
-        })
+        .border_color(glass.accent.opacity(0.0))
+        .when(selected, |el| el.bg(glass.selected))
         .when(cursor, |el| el.border_color(glass.accent))
         // A drop shadow paints under the whole tile, so the lifted tile takes its
         // fill composited onto the content colour: the same colour, made opaque.
@@ -337,7 +358,7 @@ fn tile(
                         .size(px(edge))
                         .child(picture),
                 )
-                .child(div().flex().flex_1().items_center().min_w_0().child(label)),
+                .child(label),
         )
         .into_any_element()
 }

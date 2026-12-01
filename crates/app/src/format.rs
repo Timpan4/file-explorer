@@ -28,6 +28,16 @@ pub fn size(bytes: u64) -> String {
     format!("{value:.1} {}", UNITS[unit])
 }
 
+/// The second line of a grid tile: the type of a folder, or the size of anything
+/// else. Empty until the second listing pass has read the size.
+pub fn tile_subtitle(kind: EntryKind, name: &str, bytes: Option<u64>) -> SharedString {
+    if kind.is_navigable() {
+        entry_type(kind, name)
+    } else {
+        bytes.map(size).unwrap_or_default().into()
+    }
+}
+
 pub fn modified(time: SystemTime) -> String {
     DateTime::<Local>::from(time)
         .format("%Y-%m-%d %H:%M")
@@ -36,7 +46,26 @@ pub fn modified(time: SystemTime) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::size;
+    use super::{size, tile_subtitle};
+    use file_explorer_core::EntryKind;
+
+    #[test]
+    fn tile_subtitles_name_folders_and_size_everything_else() {
+        assert_eq!(
+            tile_subtitle(EntryKind::Directory, "src", Some(4096)),
+            "Folder"
+        );
+        assert_eq!(
+            tile_subtitle(EntryKind::SymlinkToDirectory, "link", None),
+            "Folder link"
+        );
+        assert_eq!(
+            tile_subtitle(EntryKind::File, "shot.png", Some(25_100)),
+            "25.1 kB"
+        );
+        assert_eq!(tile_subtitle(EntryKind::Symlink, "link", Some(12)), "12 B");
+        assert_eq!(tile_subtitle(EntryKind::File, "shot.png", None), "");
+    }
 
     #[test]
     fn sizes_use_decimal_units() {
