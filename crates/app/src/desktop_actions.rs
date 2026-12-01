@@ -1,10 +1,104 @@
 //! User-initiated desktop launches defined by ADR 0004.
+//!
+//! Every launch goes through the [`DesktopLauncher`] global. Without one, launches are
+//! refused, so a test or headless run never starts a process on the host desktop.
+//! `main.rs` installs [`DesktopLauncher::System`]; tests install a recorder.
 
 use gio::prelude::*;
+use gpui_kit::{App, AppContext as _, Global, Task};
 use std::ffi::OsString;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// A launch the user asked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DesktopLaunch {
+    /// Open a file with the system default handler.
+    Default(PathBuf),
+    /// Open a file with the handler the user picked from "Open with".
+    With { app: OpenWithApp, path: PathBuf },
+    /// Open a terminal at a folder.
+    Terminal(PathBuf),
+}
+
+/// Where desktop launches go. Install one with `cx.set_global`.
+#[derive(Clone)]
+pub enum DesktopLauncher {
+    /// Start real processes on the host desktop.
+    System,
+    /// Record launches without starting anything.
+    Recording(LaunchRecorder),
+}
+
+impl Global for DesktopLauncher {}
+
+/// Launches captured by [`DesktopLauncher::Recording`].
+#[derive(Clone, Default)]
+pub struct LaunchRecorder(Arc<Mutex<Vec<DesktopLaunch>>>);
+
+impl LaunchRecorder {
+    /// Installs a recording launcher and returns its log.
+    pub fn install(cx: &mut App) -> Self {
+        let recorder = Self::default();
+        cx.set_global(DesktopLauncher::Recording(recorder.clone()));
+        recorder
+    }
+
+    /// Returns and clears the launches recorded so far.
+    pub fn take(&self) -> Vec<DesktopLaunch> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn record(&self, launch: DesktopLaunch) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(launch);
+    }
+}
+
+/// Routes `launch` to the installed [`DesktopLauncher`]. Blocking work runs on the
+/// background executor.
+pub(crate) fn launch(launch: DesktopLaunch, cx: &mut App) -> Task<Result<(), String>> {
+    match cx.try_global::<DesktopLauncher>().cloned() {
+        None => Task::ready(Err(refused(&launch))),
+        Some(DesktopLauncher::Recording(recorder)) => {
+            recorder.record(launch);
+            Task::ready(Ok(()))
+        }
+        Some(DesktopLauncher::System) => match launch {
+            DesktopLaunch::Default(path) => {
+                cx.open_with_system(&path);
+                Task::ready(Ok(()))
+            }
+            DesktopLaunch::With { app, path } => {
+                cx.background_spawn(async move { launch_with_app(&app, &path) })
+            }
+            DesktopLaunch::Terminal(dir) => {
+                cx.background_spawn(async move { open_in_terminal(&dir) })
+            }
+        },
+    }
+}
+
+fn refused(launch: &DesktopLaunch) -> String {
+    let reason = "desktop launches are not enabled in this context.";
+    match launch {
+        DesktopLaunch::Default(path) => format!("Could not open {}: {reason}", path.display()),
+        DesktopLaunch::With { app, path } => {
+            format!(
+                "Could not open {} with {}: {reason}",
+                path.display(),
+                app.name
+            )
+        }
+        DesktopLaunch::Terminal(dir) => {
+            format!("Could not open a terminal at {}: {reason}", dir.display())
+        }
+    }
+}
 
 const TERMINALS: &[&str] = &[
     "cosmic-term",
@@ -17,7 +111,7 @@ const TERMINALS: &[&str] = &[
     "konsole",
 ];
 
-pub(super) fn open_in_terminal(dir: &Path) -> Result<(), String> {
+fn open_in_terminal(dir: &Path) -> Result<(), String> {
     open_in_terminal_with(dir, |command| {
         let status = command.status()?;
         if status.success() {
@@ -60,11 +154,18 @@ fn open_in_terminal_with(
 
 /// GIO's `AppInfo` is thread-bound. Carry its registered identity across executors
 /// and resolve the selected `AppInfo` on the worker that launches it.
-#[derive(Clone)]
-pub(super) struct OpenWithApp {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenWithApp {
     id: String,
     content_type: gio::glib::GString,
-    pub(super) name: String,
+    pub(crate) name: String,
+}
+
+impl OpenWithApp {
+    /// The handler's display name, as the menu shows it.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
 }
 
 pub(super) fn list_open_with_apps(path: &Path) -> Result<Vec<OpenWithApp>, String> {
@@ -91,7 +192,7 @@ pub(super) fn list_open_with_apps(path: &Path) -> Result<Vec<OpenWithApp>, Strin
         .collect())
 }
 
-pub(super) fn launch_with_app(app: &OpenWithApp, path: &Path) -> Result<(), String> {
+fn launch_with_app(app: &OpenWithApp, path: &Path) -> Result<(), String> {
     let failed = |reason: &dyn std::fmt::Display| {
         format!(
             "Could not open {} with {}: {reason}",
@@ -112,6 +213,26 @@ pub(super) fn launch_with_app(app: &OpenWithApp, path: &Path) -> Result<(), Stri
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    #[gpui_kit::test]
+    async fn launches_are_refused_until_a_launcher_is_installed(cx: &mut gpui_kit::TestAppContext) {
+        let dir = PathBuf::from("/test/terminal");
+        let refused = cx
+            .update(|cx| launch(DesktopLaunch::Terminal(dir.clone()), cx))
+            .await;
+        assert_eq!(
+            refused.unwrap_err(),
+            "Could not open a terminal at /test/terminal: \
+             desktop launches are not enabled in this context."
+        );
+
+        let recorder = cx.update(LaunchRecorder::install);
+        cx.update(|cx| launch(DesktopLaunch::Terminal(dir.clone()), cx))
+            .await
+            .unwrap();
+        assert_eq!(recorder.take(), [DesktopLaunch::Terminal(dir)]);
+        assert!(recorder.take().is_empty());
+    }
 
     #[test]
     fn terminal_keeps_path_bytes_in_one_argument_and_uses_cwd_for_fallbacks() {

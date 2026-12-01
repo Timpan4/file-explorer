@@ -419,25 +419,37 @@ impl Inspector {
                 .flex_col()
                 .size_full()
                 .child(
-                    div()
-                        .id("inspector-text")
-                        .debug_selector(|| "inspector-text".into())
-                        .flex_1()
-                        .min_h_0()
-                        .p_2()
-                        .bg(theme.secondary)
-                        .font_family(theme.mono_font_family.clone())
-                        .text_xs()
-                        .text_color(theme.foreground)
-                        .whitespace_nowrap()
-                        .child(text.clone())
-                        .overflow_scrollbar(),
+                    // The frame insets the scroll area from the dock edges; the inner
+                    // padding keeps a gutter after the longest line once scrolled.
+                    div().flex().flex_1().min_h_0().px_3().pb_2().child(
+                        div()
+                            .id("inspector-text")
+                            .debug_selector(|| "inspector-text".into())
+                            .flex()
+                            .flex_col()
+                            .items_start()
+                            .size_full()
+                            .rounded(theme.radius)
+                            .bg(theme.secondary)
+                            .font_family(theme.mono_font_family.clone())
+                            .text_xs()
+                            .text_color(theme.foreground)
+                            .whitespace_nowrap()
+                            .child(
+                                div()
+                                    .debug_selector(|| "inspector-text-content".into())
+                                    .flex_none()
+                                    .p_2()
+                                    .child(text.clone()),
+                            )
+                            .overflow_scrollbar(),
+                    ),
                 )
                 .when(*truncated, |el| {
                     el.child(
                         div()
                             .flex_none()
-                            .px_2()
+                            .px_3()
                             .py_1()
                             .text_xs()
                             .text_color(theme.muted_foreground)

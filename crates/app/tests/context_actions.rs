@@ -1,12 +1,13 @@
 use file_explorer::inspector::Status;
-use file_explorer::{Workspace, pane::LiveRefresh};
+use file_explorer::{DesktopLaunch, DesktopLauncher, LaunchRecorder, Workspace, pane::LiveRefresh};
 use gpui_kit::component::input::InputState;
 use gpui_kit::{
-    Entity, Focusable as _, Modifiers, MouseButton, Pixels, Point, TestAppContext,
+    ClipboardItem, Entity, Focusable as _, Modifiers, MouseButton, Pixels, Point, TestAppContext,
     VisualTestContext, point, px, size,
 };
 use std::path::{Path, PathBuf};
 
+/// Opens a workspace whose desktop launches are recorded, never started.
 fn open<'a>(
     cx: &'a mut TestAppContext,
     dir: &Path,
@@ -14,6 +15,7 @@ fn open<'a>(
     cx.update(|cx| {
         file_explorer::init(cx);
         cx.set_global(LiveRefresh(false));
+        LaunchRecorder::install(cx);
     });
     let dir = dir.to_path_buf();
     let (workspace, cx) = cx.add_window_view(|window, cx| Workspace::new(dir, window, cx));
@@ -36,6 +38,13 @@ fn right_click(cx: &mut VisualTestContext, at: Point<Pixels>) {
 
 fn copied(cx: &mut VisualTestContext) -> Option<String> {
     cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+}
+
+fn launches(cx: &mut VisualTestContext) -> Vec<DesktopLaunch> {
+    cx.update(|_, cx| match cx.global::<DesktopLauncher>() {
+        DesktopLauncher::Recording(recorder) => recorder.take(),
+        DesktopLauncher::System => panic!("tests must not install the system launcher"),
+    })
 }
 
 fn selected(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<PathBuf> {
@@ -253,4 +262,32 @@ async fn menus_open_properties_and_copy_then_paste_into_a_folder(cx: &mut TestAp
         "data"
     );
     assert_eq!(std::fs::read_to_string(&notes).unwrap(), "data");
+}
+
+#[gpui_kit::test]
+fn menu_launches_are_recorded_instead_of_started(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let notes = dir.path().join("notes.txt");
+    std::fs::write(&notes, "data").unwrap();
+    let (workspace, cx) = open(cx, dir.path());
+    cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("unchanged".into())));
+
+    let body = cx.debug_bounds("file-list-body").unwrap();
+    let row = cx.debug_bounds("file-row-notes.txt").unwrap();
+    right_click(cx, point(row.center().x, row.bottom() + row.size.height));
+    keys(cx, "down down down down enter");
+    assert!(body.contains(&point(row.center().x, row.bottom() + row.size.height)));
+    assert_eq!(
+        launches(cx),
+        [DesktopLaunch::Terminal(dir.path().to_path_buf())],
+        "Open in terminal is recorded"
+    );
+    assert_eq!(copied(cx).as_deref(), Some("unchanged"));
+
+    right_click(cx, row.center());
+    keys(cx, "down enter");
+    assert_eq!(launches(cx), [DesktopLaunch::Default(notes)]);
+    workspace.read_with(cx, |workspace, cx| {
+        assert_eq!(workspace.active_pane(cx).read(cx).dir(), dir.path());
+    });
 }

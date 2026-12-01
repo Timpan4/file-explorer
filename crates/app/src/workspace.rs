@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const SIDEBAR_WIDTH: f32 = 210.0;
+pub(crate) const SIDEBAR_WIDTH: f32 = 210.0;
 
 struct PanelSlot {
     panel: Entity<Panel>,
@@ -533,15 +533,12 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let split = self.panels.len() > 1;
-        let active = self.active;
         div()
             .id("workspace")
             .key_context(WORKSPACE)
             .flex()
             .relative()
             .size_full()
-            .pb(px(BAR_HEIGHT))
             .bg(theme.background)
             .text_color(theme.foreground)
             .on_action(cx.listener(Self::toggle_split))
@@ -575,6 +572,31 @@ impl Render for Workspace {
                 cx.listener(|this, _: &OpenSearch, window, cx| this.toggle_search(window, cx)),
             )
             .child(self.render_sidebar(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(self.render_content(cx))
+                    .child(self.file_ops.clone()),
+            )
+            .children(self.overlay.as_ref().map(|overlay| overlay.view.clone()))
+    }
+}
+
+impl Workspace {
+    /// The panels and the inspector. The file-operations bar sits below them only
+    /// while it has something to show.
+    fn render_content(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let split = self.panels.len() > 1;
+        let active = self.active;
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
             .children(self.panels.iter().enumerate().map(|(index, slot)| {
                 div()
                     .flex()
@@ -605,15 +627,6 @@ impl Render for Workspace {
                     })
             }))
             .children(self.inspector.clone())
-            .child(
-                div()
-                    .absolute()
-                    .bottom_0()
-                    .left_0()
-                    .right_0()
-                    .child(self.file_ops.clone()),
-            )
-            .children(self.overlay.as_ref().map(|overlay| overlay.view.clone()))
     }
 }
 
@@ -633,7 +646,71 @@ fn place_icon(kind: PlaceKind) -> IconName {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::{Modifiers, TestAppContext, point, size};
+    use file_explorer_core::TransferKind;
+    use gpui_kit::{Modifiers, TestAppContext, VisualTestContext, point, size};
+
+    #[gpui_kit::test]
+    async fn file_operations_bar_takes_space_only_while_it_has_content(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.set_global(crate::pane::LiveRefresh(false));
+        });
+        cx.executor().allow_parking();
+        let root = tempfile::tempdir().expect("temp dir");
+        let source = root.path().join("notes.txt");
+        let destination = root.path().join("destination");
+        std::fs::write(&source, "new").expect("write source");
+        std::fs::create_dir(&destination).expect("create destination");
+        std::fs::write(destination.join("notes.txt"), "old").expect("write existing");
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::new(root.path().to_path_buf(), window, cx));
+        cx.update(|window, _| window.activate_window());
+        let height = px(640.0);
+        cx.simulate_resize(size(px(960.0), height));
+        cx.run_until_parked();
+
+        let filter_bottom = |cx: &mut VisualTestContext| {
+            cx.debug_bounds("filter-input")
+                .expect("filter input")
+                .bottom()
+        };
+        let idle = |cx: &mut VisualTestContext| {
+            assert!(cx.debug_bounds("file-ops-bar").is_none());
+            assert!(filter_bottom(cx) > height - px(BAR_HEIGHT));
+        };
+        let click = |cx: &mut VisualTestContext, selector: &'static str| {
+            let bounds = cx.debug_bounds(selector).expect(selector);
+            cx.simulate_click(bounds.center(), Modifiers::none());
+            cx.run_until_parked();
+        };
+        idle(cx);
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.enqueue(
+                TransferRequest {
+                    id: 0,
+                    kind: TransferKind::Copy,
+                    sources: vec![source],
+                    destination: Some(destination),
+                },
+                cx,
+            )
+        });
+        let queue = cx.update(|_, cx| workspace.read(cx).file_operations().clone());
+        cx.condition(&queue, |queue, _| queue.conflict().is_some())
+            .await;
+        cx.run_until_parked();
+        let bar = cx.debug_bounds("file-ops-bar").expect("bar while busy");
+        assert_eq!(bar.bottom(), height);
+        assert!(filter_bottom(cx) <= bar.top());
+
+        click(cx, "file-ops-skip");
+        cx.condition(&queue, |queue, _| !queue.is_busy()).await;
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("file-ops-outcome").is_some());
+        click(cx, "file-ops-dismiss");
+        idle(cx);
+    }
 
     #[gpui_kit::test]
     fn sidebar_disclosures_keep_recents_available_to_the_active_panel(cx: &mut TestAppContext) {
