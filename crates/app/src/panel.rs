@@ -3,7 +3,7 @@
 //! panel or two side by side.
 
 use crate::actions::*;
-use crate::file_list::{self, ROW_HEIGHT};
+use crate::file_list::{self, Columns, ROW_HEIGHT};
 use crate::pane::{LoadState, Pane, PaneEvent};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::ContextMenuExt as _;
@@ -11,8 +11,8 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, container_query, div,
     prelude::FluentBuilder as _, px,
 };
 use std::path::{Path, PathBuf};
@@ -458,10 +458,7 @@ impl Panel {
         let theme = cx.theme();
         let pane = self.active_pane().read(cx);
         let counts = pane.counts();
-        let mut status = vec![
-            format!("{}/{} folders", counts.visible_folders, counts.folders),
-            format!("{}/{} files", counts.visible_files, counts.files),
-        ];
+        let mut status = Vec::new();
         if counts.selected > 0 {
             status.push(format!("{} selected", counts.selected));
         }
@@ -473,7 +470,6 @@ impl Panel {
             LoadState::Ready { took } => status.push(format!("{} ms", took.as_millis())),
             LoadState::Failed(_) => {}
         }
-        let status: SharedString = status.join("  ·  ").into();
 
         div()
             .flex()
@@ -488,8 +484,8 @@ impl Panel {
             .text_color(theme.muted_foreground)
             .child(
                 div()
-                    .w(px(240.0))
-                    .flex_none()
+                    .flex_basis(px(240.0))
+                    .min_w_0()
                     .on_action(
                         cx.listener(|this, _: &Escape, window, cx| this.clear_filter(window, cx)),
                     )
@@ -507,7 +503,21 @@ impl Panel {
                     .text_color(theme.danger)
                     .when_some(self.error.clone(), |el, error| el.child(error)),
             )
-            .child(div().flex_none().child(status))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .child(Icon::new(IconName::Folder).xsmall())
+                    .child(format!("{}/{}", counts.visible_folders, counts.folders))
+                    .child(div().w_2())
+                    .child(Icon::new(IconName::File).xsmall())
+                    .child(format!("{}/{}", counts.visible_files, counts.files)),
+            )
+            .when(!status.is_empty(), |el| {
+                el.child(div().flex_none().child(status.join("  ·  ")))
+            })
     }
 
     fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -581,28 +591,35 @@ impl Panel {
             .on_action(cx.listener(|this, _: &TrashSelected, _, cx| {
                 this.with_pane(cx, |p, cx| p.trash_selected(cx))
             }))
-            .child(file_list::header(&pane, cx))
-            .child(
+            .child(container_query(move |size, _window, cx| {
+                let columns = Columns::fit(size.width);
                 div()
-                    .id("file-list-body")
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .child(file_list::body(&pane, cx))
-                    .vertical_scrollbar(&scroll)
-                    .context_menu(move |menu, _window, _cx| {
-                        menu.action_context(focus.clone())
-                            .menu("Open", Box::new(OpenSelected))
-                            .menu("Rename", Box::new(Rename))
-                            .menu("Copy path", Box::new(CopyPath))
-                            .menu("Move to trash", Box::new(TrashSelected))
-                            .separator()
-                            .menu("New folder", Box::new(NewFolder))
-                            .menu("New tab", Box::new(NewTab))
-                            .menu("Show hidden files", Box::new(ToggleHidden))
-                            .menu("Refresh", Box::new(Refresh))
-                    }),
-            )
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .child(file_list::header(&pane, columns, cx))
+                    .child(
+                        div()
+                            .id("file-list-body")
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .child(file_list::body(&pane, columns, cx))
+                            .vertical_scrollbar(&scroll)
+                            .context_menu(move |menu, _window, _cx| {
+                                menu.action_context(focus.clone())
+                                    .menu("Open", Box::new(OpenSelected))
+                                    .menu("Rename", Box::new(Rename))
+                                    .menu("Copy path", Box::new(CopyPath))
+                                    .menu("Move to trash", Box::new(TrashSelected))
+                                    .separator()
+                                    .menu("New folder", Box::new(NewFolder))
+                                    .menu("New tab", Box::new(NewTab))
+                                    .menu("Show hidden files", Box::new(ToggleHidden))
+                                    .menu("Refresh", Box::new(Refresh))
+                            }),
+                    )
+            }))
     }
 }
 

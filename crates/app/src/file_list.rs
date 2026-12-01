@@ -6,7 +6,7 @@ use file_explorer_core::{Entry, EntryKind, SortDirection, SortField};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
     AnyElement, App, ClickEvent, Entity, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div,
+    ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, div,
     prelude::FluentBuilder as _, px, uniform_list,
 };
 
@@ -14,8 +14,56 @@ pub const ROW_HEIGHT: f32 = 26.0;
 const MODIFIED_WIDTH: f32 = 140.0;
 const TYPE_WIDTH: f32 = 90.0;
 const SIZE_WIDTH: f32 = 90.0;
+/// Narrowest the name column may get before secondary columns are dropped.
+const NAME_MIN_WIDTH: f32 = 200.0;
+/// Horizontal space a row spends outside its columns: list and row padding, the
+/// row border, and the icon with its gap.
+const ROW_CHROME_WIDTH: f32 = 4.0 * 2.0 + 5.0 * 2.0 + 8.0 * 2.0 + 16.0 + 8.0;
 
-pub fn header(pane: &Entity<Pane>, cx: &App) -> impl IntoElement {
+/// Which secondary columns fit next to the name column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Columns {
+    modified: bool,
+    kind: bool,
+    size: bool,
+}
+
+impl Columns {
+    /// Drops Type, then Size, then Modified until the name keeps `NAME_MIN_WIDTH`.
+    pub fn fit(width: Pixels) -> Self {
+        let mut columns = Self {
+            modified: true,
+            kind: true,
+            size: true,
+        };
+        let name_width = |columns: &Self| {
+            let mut used = ROW_CHROME_WIDTH;
+            if columns.modified {
+                used += MODIFIED_WIDTH;
+            }
+            if columns.kind {
+                used += TYPE_WIDTH;
+            }
+            if columns.size {
+                used += SIZE_WIDTH;
+            }
+            f32::from(width) - used
+        };
+        for drop in [
+            |c: &mut Self| c.kind = false,
+            |c: &mut Self| c.size = false,
+            |c: &mut Self| c.modified = false,
+        ] {
+            if name_width(&columns) >= NAME_MIN_WIDTH {
+                break;
+            }
+            drop(&mut columns);
+        }
+        columns
+    }
+}
+
+pub fn header(pane: &Entity<Pane>, columns: Columns, cx: &App) -> impl IntoElement {
     let sort = pane.read(cx).sort();
     let theme = cx.theme();
     let column = |id: &'static str, label: &'static str, field: SortField| {
@@ -54,16 +102,31 @@ pub fn header(pane: &Entity<Pane>, cx: &App) -> impl IntoElement {
                 .flex_1()
                 .pl(px(30.0)),
         )
-        .child(column("col-modified", "Modified", SortField::Modified).w(px(MODIFIED_WIDTH)))
-        .child(column("col-type", "Type", SortField::Type).w(px(TYPE_WIDTH)))
-        .child(
-            column("col-size", "Size", SortField::Size)
-                .w(px(SIZE_WIDTH))
-                .justify_end(),
-        )
+        .when(columns.modified, |el| {
+            el.child(
+                column("col-modified", "Modified", SortField::Modified)
+                    .flex_none()
+                    .w(px(MODIFIED_WIDTH)),
+            )
+        })
+        .when(columns.kind, |el| {
+            el.child(
+                column("col-type", "Type", SortField::Type)
+                    .flex_none()
+                    .w(px(TYPE_WIDTH)),
+            )
+        })
+        .when(columns.size, |el| {
+            el.child(
+                column("col-size", "Size", SortField::Size)
+                    .flex_none()
+                    .w(px(SIZE_WIDTH))
+                    .justify_end(),
+            )
+        })
 }
 
-pub fn body(pane: &Entity<Pane>, cx: &App) -> AnyElement {
+pub fn body(pane: &Entity<Pane>, columns: Columns, cx: &App) -> AnyElement {
     let state = pane.read(cx);
     if let LoadState::Failed(message) = state.load_state() {
         return empty_message(message.clone(), cx);
@@ -91,6 +154,7 @@ pub fn body(pane: &Entity<Pane>, cx: &App) -> AnyElement {
                     &pane_for_rows,
                     position,
                     entry,
+                    columns,
                     pane.selection().is_selected(entry_index),
                     pane.selection().cursor() == Some(entry_index),
                     cx,
@@ -120,6 +184,7 @@ fn row(
     pane: &Entity<Pane>,
     position: usize,
     entry: &Entry,
+    columns: Columns,
     selected: bool,
     cursor: bool,
     cx: &App,
@@ -198,9 +263,15 @@ fn row(
                 .child(Icon::new(icon).small().text_color(icon_color))
                 .child(div().truncate().child(entry.name.clone())),
         )
-        .child(cell(modified, MODIFIED_WIDTH, theme.muted_foreground))
-        .child(cell(kind, TYPE_WIDTH, theme.muted_foreground))
-        .child(cell(size, SIZE_WIDTH, theme.muted_foreground).justify_end())
+        .when(columns.modified, |el| {
+            el.child(cell(modified, MODIFIED_WIDTH, theme.muted_foreground))
+        })
+        .when(columns.kind, |el| {
+            el.child(cell(kind, TYPE_WIDTH, theme.muted_foreground))
+        })
+        .when(columns.size, |el| {
+            el.child(cell(size, SIZE_WIDTH, theme.muted_foreground).justify_end())
+        })
         .into_any_element()
 }
 
