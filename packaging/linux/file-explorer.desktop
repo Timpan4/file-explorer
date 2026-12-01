@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=File Explorer
+GenericName=File Manager
+Comment=Fast keyboard-first GPUI file explorer for Linux
+Exec=file-explorer %F
+Icon=system-file-manager
+Terminal=false
+Categories=System;FileTools;FileManager;
+MimeType=inode/directory;
+StartupNotify=true
+StartupWMClass=dev.file-explorer

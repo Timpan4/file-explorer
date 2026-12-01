@@ -18,6 +18,7 @@
 //!   --grid           show the active panel as a grid, waiting for thumbnails to load
 //!   --search TEXT    open the recursive folder search and type TEXT into it, waiting
 //!                    for the walk and ranking to settle
+//!   --lock           lock the active tab, as Ctrl+Shift+L does
 
 use file_explorer::Workspace;
 use file_explorer_core::{GridDensity, ViewMode};
@@ -45,11 +46,12 @@ struct Options {
     inspector: bool,
     search: Option<String>,
     grid: bool,
+    lock: bool,
 }
 
 fn parse_options() -> Options {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: screenshot <dir> <out.png> [--size WxH] [--scale F] [--light] [--select N] [--filter TEXT] [--split] [--rename] [--visit DIR]... [--palette] [--query TEXT] [--goto TEXT] [--inspector] [--search TEXT] [--grid]";
+    let usage = "usage: screenshot <dir> <out.png> [--size WxH] [--scale F] [--light] [--select N] [--filter TEXT] [--split] [--rename] [--visit DIR]... [--palette] [--query TEXT] [--goto TEXT] [--inspector] [--search TEXT] [--grid] [--lock]";
     let dir = PathBuf::from(args.next().expect(usage));
     let out = PathBuf::from(args.next().expect(usage));
     let mut options = Options {
@@ -69,6 +71,7 @@ fn parse_options() -> Options {
         inspector: false,
         search: None,
         grid: false,
+        lock: false,
     };
     while let Some(flag) = args.next() {
         let mut value = || args.next().expect(usage);
@@ -92,6 +95,7 @@ fn parse_options() -> Options {
             "--inspector" => options.inspector = true,
             "--search" => options.search = Some(value()),
             "--grid" => options.grid = true,
+            "--lock" => options.lock = true,
             _ => panic!("{usage}"),
         }
     }
@@ -180,6 +184,16 @@ fn main() -> anyhow::Result<()> {
     if options.inspector {
         cx.update_window(window.into(), |_, window, cx| {
             window.dispatch_action(Box::new(file_explorer::actions::ShowInspector), cx);
+        })?;
+        cx.run_until_parked();
+    }
+
+    if options.lock {
+        cx.update_window(window.into(), |_, window, cx| {
+            // Panel actions reach the panel only from its focus path, so focus its list first.
+            let panel = workspace.read(cx).active_panel().clone();
+            panel.update(cx, |panel, cx| panel.focus_list(window, cx));
+            window.dispatch_action(Box::new(file_explorer::actions::ToggleTabLock), cx);
         })?;
         cx.run_until_parked();
     }
