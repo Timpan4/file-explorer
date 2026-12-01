@@ -4,41 +4,54 @@ use std::cmp::Ordering;
 ///
 /// Digit runs compare by numeric value, then by length so `01` and `1` stay distinct
 /// and the order is total. Everything else compares by lower-cased char.
+///
+/// Runs on every sort comparison, so it walks bytes and only decodes chars for
+/// non-ASCII text.
 pub fn natural_cmp(left: &str, right: &str) -> Ordering {
-    let mut left_chars = left.chars().peekable();
-    let mut right_chars = right.chars().peekable();
+    let (left_bytes, right_bytes) = (left.as_bytes(), right.as_bytes());
+    let (mut i, mut j) = (0, 0);
 
     loop {
-        match (left_chars.peek().copied(), right_chars.peek().copied()) {
+        match (left_bytes.get(i).copied(), right_bytes.get(j).copied()) {
             (None, None) => return left.cmp(right),
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
             (Some(l), Some(r)) if l.is_ascii_digit() && r.is_ascii_digit() => {
-                let left_digits = take_digits(&mut left_chars);
-                let right_digits = take_digits(&mut right_chars);
-                let ordering = compare_digit_runs(&left_digits, &right_digits);
+                let (left_start, right_start) = (i, j);
+                i += digit_run_len(&left_bytes[i..]);
+                j += digit_run_len(&right_bytes[j..]);
+                let ordering = compare_digit_runs(&left[left_start..i], &right[right_start..j]);
                 if ordering != Ordering::Equal {
                     return ordering;
                 }
             }
-            (Some(l), Some(r)) => {
+            (Some(l), Some(r)) if l.is_ascii() && r.is_ascii() => {
+                let ordering = l.to_ascii_lowercase().cmp(&r.to_ascii_lowercase());
+                if ordering != Ordering::Equal {
+                    return ordering;
+                }
+                i += 1;
+                j += 1;
+            }
+            (Some(_), Some(_)) => {
+                let l = left[i..].chars().next().unwrap_or_default();
+                let r = right[j..].chars().next().unwrap_or_default();
                 let ordering = l.to_lowercase().cmp(r.to_lowercase());
                 if ordering != Ordering::Equal {
                     return ordering;
                 }
-                left_chars.next();
-                right_chars.next();
+                i += l.len_utf8();
+                j += r.len_utf8();
             }
         }
     }
 }
 
-fn take_digits(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
-    let mut digits = String::new();
-    while let Some(c) = chars.next_if(char::is_ascii_digit) {
-        digits.push(c);
-    }
-    digits
+fn digit_run_len(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count()
 }
 
 fn compare_digit_runs(left: &str, right: &str) -> Ordering {
@@ -70,6 +83,16 @@ mod tests {
     fn ordering_is_total_for_case_variants() {
         assert_ne!(natural_cmp("Readme", "readme"), Ordering::Equal);
         assert_eq!(natural_cmp("a", "a"), Ordering::Equal);
+    }
+
+    #[test]
+    fn non_ascii_names_compare_case_insensitively() {
+        let mut names = vec!["Élan", "zeta", "éclair", "alpha", "Straße2", "straße10"];
+        names.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(
+            names,
+            vec!["alpha", "Straße2", "straße10", "zeta", "éclair", "Élan"]
+        );
     }
 
     #[test]
