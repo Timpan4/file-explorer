@@ -12,13 +12,16 @@ use file_explorer_core::{GridDensity, TransferRequest, ViewMode};
 use gpui_kit::component::input::InputState;
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, Render, SharedString, Styled as _, Subscription,
+    IntoElement, ParentElement as _, Pixels, Rems, Render, SharedString, Styled as _, Subscription,
     Window, div,
 };
 use list::GridState;
 use std::path::PathBuf;
 
-pub const BAR_HEIGHT: f32 = 36.0;
+/// Height of the tab strip, the toolbar, and the dock headers level with them.
+pub const BAR_HEIGHT: f32 = 32.0;
+/// Label size of the tabs, the breadcrumb, and the inspector: 12.5px at a 16px rem.
+pub(crate) const CHROME_TEXT: Rems = Rems(0.78125);
 
 mod bottom_bar;
 mod breadcrumb;
@@ -309,7 +312,7 @@ impl Render for Panel {
             .child(self.render_tabs(window, cx))
             .child(
                 // The opaque content well. The tab strip above it sits on the
-                // window sheet.
+                // window sheet, and the active tab is part of the well.
                 div()
                     .flex()
                     .flex_col()
@@ -339,7 +342,8 @@ mod tests {
     use gpui_kit::{Pixels, px};
 
     /// A 225px panel is what a 960px window leaves each panel with the sidebar, a
-    /// split, and the inspector open.
+    /// split, and the inspector open. The toolbar's buttons beside the breadcrumb
+    /// give way to the folder name there and work once the panel is wide.
     #[gpui_kit::test]
     fn narrow_panel_keeps_the_folder_name_and_the_filter(cx: &mut gpui_kit::TestAppContext) {
         use crate::workspace::SIDEBAR_WIDTH;
@@ -370,6 +374,8 @@ mod tests {
         let label = bounds(cx, "breadcrumb-current");
         assert!(cx.debug_bounds("breadcrumb-overflow").is_none());
         assert!(cx.debug_bounds("toggle-search").is_none());
+        assert!(cx.debug_bounds("toolbar-lock").is_none());
+        assert!(cx.debug_bounds("toolbar-bookmark").is_none());
         assert_eq!(label.left(), breadcrumb.left() + CRUMB_INSET);
         assert_eq!(label.right(), breadcrumb.right() - CRUMB_INSET);
 
@@ -392,6 +398,15 @@ mod tests {
 
         cx.simulate_resize(size(px(1400.0), px(640.0)));
         cx.run_until_parked();
+        let lock = bounds(cx, "toolbar-lock").center();
+        cx.simulate_click(lock, Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| workspace.read(cx).active_pane(cx).read(cx).is_locked()));
+        assert!(cx.debug_bounds("bookmarks-empty").is_some());
+        let bookmark = bounds(cx, "toolbar-bookmark").center();
+        cx.simulate_click(bookmark, Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("bookmarks-empty").is_none());
         let toggle = bounds(cx, "toggle-inspector").center();
         cx.simulate_click(toggle, Modifiers::none());
         cx.run_until_parked();

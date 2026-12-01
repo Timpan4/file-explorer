@@ -5,14 +5,13 @@
 
 use crate::actions::{SEARCH, ToggleSearchHidden, ToggleSearchIgnored};
 use crate::glass::Glass;
-use crate::overlay::{self, OverlayEvent};
+use crate::overlay::{self, OverlayEvent, ROW_HEIGHT, VISIBLE_ROWS};
 use file_explorer_core::{SearchCandidate, SearchHit, display_path, rank_hits};
 use file_explorer_fs::{CancelFlag, FsError, SearchOptions, SearchStats, walk_search};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{
-    Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, OutdentInline,
+    Escape, IndentInline, InputEvent, InputState, MoveDown, MoveUp, OutdentInline,
 };
-use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, h_flex,
 };
@@ -25,10 +24,6 @@ use gpui_kit::{
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-
-/// Row metrics shared with the GoTo bar.
-const ROW_HEIGHT: f32 = 28.0;
-const VISIBLE_ROWS: usize = 10;
 
 pub enum SearchEvent {
     /// Close the search and show `path` selected in its folder.
@@ -399,7 +394,7 @@ impl Search {
                         .items_center()
                         .h(px(ROW_HEIGHT))
                         .px_2()
-                        .text_sm()
+                        .text_size(overlay::ROW_TEXT)
                         .truncate()
                         .text_color(if failed {
                             theme.danger
@@ -431,32 +426,22 @@ impl Search {
 
     fn render_row(&self, index: usize, hit: &SearchHit, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let glass = Glass::of(cx);
         let highlighted = self.highlight == Some(index);
         let candidate = &hit.candidate;
+        // Quieter than the name, on either fill.
+        let quiet = if highlighted {
+            overlay::active_row(cx).text.opacity(0.8)
+        } else {
+            theme.muted_foreground
+        };
         let (icon, icon_color) = if candidate.is_dir {
             (IconName::Folder, theme.warning)
         } else {
-            (IconName::File, theme.muted_foreground)
+            (IconName::File, quiet)
         };
-        div()
-            .id(ElementId::from(Arc::<Path>::from(
-                candidate.raw_path.as_path(),
-            )))
-            .flex()
-            .items_center()
-            .gap_2()
-            .w_full()
-            .h(px(ROW_HEIGHT))
-            .px_2()
-            .rounded(theme.radius)
-            .text_sm()
-            .cursor_pointer()
-            .when(highlighted, |el| {
-                el.bg(theme.accent).text_color(theme.accent_foreground)
-            })
-            .when(!highlighted, |el| el.hover(|style| style.bg(glass.hover)))
-            .child(Icon::new(icon).small().text_color(icon_color))
+        let id = ElementId::from(Arc::<Path>::from(candidate.raw_path.as_path()));
+        overlay::row(id, highlighted, cx)
+            .child(Icon::new(icon).small().flex_none().text_color(icon_color))
             .child(
                 div()
                     .flex_none()
@@ -470,7 +455,7 @@ impl Search {
                     .min_w_0()
                     .truncate()
                     .text_xs()
-                    .when(!highlighted, |el| el.text_color(theme.muted_foreground))
+                    .text_color(quiet)
                     .child(candidate.parent_rel.clone()),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -533,12 +518,6 @@ impl Render for Search {
         let root = display_path(&self.root, &self.home);
         let theme = cx.theme();
         let glass = Glass::of(cx);
-        let hint = |key: &'static str, label: &'static str| {
-            h_flex()
-                .gap_1()
-                .child(Kbd::label(key).outline())
-                .child(label)
-        };
         overlay::frame(
             "search",
             overlay::panel(cx)
@@ -563,21 +542,7 @@ impl Render for Search {
                     cx.listener(|this, _: &ToggleSearchHidden, _, cx| this.toggle_hidden(cx)),
                 )
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| this.dismiss(cx)))
-                .child(
-                    div()
-                        .flex_none()
-                        .px_3()
-                        .border_b_1()
-                        .border_color(glass.hairline)
-                        .child(
-                            Input::new(&self.input)
-                                .prefix(
-                                    Icon::new(IconName::Search).text_color(theme.muted_foreground),
-                                )
-                                .appearance(false)
-                                .p_0(),
-                        ),
-                )
+                .child(overlay::query(&self.input, IconName::Search, cx))
                 .child(
                     h_flex()
                         .flex_none()
@@ -600,18 +565,10 @@ impl Render for Search {
                 )
                 .child(list)
                 .child(
-                    h_flex()
-                        .flex_none()
-                        .gap_3()
-                        .px_3()
-                        .py_1p5()
-                        .border_t_1()
-                        .border_color(glass.hairline)
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(hint("↑↓", "navigate"))
-                        .child(hint("Enter", "reveal"))
-                        .child(hint("Esc", "close"))
+                    overlay::footer(cx)
+                        .child(overlay::hint("↑↓", "Navigate", cx))
+                        .child(overlay::hint("Enter", "Reveal", cx))
+                        .child(overlay::hint("Esc", "Close", cx))
                         .child(
                             div()
                                 .flex_1()

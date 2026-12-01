@@ -9,8 +9,9 @@ use crate::actions::ToggleInspector;
 use crate::format;
 use crate::glass::Glass;
 use crate::motion::{self, Enter, Speed};
+use crate::overlay::ROW_TEXT;
 use crate::pane::Pane;
-use crate::panel::BAR_HEIGHT;
+use crate::panel::{BAR_HEIGHT, CHROME_TEXT};
 use file_explorer_core::EntryKind;
 use file_explorer_fs::{
     CancelFlag, FileInspection, FsError, InspectKind, InspectLimits, PreviewContent, inspect,
@@ -19,7 +20,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _};
 use gpui_kit::{
-    Action as _, AnyElement, AppContext as _, Context, Div, Entity, EntityId,
+    Action as _, AnyElement, AppContext as _, Context, Div, Entity, EntityId, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, RenderImage, SharedString,
     Styled as _, Subscription, Task, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
@@ -355,9 +356,9 @@ impl Inspector {
             .flex()
             .flex_col()
             .flex_none()
-            .gap_1()
+            .gap_0p5()
             .px_3()
-            .py_2()
+            .py_1p5()
             .border_b_1()
             .border_color(Glass::of(cx).hairline)
             .child(
@@ -371,7 +372,8 @@ impl Inspector {
                             .flex_auto()
                             .min_w_0()
                             .truncate()
-                            .text_sm()
+                            .text_size(ROW_TEXT)
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
                             .child(name),
                     )
@@ -383,7 +385,9 @@ impl Inspector {
                                 .truncate()
                                 .px_1p5()
                                 .rounded(px(4.0))
-                                .bg(theme.secondary)
+                                .bg(Glass::of(cx).raised)
+                                .border_1()
+                                .border_color(Glass::of(cx).edge)
                                 .text_xs()
                                 .text_color(theme.muted_foreground),
                         )
@@ -484,7 +488,7 @@ impl Inspector {
                 .gap_0p5()
                 .border_t_1()
                 .border_color(Glass::of(cx).hairline)
-                .text_xs()
+                .text_size(CHROME_TEXT)
                 .children(rows.into_iter().map(|(label, value)| {
                     div()
                         .flex()
@@ -492,7 +496,7 @@ impl Inspector {
                         .child(
                             div()
                                 .flex_none()
-                                .w(px(76.0))
+                                .w(px(80.0))
                                 .text_color(theme.muted_foreground)
                                 .child(label),
                         )
@@ -530,14 +534,14 @@ impl Render for Inspector {
             .pr_1()
             .border_b_1()
             .border_color(glass.hairline)
-            .text_sm()
+            .text_size(CHROME_TEXT)
             .text_color(theme.muted_foreground)
             .child("Inspector")
             .child(
                 Button::new("inspector-close")
                     .debug_selector(|| "inspector-close".into())
                     .ghost()
-                    .small()
+                    .xsmall()
                     .icon(IconName::Close)
                     .accessibility_label("Hide inspector")
                     .tooltip("Hide inspector")
@@ -612,7 +616,7 @@ fn status_message(
         .items_center()
         .justify_center()
         .px_3()
-        .text_sm()
+        .text_size(CHROME_TEXT)
         .text_center()
         .text_color(cx.theme().muted_foreground)
         .child(message.into())
