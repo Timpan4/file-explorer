@@ -3,7 +3,7 @@
 use file_explorer::Workspace;
 use file_explorer::pane::Pane;
 use gpui_kit::base::Root;
-use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+use gpui_kit::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext};
 use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
@@ -239,6 +239,19 @@ fn the_ignored_toggle_searches_build_and_dependency_folders(cx: &mut TestAppCont
     cx.simulate_keystrokes("alt-i");
     cx.run_until_parked();
     assert_eq!(results(&workspace, cx), [root.join("src/lib.rs")]);
+
+    // Clicking the chip toggles it too, and focus stays in the search.
+    let chip = cx.debug_bounds("search-ignored").expect("Ignored chip");
+    cx.simulate_click(chip.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| workspace.read(cx).overlay_open()));
+    assert_eq!(results(&workspace, cx).len(), 3);
+    cx.simulate_input(".rlib");
+    cx.run_until_parked();
+    assert_eq!(
+        results(&workspace, cx),
+        [root.join("target/debug/lib.rlib")]
+    );
 }
 
 #[cfg(unix)]

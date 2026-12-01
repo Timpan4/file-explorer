@@ -134,9 +134,13 @@ impl Search {
         match event {
             InputEvent::Change => {
                 self.highlight_moved = false;
+                // Enter applied to the query it was pressed on, not a later one.
+                self.confirm_when_ranked = false;
                 self.rerank(cx);
             }
-            InputEvent::PressEnter { .. } => self.confirm(cx),
+            InputEvent::PressEnter { .. } => {
+                self.confirm(cx);
+            }
             _ => {}
         }
     }
@@ -265,8 +269,8 @@ impl Search {
         let current = query == self.query(cx);
         if current {
             self.set_hits(hits, query);
-            if std::mem::take(&mut self.confirm_when_ranked) {
-                self.confirm(cx);
+            // A reveal closes the search, so nothing after it matters.
+            if std::mem::take(&mut self.confirm_when_ranked) && self.confirm(cx) {
                 return;
             }
         }
@@ -321,19 +325,22 @@ impl Search {
         cx.notify();
     }
 
-    fn confirm(&mut self, cx: &mut Context<Self>) {
+    /// Reveals the highlighted hit. Returns whether a reveal was sent.
+    fn confirm(&mut self, cx: &mut Context<Self>) -> bool {
         // The rows on screen belong to an earlier query until its rank lands.
         if self.ranked_query != self.query(cx) {
             self.confirm_when_ranked = true;
-            return;
+            return false;
         }
-        if let Some(hit) = self.highlighted() {
-            let event = SearchEvent::Reveal {
-                path: hit.candidate.raw_path.clone(),
-                is_dir: hit.candidate.is_dir,
-            };
-            cx.emit(event);
-        }
+        let Some(hit) = self.highlighted() else {
+            return false;
+        };
+        let event = SearchEvent::Reveal {
+            path: hit.candidate.raw_path.clone(),
+            is_dir: hit.candidate.is_dir,
+        };
+        cx.emit(event);
+        true
     }
 
     fn toggle_ignored(&mut self, cx: &mut Context<Self>) {
@@ -663,5 +670,100 @@ mod tests {
             assert_eq!(search.hit_paths(), [root.join("fresh.txt")]);
             assert!(matches!(search.walk, super::Walk::Done { .. }));
         });
+    }
+
+    fn open_on<'a>(
+        files: &[&str],
+        cx: &'a mut TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        PathBuf,
+        gpui_kit::Entity<Search>,
+        &'a mut gpui_kit::VisualTestContext,
+    ) {
+        cx.update(crate::init);
+        let dir = tempfile::Builder::new()
+            .prefix("search")
+            .tempdir()
+            .expect("temp dir");
+        for file in files {
+            std::fs::write(dir.path().join(file), "x").expect("write file");
+        }
+        let root = dir.path().to_path_buf();
+        let start = root.clone();
+        let (search, cx) =
+            cx.add_window_view(|window, cx| Search::new(start, PathBuf::from("/"), window, cx));
+        cx.run_until_parked();
+        (dir, root, search, cx)
+    }
+
+    fn highlighted(
+        search: &gpui_kit::Entity<Search>,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> PathBuf {
+        search.read_with(cx, |search, _| {
+            search
+                .highlighted()
+                .expect("a hit is highlighted")
+                .candidate
+                .raw_path
+                .clone()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn a_moved_highlight_stays_on_its_entry_as_results_arrive(cx: &mut TestAppContext) {
+        let (_dir, root, search, cx) = open_on(&["b.txt", "c.txt"], cx);
+        let add = |name: &str,
+                   search: &gpui_kit::Entity<Search>,
+                   cx: &mut gpui_kit::VisualTestContext| {
+            let batch = vec![candidate(&root, name)];
+            search.update(cx, |search, cx| {
+                search.add_batch(search.generation, batch, cx)
+            });
+            cx.run_until_parked();
+        };
+
+        // Untouched, the highlight follows the best match.
+        add("a.txt", &search, cx);
+        assert_eq!(highlighted(&search, cx), root.join("a.txt"));
+
+        search.update(cx, |search, cx| search.move_highlight(1, cx));
+        assert_eq!(highlighted(&search, cx), root.join("b.txt"));
+        add("0.txt", &search, cx);
+        assert_eq!(highlighted(&search, cx), root.join("b.txt"));
+    }
+
+    #[gpui_kit::test]
+    fn enter_on_a_query_with_no_hits_leaves_later_results_showing(cx: &mut TestAppContext) {
+        let (_dir, root, search, cx) = open_on(&["x.txt"], cx);
+        let revealed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let _subscription = cx.update(|_, cx| {
+            let revealed = revealed.clone();
+            cx.subscribe(&search, move |_, _: &super::SearchEvent, _| {
+                revealed.set(true)
+            })
+        });
+
+        // Enter before "zz" is ranked waits for that rank, which finds nothing.
+        // A batch that arrived meanwhile must still be ranked and shown.
+        cx.update(|window, cx| {
+            search.update(cx, |search, cx| {
+                search
+                    .input
+                    .update(cx, |input, cx| input.set_value("zz", window, cx));
+                search.rerank(cx);
+                assert!(!search.confirm(cx));
+                let generation = search.generation;
+                search.add_batch(generation, vec![candidate(&root, "zz.txt")], cx);
+            })
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            search.read_with(cx, |search, _| search.hit_paths()),
+            [root.join("zz.txt")]
+        );
+        assert!(!revealed.get(), "Enter applied to the empty result only");
     }
 }
