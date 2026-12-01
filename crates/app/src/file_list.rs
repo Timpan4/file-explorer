@@ -5,7 +5,7 @@ use crate::pane::{LoadState, Pane};
 use file_explorer_core::{Entry, EntryKind, SortDirection, SortField};
 use file_explorer_fs::icons::{IconCatalog, IconNames};
 use gpui_kit::component::input::{Escape, Input};
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Theme};
 use gpui_kit::{
     AnyElement, App, Asset, ClickEvent, ElementId, Entity, ImageCacheError, ImgResourceLoader,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels, SharedString,
@@ -223,7 +223,7 @@ fn row(
         .text_sm()
         .border_1()
         .border_color(gpui_kit::transparent_black())
-        .when(selected, |el| el.bg(theme.blue.opacity(0.35)))
+        .when(selected, |el| el.bg(selection_fill(theme)))
         .when(!selected, |el| el.hover(|style| style.bg(theme.list_hover)))
         .when(cursor, |el| el.border_color(theme.blue))
         .when(entry.hidden, |el| el.opacity(0.6))
@@ -340,11 +340,29 @@ fn row_icon(pane: &Entity<Pane>, index: u32, entry: &Entry, cx: &App) -> impl In
 }
 
 /// The entry name, or the inline rename editor while that entry is being renamed.
+/// Symlinks carry a small link mark after the name, inside the name column, so the
+/// other columns keep their alignment.
 fn name_cell(pane: &Entity<Pane>, entry: &Entry, cx: &App) -> AnyElement {
     let Some(input) = pane.read(cx).rename_input(&entry.raw_name) else {
+        let link = matches!(
+            entry.kind,
+            EntryKind::Symlink | EntryKind::SymlinkToDirectory
+        );
         return div()
-            .truncate()
-            .child(entry.name.clone())
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap_1()
+            .child(div().min_w_0().truncate().child(entry.name.clone()))
+            .when(link, |el| {
+                el.child(
+                    Icon::new(IconName::ExternalLink)
+                        .xsmall()
+                        .flex_none()
+                        .text_color(cx.theme().muted_foreground),
+                )
+            })
             .into_any_element();
     };
     let pane = pane.clone();
@@ -370,4 +388,12 @@ fn cell(text: String, width: f32, color: gpui_kit::Hsla) -> gpui_kit::Div {
         .text_color(color)
         .truncate()
         .child(text)
+}
+
+/// Selected rows tint with the accent blue. Folder icons are blue too, so light mode
+/// keeps the tint faint enough that they stay distinct; dark backgrounds take more.
+fn selection_fill(theme: &Theme) -> gpui_kit::Hsla {
+    theme
+        .blue
+        .opacity(if theme.is_dark() { 0.35 } else { 0.18 })
 }
