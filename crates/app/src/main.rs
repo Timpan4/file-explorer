@@ -2,9 +2,11 @@ use file_explorer::Workspace;
 use file_explorer::glass::Backdrop;
 use file_explorer::persistence::{AppLocations, StartupState};
 use file_explorer_fs::state_store::Locations;
+use gpui_kit::base::Root;
 use gpui_kit::component::Theme;
 use gpui_kit::{
-    App, AppContext as _, Bounds, WindowBackgroundAppearance, WindowBounds, WindowOptions, px, size,
+    App, AppContext as _, Bounds, Styled as _, WindowBackgroundAppearance, WindowBounds,
+    WindowOptions, px, size, transparent_black,
 };
 use std::path::PathBuf;
 
@@ -42,7 +44,7 @@ fn open_window(startup: StartupState, cx: &mut App) {
         window_background: WindowBackgroundAppearance::Blurred,
         ..Default::default()
     };
-    gpui_kit::open_window(options, cx, |window, cx| {
+    cx.open_window(options, |window, cx| {
         window.set_window_title("Files");
         // Wayland reports appearance per window, so sync from the window and
         // keep following it when the system switches light/dark.
@@ -50,7 +52,11 @@ fn open_window(startup: StartupState, cx: &mut App) {
         window
             .observe_window_appearance(|window, cx| Theme::sync_system_appearance(Some(window), cx))
             .detach();
-        cx.new(|cx| Workspace::with_startup(startup, window, cx))
+        let workspace = cx.new(|cx| Workspace::with_startup(startup, window, cx));
+        // The component layer fills the root with the theme's opaque background,
+        // which would cover the backdrop the sheet and the content well let
+        // through. `gpui_kit::open_window` offers no way to clear that fill.
+        cx.new(|cx| Root::new(workspace, window, cx).bg(transparent_black()))
     })
     .expect("failed to open the main window");
 }

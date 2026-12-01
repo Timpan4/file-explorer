@@ -31,7 +31,7 @@ Before implementation changes, skim the [docs index](docs/README.md) and the ADR
 
 - Keyboard first: every action reachable from the keyboard; arrow keys work with no focused row.
 - Do not auto-select the first row on load.
-- Compact, quiet, dense. Surfaces follow the five layers in [DESIGN.md](DESIGN.md): one frosted window sheet, opaque content, lit edges on raised and floating surfaces. Chrome fills and lines come from `Glass::of(cx)`. No in-window blur, gradients, or decorative cards.
+- Compact, quiet, dense. Surfaces follow the five layers in [DESIGN.md](DESIGN.md): a frosted window sheet, a faintly frosted content well, lit opaque edges on raised and floating surfaces. Chrome fills and lines come from `Glass::of(cx)`. No in-window blur, gradients, or decorative cards.
 - Motion is short and purposeful, built with the `motion` helpers from theme motion tokens. Exits, hover, and selection are instant.
 - Follow the system light/dark appearance.
 - Transient states (loading, errors) render in stable slots without layout shift.

@@ -311,8 +311,8 @@ impl Render for Panel {
             .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.zoom(None, cx)))
             .child(self.render_tabs(window, cx))
             .child(
-                // The opaque content well. The tab strip above it sits on the
-                // window sheet, and the active tab is part of the well.
+                // The content well. The tab strip above it sits on the window
+                // sheet, and the active tab is part of the well.
                 div()
                     .flex()
                     .flex_col()

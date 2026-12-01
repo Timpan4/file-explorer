@@ -42,7 +42,7 @@ Rules:
 - Use compact rows.
 - Make the active row obvious but quiet.
 - Prefer collapsible groups over extra nesting.
-- The sidebar paints no fill of its own. It sits on the window sheet, and its active row is a raised pill.
+- The sidebar sits on the window sheet, which it paints behind itself, and its active row is a raised pill.
 - Do not use cards, oversized surfaces, or website-style navigation.
 
 ## Address bar and filter
@@ -68,7 +68,7 @@ Rules:
 - Metadata is visually quieter than filenames.
 - Folders group first in both sort directions.
 - Click a column header to sort. The active column shows its direction.
-- Selected rows use a soft accent tint. The cursor row has an accent border.
+- Selected rows use a soft accent tint, and adjacent selected rows join into one block. The cursor row has an accent bar on its left edge.
 - Hidden entries are dimmed.
 - Rows are compact but readable.
 - Avoid default striping unless it proves useful.
@@ -93,14 +93,15 @@ Both themes need deliberate palettes. Do not design dark mode first and invert i
 The window is built from five layers, back to front:
 
 1. Backdrop. The desktop behind the window. The compositor blurs it where it supports that.
-2. Sheet. One fill behind the sidebar, the tab strips, and the inspector dock. It is the only translucent surface, and only in a window that was opened translucent.
-3. Content. The opaque well that holds the toolbar, the file list or grid, and the bottom bar.
-4. Raised. Opaque pills and cards: the active tab, the active sidebar row, the active view toggle, thumbnail cards. Each has a lit top edge, a hairline ring, and a short shadow.
+2. Sheet. One fill behind the sidebar, the tab strips, and the inspector dock. In a window that was opened translucent it is the clearest glass.
+3. Content. The well that holds the toolbar, the file list or grid, and the bottom bar. In a translucent window it lets the desktop through faintly, so text on it keeps its contrast. The active tab is part of the well: it takes the well's fill and runs into the toolbar below it.
+4. Raised. Opaque pills and cards: the active sidebar row, the active view toggle, thumbnail cards. Each has a lit top edge, a hairline ring, and a short shadow.
 5. Floating. Opaque surfaces over content: the command palette, GoTo, search, the file-operation issue list, banners. Each has a hairline ring and a deeper shadow.
 
 Rules:
 
-- Only the sheet lets the desktop through. File names, metadata, and previews sit on an opaque layer.
+- Only the sheet and the content well let the desktop through, and only in a window that was opened translucent. Raised and floating surfaces stay opaque.
+- A translucent fill shows whatever is painted under it. Paint the sheet only where no content well covers it, and leave the window root unfilled.
 - GPUI cannot blur what is inside the window. Depth comes from lit edges, hairlines, and shadows, not from one surface blurring another.
 - The sheet must stay readable with no blur at all. X11 and some Wayland compositors give plain transparency.
 - Tests and offscreen screenshots render every layer solid by default. The screenshot example's `--glass` flag renders the translucent sheet over a stand-in desktop.
