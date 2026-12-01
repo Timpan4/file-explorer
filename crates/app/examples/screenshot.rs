@@ -15,10 +15,14 @@
 //!   --query TEXT     type TEXT into the command palette
 //!   --goto TEXT      open the GoTo bar with TEXT typed ("" shows recent folders)
 //!   --inspector      show the inspector dock for the cursor row
+//!   --search TEXT    open the recursive folder search and type TEXT into it, waiting
+//!                    for the walk and ranking to settle
 
 use file_explorer::Workspace;
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{AppContext as _, HeadlessAppContext, base::Root, px, size};
+use gpui_kit::{
+    App, AppContext as _, HeadlessAppContext, Keystroke, Modifiers, Window, base::Root, px, size,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -37,11 +41,12 @@ struct Options {
     palette: Option<String>,
     goto: Option<String>,
     inspector: bool,
+    search: Option<String>,
 }
 
 fn parse_options() -> Options {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: screenshot <dir> <out.png> [--size WxH] [--scale F] [--light] [--select N] [--filter TEXT] [--split] [--rename] [--visit DIR]... [--palette] [--query TEXT] [--goto TEXT] [--inspector]";
+    let usage = "usage: screenshot <dir> <out.png> [--size WxH] [--scale F] [--light] [--select N] [--filter TEXT] [--split] [--rename] [--visit DIR]... [--palette] [--query TEXT] [--goto TEXT] [--inspector] [--search TEXT]";
     let dir = PathBuf::from(args.next().expect(usage));
     let out = PathBuf::from(args.next().expect(usage));
     let mut options = Options {
@@ -59,6 +64,7 @@ fn parse_options() -> Options {
         palette: None,
         goto: None,
         inspector: false,
+        search: None,
     };
     while let Some(flag) = args.next() {
         let mut value = || args.next().expect(usage);
@@ -80,10 +86,27 @@ fn parse_options() -> Options {
             "--query" => options.palette = Some(value()),
             "--goto" => options.goto = Some(value()),
             "--inspector" => options.inspector = true,
+            "--search" => options.search = Some(value()),
             _ => panic!("{usage}"),
         }
     }
     options
+}
+
+/// Types `text` the way the keyboard does: one key press per character, carrying
+/// the character as its text.
+fn type_text(window: &mut Window, text: &str, cx: &mut App) {
+    for ch in text.chars() {
+        let key = ch.to_string();
+        window.dispatch_keystroke(
+            Keystroke {
+                modifiers: Modifiers::default(),
+                key: key.clone(),
+                key_char: Some(key),
+            },
+            cx,
+        );
+    }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -163,6 +186,21 @@ fn main() -> anyhow::Result<()> {
                 pane.start_rename(window, cx);
             });
         })?;
+        cx.run_until_parked();
+    }
+
+    if let Some(query) = &options.search {
+        cx.update_window(window.into(), |_, window, cx| {
+            // Key input reaches the search field only in an active window.
+            window.activate_window();
+            window.dispatch_action(Box::new(file_explorer::actions::OpenSearch), cx);
+        })?;
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            type_text(window, query, cx);
+        })?;
+        // The walk and the ranks it starts are background tasks; the test
+        // dispatcher runs them, and everything they start, before parking.
         cx.run_until_parked();
     }
 
