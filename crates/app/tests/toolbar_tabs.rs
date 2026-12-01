@@ -1,6 +1,7 @@
 //! Toolbar history menu and tab strip commands: multi-step history jumps, tab lock,
 //! middle-click close, duplicate, and close other tabs.
 
+use file_explorer::actions::CloseOtherTabs;
 use file_explorer::{Workspace, pane::LiveRefresh, pane::Pane};
 use gpui_kit::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px, size};
 use std::path::{Path, PathBuf};
@@ -83,10 +84,9 @@ fn history_menu_jumps_several_folders_and_keeps_the_rest(cx: &mut TestAppContext
     }
     let (workspace, cx) = open(cx, root.path());
 
-    // With no history, the menu has nothing to offer and stays closed.
+    // With no history, the button is disabled: no menu opens and takes focus.
     press(cx, "history-menu", MouseButton::Left);
-    keys(cx, "down");
-    assert_eq!(history(&workspace, cx).0, root.path());
+    assert_list_focused(&workspace, cx);
 
     for dir in [&a, &b, &c] {
         cx.update(|window, cx| {
@@ -206,4 +206,13 @@ fn close_other_tabs_keeps_locked_tabs_open(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("tab-close-1").is_some());
     keys(cx, "ctrl-tab");
     assert_eq!(active_pane(&workspace, cx), kept);
+
+    // The palette command acts on the active tab and still spares locked tabs.
+    keys(cx, "ctrl-t ctrl-t");
+    let newest = active_pane(&workspace, cx);
+    cx.dispatch_action(CloseOtherTabs);
+    cx.run_until_parked();
+    assert_eq!(tabs(&workspace, cx), (2, 1));
+    assert_eq!(active_pane(&workspace, cx), newest);
+    assert!(cx.debug_bounds("tab-lock-0").is_some());
 }

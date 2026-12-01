@@ -7,7 +7,7 @@ use super::breadcrumb::{
 };
 use super::{BAR_HEIGHT, Panel};
 use crate::actions::*;
-use file_explorer_core::display_path;
+use file_explorer_core::{History, display_path};
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
@@ -15,8 +15,8 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
-    Context, Div, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
-    Stateful, StatefulInteractiveElement as _, Styled as _, Window, container_query, div,
+    AnyElement, Context, Div, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    Pixels, Stateful, StatefulInteractiveElement as _, Styled as _, Window, container_query, div,
     prelude::FluentBuilder as _, px,
 };
 use std::path::{Path, PathBuf};
@@ -206,32 +206,38 @@ enum Hop {
     Forward(usize),
 }
 
+/// History menu rows, top to bottom: forward folders (furthest first), the current
+/// folder (`None`), then back folders (nearest first).
+fn history_rows(history: &History) -> Vec<(String, Option<Hop>)> {
+    let home = file_explorer_fs::home_dir();
+    let label = |path: &Path| display_path(path, &home);
+    let forward = history.forward_entries();
+    let back = history.back_entries();
+    forward
+        .iter()
+        .enumerate()
+        .map(|(index, path)| (label(path), Some(Hop::Forward(forward.len() - index))))
+        .chain([(label(history.current()), None)])
+        .chain(
+            back.iter()
+                .rev()
+                .enumerate()
+                .map(|(index, path)| (label(path), Some(Hop::Back(index + 1)))),
+        )
+        .collect()
+}
+
 impl Panel {
-    /// A caret beside Back/Forward listing the tab's history: forward folders
-    /// (furthest first), the current folder checked, then back folders (nearest
-    /// first). Picking one jumps there in a single navigation.
-    fn history_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let pane_entity = self.active_pane().downgrade();
-        let history = self.active_pane().read(cx).history();
-        let home = file_explorer_fs::home_dir();
-        let label = |path: &Path| display_path(path, &home);
-        let forward = history.forward_entries();
-        let back = history.back_entries();
-        let rows: Vec<(String, Option<Hop>)> = forward
-            .iter()
-            .enumerate()
-            .map(|(index, path)| (label(path), Some(Hop::Forward(forward.len() - index))))
-            .chain([(label(history.current()), None)])
-            .chain(
-                back.iter()
-                    .rev()
-                    .enumerate()
-                    .map(|(index, path)| (label(path), Some(Hop::Back(index + 1)))),
-            )
-            .collect();
-        let enabled = rows.len() > 1;
-        let panel = cx.weak_entity();
-        Button::new("history-menu")
+    /// A caret beside Back/Forward that lists the tab's history; picking a folder
+    /// jumps there in a single navigation. Disabled, with no menu, while the tab
+    /// has nowhere to go back or forward to.
+    fn history_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let pane = self.active_pane();
+        let enabled = {
+            let pane = pane.read(cx);
+            pane.can_go_back() || pane.can_go_forward()
+        };
+        let button = Button::new("history-menu")
             .debug_selector(|| "history-menu".into())
             .ghost()
             .xsmall()
@@ -239,15 +245,24 @@ impl Panel {
             .icon(IconName::ChevronDown)
             .accessibility_label("Recent folders in this tab")
             .tooltip("Recent folders")
-            .disabled(!enabled)
-            .dropdown_menu(move |menu, _, _| {
-                rows.iter()
+            .disabled(!enabled);
+        if !enabled {
+            return button.into_any_element();
+        }
+        let (panel, pane) = (cx.weak_entity(), pane.downgrade());
+        button
+            .dropdown_menu(move |menu, _, cx| {
+                let Some(entity) = pane.upgrade() else {
+                    return menu;
+                };
+                let rows = history_rows(entity.read(cx).history());
+                rows.into_iter()
                     .fold(menu.scrollable(true), |menu, (label, hop)| {
-                        let item = PopupMenuItem::new(label.clone());
-                        let Some(hop) = *hop else {
+                        let item = PopupMenuItem::new(label);
+                        let Some(hop) = hop else {
                             return menu.item(item.checked(true));
                         };
-                        let (panel, pane) = (panel.clone(), pane_entity.clone());
+                        let (panel, pane) = (panel.clone(), pane.clone());
                         menu.item(item.on_click(move |_, window, cx| {
                             pane.update(cx, |pane, cx| match hop {
                                 Hop::Back(steps) => pane.jump_history_back(steps, cx),
@@ -261,6 +276,7 @@ impl Panel {
                     })
                     .accessibility_label("Recent folders")
             })
+            .into_any_element()
     }
 }
 

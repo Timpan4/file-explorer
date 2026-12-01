@@ -2,7 +2,7 @@
 //! close, cycle.
 
 use super::{BAR_HEIGHT, Panel, PanelEvent, Tab};
-use crate::actions::{CloseTab, DuplicateTab, ToggleTabLock};
+use crate::actions::{CloseOtherTabs, CloseTab, DuplicateTab, ToggleTabLock};
 use crate::pane::Pane;
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -85,6 +85,15 @@ impl Panel {
         cx: &mut Context<Self>,
     ) {
         self.duplicate_tab_by_id(self.active_pane().entity_id(), window, cx);
+    }
+
+    pub(super) fn close_other_tabs_action(
+        &mut self,
+        _: &CloseOtherTabs,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_other_tabs(self.active_pane().entity_id(), window, cx);
     }
 
     fn tab_index(&self, id: EntityId) -> Option<usize> {

@@ -199,6 +199,7 @@ impl Render for Panel {
             .on_action(cx.listener(Self::close_tab))
             .on_action(cx.listener(Self::toggle_tab_lock))
             .on_action(cx.listener(Self::duplicate_tab))
+            .on_action(cx.listener(Self::close_other_tabs_action))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle_tab(1, window, cx)))
             .on_action(
                 cx.listener(|this, _: &PreviousTab, window, cx| this.cycle_tab(-1, window, cx)),
