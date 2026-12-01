@@ -12,7 +12,7 @@ fn main() {
         .and_then(|path| path.canonicalize().ok());
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             file_explorer::init(cx);
             cx.set_global(file_explorer::DesktopLauncher::System);
