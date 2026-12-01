@@ -516,22 +516,18 @@ impl Panel {
             .child(div().flex_1().min_w_0().h_full().child(container_query(
                 move |size, window, cx| {
                     let widths = crumb_widths(&segments, window);
-                    let last = widths.len() - 1;
-                    // The toggles show only while the current folder keeps its full label.
-                    let current = widths[last]
-                        + if last > 0 {
-                            CRUMB_MENU + CRUMB_CHEVRON
-                        } else {
-                            px(0.0)
-                        };
+                    let full = size.width - CRUMB_INSET * 2.0;
                     let toggles_width = (TOOL_BUTTON + TOOL_GAP) * 2.0;
-                    let show_toggles = size.width - toggles_width >= current + CRUMB_INSET * 2.0;
+                    // The toggles show only when the breadcrumb keeps every segment, at
+                    // full width, that it would show without them.
+                    let narrowed = full - toggles_width;
+                    let show_toggles = breadcrumb_start(&widths, narrowed)
+                        == breadcrumb_start(&widths, full)
+                        && breadcrumb_fits(&widths, narrowed);
                     let location = match address {
                         Some(address) => address,
                         None => {
-                            let width = size.width
-                                - CRUMB_INSET * 2.0
-                                - if show_toggles { toggles_width } else { px(0.0) };
+                            let width = full - if show_toggles { toggles_width } else { px(0.0) };
                             render_breadcrumb(segments, &widths, width, panel, edit, cx)
                                 .into_any_element()
                         }
@@ -1025,6 +1021,17 @@ fn breadcrumb_segments(dir: &Path) -> Vec<(SharedString, PathBuf)> {
     segments
 }
 
+/// Whether the segments `breadcrumb_start` picks for `width` show without truncation.
+fn breadcrumb_fits(widths: &[Pixels], width: Pixels) -> bool {
+    let (start, menu) = breadcrumb_start(widths, width);
+    let shown = &widths[start..];
+    let chevrons = shown.len() - 1 + usize::from(menu);
+    let total = shown.iter().copied().sum::<Pixels>()
+        + CRUMB_CHEVRON * chevrons as f32
+        + if menu { CRUMB_MENU } else { px(0.0) };
+    total <= width
+}
+
 /// The first visible segment, and whether a menu lists the hidden ones. The current
 /// folder always shows. The menu is left out when it would truncate the current
 /// folder's label; Up and the typed address still reach the ancestors.
@@ -1086,6 +1093,10 @@ mod tests {
         // Too narrow for the menu and the whole current label: the label wins.
         assert_eq!(breadcrumb_start(&widths, px(85.0)), (3, false));
         assert_eq!(breadcrumb_start(&widths, px(50.0)), (3, false));
+        assert!(breadcrumb_fits(&widths, px(238.0)));
+        assert!(breadcrumb_fits(&widths, px(86.0)));
+        assert!(breadcrumb_fits(&widths, px(50.0)));
+        assert!(!breadcrumb_fits(&widths, px(49.0)));
     }
 
     #[gpui_kit::test]
@@ -1116,6 +1127,34 @@ mod tests {
         panel.read_with(cx, |panel, cx| {
             assert_eq!(panel.active_pane().read(cx).dir(), Path::new("/"));
         });
+    }
+
+    #[gpui_kit::test]
+    fn typed_address_navigates(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::size;
+
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.set_global(crate::pane::LiveRefresh(false));
+        });
+        let root = tempfile::tempdir().expect("temp dir");
+        let target = root.path().join("target folder");
+        std::fs::create_dir(&target).expect("create folder");
+        let (workspace, cx) = cx.add_window_view(|window, cx| {
+            crate::Workspace::new(root.path().to_path_buf(), window, cx)
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_resize(size(px(960.0), px(640.0)));
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("ctrl-l ctrl-a");
+        cx.simulate_input(&target.display().to_string());
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.active_pane(cx).read(cx).dir(), target);
+        });
+        assert!(cx.debug_bounds("breadcrumb").is_some());
     }
 
     /// A 225px panel is what a 960px window leaves each panel with the sidebar, a
