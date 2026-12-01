@@ -1,13 +1,21 @@
 //! Surface tokens for the window chrome.
 //!
-//! One sheet lies behind the sidebar, the tab strips and the docks. Content is
-//! opaque on top of it, and raised or floating surfaces are opaque with a lit edge.
-//! The sheet is translucent only after `set_backdrop` declares the window
-//! translucent, which `main.rs` does. Tests and offscreen screenshots get solid
+//! The fills are a cool charcoal-slate ramp in dark and a cool white ramp in
+//! light. They are owned here, not by the theme's neutral greys, and every other
+//! colour still comes from `cx.theme()`.
+//!
+//! The sheet lies behind the sidebar, the tab strips and the docks. The content
+//! well holds the toolbar, the list and the bottom bar. Both let the desktop
+//! through once `set_backdrop` declares the window translucent, which `main.rs`
+//! does: the sheet clearly, the content well faintly. Raised and floating
+//! surfaces stay opaque with a lit edge. Tests and offscreen screenshots get solid
 //! colours unless they set the backdrop themselves.
+//!
+//! A translucent fill shows whatever is painted under it, so the workspace paints
+//! the sheet only where no content well covers it.
 
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::{App, BoxShadow, Global, Hsla, Styled, black, px};
+use gpui_kit::{App, BoxShadow, Global, Hsla, Styled, black, px, rgb};
 
 /// What shows behind the window's own pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -31,13 +39,14 @@ pub fn backdrop(cx: &App) -> Backdrop {
 /// Fills and lines for the current theme and backdrop.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Glass {
-    /// The window sheet. The only token that may be translucent.
+    /// The window sheet. Translucent over a translucent backdrop.
     pub sheet: Hsla,
-    /// Toolbar, list, grid, bottom bar, file-ops bar.
+    /// Toolbar, list, grid, bottom bar, file-ops bar. Faintly translucent over a
+    /// translucent backdrop, so text on it keeps its contrast.
     pub content: Hsla,
-    /// Active tab pill, active toggle, thumbnail card.
+    /// Active tab pill, active toggle, thumbnail card. Always opaque.
     pub raised: Hsla,
-    /// Overlays, issue lists, banners.
+    /// Overlays, issue lists, banners. Always opaque.
     pub floating: Hsla,
     /// 1px separators.
     pub hairline: Hsla,
@@ -47,46 +56,83 @@ pub struct Glass {
     pub specular: Hsla,
     /// Dim layer behind an overlay.
     pub scrim: Hsla,
+    /// A tint, so it reads on the sheet, the content well and raised pills alike.
     pub hover: Hsla,
     pub selected: Hsla,
+    /// Ring of a selected row. Close to the fill, so stacked selected rows read
+    /// as one block instead of a ladder of outlines.
     pub selected_edge: Hsla,
-    /// Cursor ring and active-panel indicator.
+    /// Cursor ring, active-panel indicator, usage bars.
     pub accent: Hsla,
+}
+
+/// The fixed colours of one appearance, as `0xRRGGBB`.
+struct Ramp {
+    sheet: u32,
+    content: u32,
+    raised: u32,
+    floating: u32,
+    hairline: u32,
+    /// Ink of the hover tint.
+    tint: u32,
+    accent: u32,
+}
+
+const DARK: Ramp = Ramp {
+    sheet: 0x15171a,
+    content: 0x1a1d21,
+    raised: 0x22262c,
+    floating: 0x252a31,
+    hairline: 0x2b3038,
+    tint: 0xc9d4e3,
+    accent: 0x0ea5e9,
+};
+
+const LIGHT: Ramp = Ramp {
+    sheet: 0xe9edf2,
+    content: 0xfbfcfd,
+    raised: 0xffffff,
+    floating: 0xf2f5f8,
+    hairline: 0xd5dbe3,
+    tint: 0x1c2733,
+    accent: 0x0088cc,
+};
+
+fn solid(hex: u32) -> Hsla {
+    rgb(hex).into()
 }
 
 impl Glass {
     pub fn of(cx: &App) -> Self {
         let theme = cx.theme();
         let dark = theme.is_dark();
-        let sheet = match backdrop(cx) {
-            Backdrop::Opaque => theme.tab_bar,
-            // Set for a compositor without blur, where the desktop shows through
-            // sharp. Over a white desktop the dark sheet keeps muted labels above
-            // WCAG AA (4.5:1). Light muted labels are below that on the solid sheet
-            // already, so the light sheet gives up less.
-            Backdrop::Translucent => theme.tab_bar.alpha(if dark { 0.86 } else { 0.94 }),
+        let ramp = if dark { DARK } else { LIGHT };
+        // How much of each fill survives over a translucent backdrop. The sheet
+        // alphas trade contrast for glass: over a white desktop with no blur,
+        // muted labels on the dark sheet fall below WCAG AA (4.5:1).
+        let (sheet_alpha, content_alpha) = match (backdrop(cx), dark) {
+            (Backdrop::Opaque, _) => (1.0, 1.0),
+            (Backdrop::Translucent, true) => (0.72, 0.86),
+            (Backdrop::Translucent, false) => (0.78, 0.90),
         };
+        let accent = solid(ramp.accent);
         Self {
-            sheet,
-            content: theme.background,
-            raised: if dark {
-                theme.tab_bar.blend(theme.foreground.opacity(0.08))
-            } else {
-                theme.background
-            },
-            floating: theme.popover.blend(theme.muted_foreground.opacity(0.10)),
-            hairline: theme.border,
+            sheet: solid(ramp.sheet).alpha(sheet_alpha),
+            content: solid(ramp.content).alpha(content_alpha),
+            raised: solid(ramp.raised),
+            floating: solid(ramp.floating),
+            hairline: solid(ramp.hairline),
             edge: theme.foreground.alpha(if dark { 0.14 } else { 0.10 }),
             specular: if dark {
                 theme.foreground.alpha(0.08)
             } else {
-                theme.background.alpha(0.80)
+                solid(ramp.raised).alpha(0.80)
             },
             scrim: theme.overlay.alpha(if dark { 0.32 } else { 0.16 }),
-            hover: theme.list_hover,
-            selected: theme.blue.opacity(if dark { 0.26 } else { 0.14 }),
-            selected_edge: theme.blue.opacity(0.60),
-            accent: theme.blue,
+            hover: solid(ramp.tint).alpha(if dark { 0.08 } else { 0.06 }),
+            selected: accent.alpha(if dark { 0.28 } else { 0.16 }),
+            selected_edge: accent.alpha(if dark { 0.20 } else { 0.24 }),
+            accent,
         }
     }
 }
