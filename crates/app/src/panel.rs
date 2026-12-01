@@ -419,45 +419,57 @@ impl Panel {
             .overflow_hidden()
             .text_sm()
             .on_click(cx.listener(|this, _, window, cx| this.edit_address(window, cx)))
-            .children(
-                segments
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, (label, path))| {
-                        let current = index == last;
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .when(index > 0, |el| {
-                                el.child(
-                                    Icon::new(IconName::ChevronRight)
-                                        .xsmall()
-                                        .text_color(theme.muted_foreground),
-                                )
-                            })
-                            .child(
+            // Capped at the bar width and packed to the end, so a long path clips on
+            // the left and the current folder stays visible.
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .max_w_full()
+                    .overflow_hidden()
+                    .children(
+                        segments
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, (label, path))| {
+                                let current = index == last;
                                 div()
-                                    .id(("crumb", index))
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded(px(4.0))
-                                    .cursor_pointer()
-                                    .text_color(if current {
-                                        theme.foreground
-                                    } else {
-                                        theme.muted_foreground
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .when(index > 0, |el| {
+                                        el.child(
+                                            Icon::new(IconName::ChevronRight)
+                                                .xsmall()
+                                                .text_color(theme.muted_foreground),
+                                        )
                                     })
-                                    .hover(|style| {
-                                        style.bg(theme.secondary_hover).text_color(theme.foreground)
-                                    })
-                                    .child(label)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.navigate(path.clone(), window, cx);
-                                    })),
-                            )
-                    }),
+                                    .child(
+                                        div()
+                                            .id(("crumb", index))
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .text_color(if current {
+                                                theme.foreground
+                                            } else {
+                                                theme.muted_foreground
+                                            })
+                                            .hover(|style| {
+                                                style
+                                                    .bg(theme.secondary_hover)
+                                                    .text_color(theme.foreground)
+                                            })
+                                            .child(label)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.navigate(path.clone(), window, cx);
+                                            })),
+                                    )
+                            }),
+                    ),
             )
     }
 
