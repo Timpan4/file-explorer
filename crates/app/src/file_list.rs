@@ -8,18 +8,22 @@ use crate::panel::Panel;
 use crate::panel::drag_drop::{DropTarget, drag_row};
 use file_explorer_core::{Entry, EntryKind, SortDirection, SortField};
 use file_explorer_fs::icons::{IconCatalog, IconNames};
+use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::input::{Escape, Input};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
-    AnyElement, App, Asset, ClickEvent, Div, ElementId, Entity, ImageCacheError, ImgResourceLoader,
-    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Pixels,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    WeakEntity, Window, div, img, prelude::FluentBuilder as _, px, uniform_list,
+    AnyElement, App, Asset, ClickEvent, Div, ElementId, Entity, Hsla, ImageCacheError,
+    ImgResourceLoader, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement as _, Pixels, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
+    uniform_list,
 };
 use std::path::Path;
 use std::sync::Arc;
 
 pub const ROW_HEIGHT: f32 = 26.0;
+/// Entry names in the details list and under grid tiles. Metadata stays at `text_xs`.
+pub(crate) const NAME_TEXT_SIZE: f32 = 13.0;
 const ICON_SIZE: u16 = 16;
 const MODIFIED_WIDTH: f32 = 140.0;
 /// Fits the longest built-in type label (16 characters, enforced by a test in
@@ -31,12 +35,21 @@ const NAME_MIN_WIDTH: f32 = 200.0;
 const BORDER_WIDTH: f32 = 1.0;
 const LIST_PADDING: f32 = 4.0;
 const ROW_PADDING: f32 = 4.0;
+const ROW_RADIUS: f32 = 4.0;
 const CELL_PADDING: f32 = 8.0;
 const ICON_GAP: f32 = 8.0;
+const CURSOR_BAR_WIDTH: f32 = 2.0;
+/// Keeps the cursor bar clear of the row's rounded corners.
+const CURSOR_BAR_INSET: f32 = 5.0;
 /// Distance from the list's edge to a row's first and last cell: the body border,
-/// list padding, row border, and row padding. The header uses it as its own
-/// padding so header labels line up with the cells below them.
-const ROW_INSET: f32 = BORDER_WIDTH + LIST_PADDING + BORDER_WIDTH + ROW_PADDING;
+/// list padding, and row padding. The header uses it as its own padding so header
+/// labels line up with the cells below them.
+const ROW_INSET: f32 = BORDER_WIDTH + LIST_PADDING + ROW_PADDING;
+
+/// A filled folder on a 24px grid: the back plate with its tab at reduced alpha, so
+/// one tint gives two tones, and the front plate at full strength. It sits one unit
+/// below centre, which keeps a large grid icon close to its label.
+const FOLDER_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill-opacity=".62" d="M1 6a1.5 1.5 0 0 1 1.5-1.5h6.1a1.5 1.5 0 0 1 1.2.6l1.6 2.15h10.1A1.5 1.5 0 0 1 23 8.75V13H1z"/><path d="M1 11.25a1.5 1.5 0 0 1 1.5-1.5h19a1.5 1.5 0 0 1 1.5 1.5V20a1.5 1.5 0 0 1-1.5 1.5h-19A1.5 1.5 0 0 1 1 20z"/></svg>"#;
 /// Where the name text starts inside the name cell: past the icon and its gap.
 const NAME_TEXT_INSET: f32 = CELL_PADDING + ICON_SIZE as f32 + ICON_GAP;
 /// Horizontal space a row spends outside its columns.
@@ -244,12 +257,21 @@ fn row(
 ) -> AnyElement {
     let state = pane.read(cx);
     let entry = &state.entries()[entry_index as usize];
-    let selected = state.selection().is_selected(entry_index);
-    let cursor = state.selection().cursor() == Some(entry_index);
+    let selection = state.selection();
+    let selected = selection.is_selected(entry_index);
+    let cursor = selection.cursor() == Some(entry_index);
+    // A run of selected rows reads as one block: only its outer corners are round.
+    let selected_at = |position: Option<usize>| {
+        position
+            .and_then(|position| state.rows().get(position))
+            .is_some_and(|index| selection.is_selected(*index))
+    };
+    let joins_above = selected && selected_at(position.checked_sub(1));
+    let joins_below = selected && selected_at(position.checked_add(1));
     let path = state.entry_path(entry_index);
     let cut = interactions.clipboard.read(cx).is_cut(&path);
     let theme = cx.theme();
-    let icon = entry_icon(pane, entry_index, entry, ICON_SIZE, |icon| icon.small(), cx);
+    let icon = entry_icon(entry, ICON_SIZE, cx);
     let (modified, size) = match entry.metadata {
         Some(metadata) => (
             metadata.modified.map(format::modified).unwrap_or_default(),
@@ -266,22 +288,32 @@ fn row(
     let row = div()
         .id(ElementId::Path(Path::new(&entry.raw_name).into()))
         .debug_selector(|| format!("file-row-{}", entry.name))
+        .relative()
         .flex()
         .items_center()
         .w_full()
         .h(px(ROW_HEIGHT))
         .px(px(ROW_PADDING))
-        .rounded(px(4.0))
-        .text_sm()
-        .border(px(BORDER_WIDTH))
-        .border_color(glass.hairline.opacity(0.0))
-        .when(selected, |el| {
-            el.bg(glass.selected).border_color(glass.selected_edge)
-        })
+        .when(!joins_above, |el| el.rounded_t(px(ROW_RADIUS)))
+        .when(!joins_below, |el| el.rounded_b(px(ROW_RADIUS)))
+        .text_size(px(NAME_TEXT_SIZE))
+        .when(selected, |el| el.bg(glass.selected))
         .when(!selected, |el| el.hover(|style| style.bg(glass.hover)))
-        .when(cursor, |el| el.border_color(glass.accent))
         .when(entry.hidden, |el| el.opacity(0.6));
     bind_entry(row, pane, position, entry_index, interactions, cx)
+        .when(cursor, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(CURSOR_BAR_INSET))
+                    .bottom(px(CURSOR_BAR_INSET))
+                    .w(px(CURSOR_BAR_WIDTH))
+                    .rounded(px(CURSOR_BAR_WIDTH / 2.0))
+                    .bg(glass.accent)
+                    .debug_selector(|| format!("cursor-bar-{}", entry.name)),
+            )
+        })
         .child(
             div()
                 .flex()
@@ -413,41 +445,35 @@ impl Asset for ResolveIcon {
     }
 }
 
-/// The entry's desktop icon at `icon_size` logical pixels. Until it resolves, or when
-/// the theme has none, a built-in folder or file glyph sized by `size_glyph` stands in.
-pub(crate) fn entry_icon(
-    pane: &Entity<Pane>,
-    index: u32,
-    entry: &Entry,
-    icon_size: u16,
-    size_glyph: impl Fn(Icon) -> Icon + Clone + 'static,
-    cx: &App,
-) -> impl IntoElement {
+/// The entry's icon at `icon_size` logical pixels. Folders get the built-in gold
+/// folder, so they stand out whatever the desktop icon theme draws. Files get their
+/// desktop MIME icon, and a tinted glyph when the theme has none.
+pub(crate) fn entry_icon(entry: &Entry, icon_size: u16, cx: &App) -> AnyElement {
     let theme = cx.theme();
-    let directory = entry
-        .kind
-        .is_navigable()
-        .then(|| pane.read(cx).entry_path(index));
-    let (glyph, color) = if directory.is_some() {
-        (IconName::Folder, theme.warning)
-    } else {
-        (IconName::File, theme.muted_foreground)
-    };
-    let filename = entry.name.clone();
     let size = px(f32::from(icon_size));
-    let fallback = move || {
-        div()
+    if entry.kind.is_navigable() {
+        return Icon::default()
+            .data(FOLDER_SVG)
             .size(size)
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(size_glyph(Icon::new(glyph.clone())).text_color(color))
-            .into_any_element()
+            .flex_none()
+            .text_color(theme.yellow)
+            .into_any_element();
+    }
+    let glyph = move |icon: AssetIcon, color: Hsla| {
+        move || {
+            Icon::new(icon)
+                .size(size)
+                .flex_none()
+                .text_color(color)
+                .into_any_element()
+        }
     };
+    let (fallback_icon, fallback_color) = file_glyph(&entry.name, cx);
+    let filename = entry.name.clone();
 
     img(move |window: &mut Window, cx: &mut App| {
         let catalog = window.use_asset::<LoadIconCatalog>(&(), cx)?;
-        let names = catalog.names(&filename, directory.as_deref());
+        let names = catalog.names(&filename, None);
         let scale = window.scale_factor().ceil() as u16;
         let Some(path) = window.use_asset::<ResolveIcon>(&(names, icon_size, scale), cx)? else {
             return Some(Err(ImageCacheError::Asset("No desktop icon".into())));
@@ -457,8 +483,35 @@ pub(crate) fn entry_icon(
     .id("type-icon")
     .size(size)
     .flex_none()
-    .with_loading(fallback.clone())
-    .with_fallback(fallback)
+    // Neutral while the desktop icon resolves, so rows do not flash a tint first.
+    .with_loading(glyph(AssetIcon::File, theme.muted_foreground))
+    .with_fallback(glyph(fallback_icon, fallback_color))
+    .into_any_element()
+}
+
+/// The glyph and tint that stand in for a file the desktop icon theme has no icon
+/// for. Only the broad families get a tint; everything else stays neutral.
+fn file_glyph(name: &str, cx: &App) -> (AssetIcon, Hsla) {
+    let theme = cx.theme();
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase());
+    match extension.as_deref().unwrap_or_default() {
+        "c" | "cc" | "cpp" | "css" | "go" | "h" | "hpp" | "html" | "java" | "js" | "json"
+        | "jsx" | "kt" | "lua" | "py" | "rb" | "rs" | "sh" | "sql" | "swift" | "toml" | "ts"
+        | "tsx" | "xml" | "yaml" | "yml" | "zig" => (AssetIcon::FileCode, theme.blue),
+        "md" | "markdown" | "rst" | "txt" | "pdf" => (AssetIcon::FileText, theme.cyan),
+        "7z" | "bz2" | "deb" | "gz" | "rar" | "rpm" | "tar" | "tgz" | "xz" | "zip" | "zst" => {
+            (AssetIcon::FileArchive, theme.yellow)
+        }
+        "avif" | "bmp" | "gif" | "ico" | "jpeg" | "jpg" | "png" | "svg" | "tif" | "tiff"
+        | "webp" => (AssetIcon::FileImage, theme.magenta),
+        "aac" | "flac" | "m4a" | "mp3" | "ogg" | "opus" | "wav" => {
+            (AssetIcon::FileMusic, theme.green)
+        }
+        "avi" | "m4v" | "mkv" | "mov" | "mp4" | "webm" => (AssetIcon::FilePlay, theme.red),
+        _ => (AssetIcon::File, theme.muted_foreground),
+    }
 }
 
 /// The entry name, or the inline rename editor while that entry is being renamed.
@@ -500,7 +553,7 @@ pub(crate) fn name_cell(pane: &Entity<Pane>, entry: &Entry, cx: &App) -> AnyElem
         .into_any_element()
 }
 
-fn cell(text: impl Into<SharedString>, width: f32, color: gpui_kit::Hsla) -> gpui_kit::Div {
+fn cell(text: impl Into<SharedString>, width: f32, color: Hsla) -> Div {
     div()
         .flex()
         .flex_none()
@@ -533,5 +586,32 @@ mod tests {
             fit(all - TYPE_WIDTH - SIZE_WIDTH - 1.0),
             (false, false, false)
         );
+    }
+
+    #[gpui_kit::test]
+    fn only_the_cursor_row_of_a_selection_carries_the_bar(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.set_global(crate::pane::LiveRefresh(false));
+        });
+        let root = tempfile::tempdir().expect("temp dir");
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(root.path().join(name), "x").expect("write");
+        }
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            crate::Workspace::new(root.path().to_path_buf(), window, cx)
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("cursor-bar-a.txt").is_none());
+
+        cx.simulate_keystrokes("down shift-down");
+        let row = cx.debug_bounds("file-row-b.txt").expect("row b");
+        let bar = cx.debug_bounds("cursor-bar-b.txt").expect("bar on b");
+        assert_eq!(bar.left(), row.left());
+        assert_eq!(bar.size.width, px(CURSOR_BAR_WIDTH));
+        assert!(bar.top() > row.top() && bar.bottom() < row.bottom());
+        assert!(cx.debug_bounds("cursor-bar-a.txt").is_none());
+        assert!(cx.debug_bounds("cursor-bar-c.txt").is_none());
     }
 }
