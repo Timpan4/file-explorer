@@ -2,28 +2,21 @@
 
 use super::Pane;
 use gpui_kit::Context;
-use std::path::{Component, Path, PathBuf};
-
-/// Whether any part of `path` is a dot name, which the list hides by default.
-fn has_hidden_component(path: &Path) -> bool {
-    path.components().any(|component| match component {
-        Component::Normal(name) => name.to_string_lossy().starts_with('.'),
-        _ => false,
-    })
-}
+use std::path::PathBuf;
 
 impl Pane {
     /// Opens the folder holding `target` and selects `target` by its exact raw name.
     ///
-    /// The filter is cleared and hidden files are shown when `target` or one of its
-    /// folders is hidden, so the row cannot be projected away. In another folder the
+    /// The filter is cleared and hidden files are shown when `target` itself is a dot
+    /// name, so the row cannot be projected away. Only the name matters: the list
+    /// filters the opened folder's rows, not the folders above it. In another folder the
     /// selection lands with the listing; in the current folder it applies now.
     pub fn reveal_path(&mut self, target: PathBuf, cx: &mut Context<Self>) {
         let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
             return;
         };
         let name = name.to_os_string();
-        if has_hidden_component(&target) {
+        if name.to_string_lossy().starts_with('.') {
             // Set before navigating: the load projects with the view as it is now.
             self.view.show_hidden = true;
         }

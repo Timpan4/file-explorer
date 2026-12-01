@@ -189,6 +189,26 @@ fn hidden_entries_need_the_toggle_and_reveal_shows_hidden_files(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
+fn reveal_inside_a_hidden_folder_keeps_hidden_files_off(cx: &mut TestAppContext) {
+    let (_dir, root) = tree(&[".config/app/settings.txt", ".config/app/.state"]);
+    let (workspace, cx) = open(cx, &root);
+    let pane = pane(&workspace, cx);
+
+    open_search(cx);
+    cx.simulate_keystrokes("alt-h");
+    reveal("settings", 0, cx);
+
+    pane.read_with(cx, |pane, _| {
+        assert_eq!(pane.dir(), root.join(".config/app"));
+        assert!(!pane.show_hidden());
+        assert_eq!(
+            pane.selected_paths(),
+            [root.join(".config/app/settings.txt")]
+        );
+    });
+}
+
+#[gpui_kit::test]
 fn escape_closes_the_search_and_returns_focus_to_the_list(cx: &mut TestAppContext) {
     let (_dir, root) = tree(&["one/two.txt"]);
     let (workspace, cx) = open(cx, &root);
