@@ -15,10 +15,9 @@ Build a keyboard-first, Linux-first file explorer in the spirit of File Pilot. T
 
 Nothing is in progress on the Linux track. These milestones are open:
 
-- **Grid view and density.** Not started. The file list has no thumbnail or grid mode and no density slider.
 - **Native clipboard formats.** `text/uri-list` and the GNOME copy and cut format. Waits on clipboard support in the GPUI backend.
-- **Bookmarks and session restore.** Needs an ADR before anything is stored on disk ([ADR triggers](docs/decisions/README.md)).
-- **Drive-wide index.** Needs an ADR before anything is stored on disk.
+- **Drive-wide index.** Needs an ADR before anything is stored on disk ([ADR triggers](docs/decisions/README.md)).
+- **Benchmark harness.** Phase 0. No harness measures the budgets below yet.
 
 ## Feature order
 
@@ -29,7 +28,7 @@ Features land in this order:
 3. Search: recursive folder search with flattened results, then a drive-wide index.
 4. Extras: a preview inspector, batch rename, saved layouts, and themes.
 
-`[x]` means the item is done and was verified in code at commit 64110a0. `[ ]` means it is not done. An item with partial work says what exists.
+`[x]` means the item is done and was verified in code at commit 1b601bd. `[ ]` means it is not done. An item with partial work says what exists.
 
 ## Performance budgets
 
@@ -48,7 +47,7 @@ These are targets. No benchmark harness measures them yet (Phase 0).
 - No large lists without virtualization.
 - No heavy metadata on first paint.
 - No filesystem IO on the foreground thread.
-- No sorting or filtering of real directories on the foreground thread. Initial loads comply. Sort, filter, and hidden-toggle changes do not yet; see the UX track.
+- No sorting or filtering of real directories on the foreground thread. Initial loads comply, and so do user changes in folders of 500 or more entries. Smaller folders still project on the foreground thread; see [TODOs](TODOS.md).
 - No long-running work inline with navigation.
 - No filesystem, sort, or filter logic in `crates/app` views. Views call `crates/core` and `crates/fs`.
 - `crates/core` stays free of IO and GPUI.
@@ -74,7 +73,9 @@ Goal: a fast single-window explorer for daily browsing and basic file work.
 - [x] Entries are identified by their raw `OsString` name, so names that are not valid UTF-8 or look alike still target the right file.
 - [x] Two-pass listing: names and kinds first, with no `stat` on Linux regular files; then sizes and dates.
 - [x] Loads can be cancelled. Results from a superseded load are dropped by generation.
-- [x] Tabs: open, close, cycle, and open the current folder in a new tab.
+- [x] Tabs: open, close, cycle, and open the current folder in a new tab. Tabs can also be duplicated, closed in bulk, and closed by middle-click.
+- [x] Tab lock (Ctrl+Shift+L). A locked tab survives close and close-other-tabs.
+- [x] History dropdown in the toolbar. It lists back and forward entries, and a row jumps to that folder in one step.
 - [x] Panels: split view shows two panels side by side. Ctrl+\ toggles it, and an accent marks the panel the keyboard drives.
 - [x] Keyboard navigation: arrows, Shift to extend, Page Up and Down, Home and End, Ctrl+A, Escape, Enter, and Backspace.
 - [x] Mouse selection: click, Ctrl+click, Shift+click, and double-click to open.
@@ -82,11 +83,13 @@ Goal: a fast single-window explorer for daily browsing and basic file work.
 - [x] Move to trash (Delete). It runs through the file operations queue without a confirmation step.
 - [x] New folder (Ctrl+Shift+N), numbered when the name is taken.
 - [x] New file (Ctrl+Alt+N).
-- [x] Sort by name, modified, type, and size from the column headers.
+- [x] Sort by name, modified, type, and size from the column headers. The Type column sorts by its descriptive labels.
+- [x] Descriptive file types in the Type column.
 - [x] Hidden-file toggle (Ctrl+H).
 - [x] Places sidebar: Home, the XDG folders that exist, the root, and mounts. Devices show free space bars.
 - [x] Back, forward, up, and refresh. Selection follows entry names across refresh.
 - [x] Live folder watching. Changes in the open folder refresh the rows. The watcher starts off the UI thread.
+- [x] Details and grid views (Ctrl+1 and Ctrl+2). The grid decodes thumbnails for PNG, JPEG, GIF, and WebP files in the background, and a bounded cache holds them. Ctrl+=, Ctrl+-, and Ctrl+0 change the tile size. Each panel keeps its view mode and density in the session.
 
 ## Phase 2: navigation
 
@@ -96,7 +99,7 @@ Goal: reach any folder from the keyboard in a few keystrokes.
 - [x] Path completion in GoTo. Child folders are ranked for the partial name, and accepting one adds a trailing separator.
 - [x] Command palette (Ctrl+Shift+P). It lists every command with its keys and filters them fuzzily. The palette and the GoTo bar render as elevated overlays.
 - [x] Long breadcrumbs keep the current folder visible. A `…` menu lists the hidden parent folders.
-- [ ] Fuzzy filter for the file list. The palette and GoTo rank with fuzzy matching. The file-list filter is still a case-insensitive substring match.
+- [x] Fuzzy filter for the file list. A name matches by case-insensitive substring or fuzzy subsequence, and the active sort and folders-first order stay in place.
 
 ## Phase 3: search
 
@@ -107,7 +110,7 @@ Goal: find files across the drive from one input.
 
 ## Phase 4: extras
 
-- [x] Preview inspector. Ctrl+I toggles the dock, and Space toggles it from the file list. The dock shows text and image previews and the properties of the cursor row. Previews load in the background, and a superseded load never shows. Covered by `crates/app/tests/inspector.rs`.
+- [x] Preview inspector. Ctrl+I toggles the dock, and Space toggles it from the file list. The dock shows text and image previews and the properties of the cursor row. Text previews wrap long lines by default, with a toggle. Previews load in the background, and a superseded load never shows. Image files up to 16 MiB and decoded images up to 25 million pixels are previewed. Covered by `crates/app/tests/inspector.rs`.
 - [ ] Batch rename.
 - [ ] Saved layouts.
 - [ ] Themes. The app follows the system light or dark appearance at launch and while it runs. Custom themes are not built.
@@ -121,6 +124,7 @@ Safety and file operations:
 - [ ] Native clipboard formats: `text/uri-list` and the GNOME copy and cut format. Waits on clipboard support in the GPUI backend.
 - [ ] Confirmation or undo for delete. Trash is the only safety net today.
 - [x] Open With and Open in Terminal ([ADR 0004](docs/decisions/0004-desktop-process-launch.md) is accepted). Open With lists the GIO handlers for a file and launches the one picked. Open in Terminal runs `xdg-terminal-exec --dir=<path>` and falls back to a fixed list of terminals. Both are in the context menu.
+- [x] Persistent bookmarks and session restore ([ADR 0005](docs/decisions/0005-persistent-bookmarks-and-session.md) is accepted). Bookmarks live in the XDG config directory and the session in the XDG state directory, as versioned JSON with atomic writes. The session holds the panels, tabs, split layout, sidebar state, view modes, densities, and inspector state. A deleted or corrupt file resets only its own state.
 - [ ] ADR before exposing plugin execution or any shell execution beyond the launches in ADR 0004.
 
 UX and fidelity:
@@ -129,27 +133,29 @@ UX and fidelity:
 - [x] No row is selected on load.
 - [x] Same-folder refresh keeps rows visible and swaps them in one step.
 - [x] The theme follows the system light or dark appearance at launch and while the app runs.
-- [ ] Sort and filter off the foreground thread for user changes. Initial loads already project off the foreground thread. Sort, filter, and hidden-toggle changes still run `Pane::reproject` on the foreground thread.
+- [ ] Sort and filter off the foreground thread for user changes. Initial loads already project off the foreground thread, and folders of 500 or more entries project off it too. Smaller folders still project on the foreground thread.
 - [ ] Clear the selection on an empty-space click. Escape clears it today.
 - [x] Symlinks carry a link mark after the name, and the Type column reads "Link" or "Folder link".
-- [x] Context menu for files and folders, opened with Shift+F10. It includes Open With, Open in Terminal, the clipboard actions, and Properties.
+- [x] Context menu for files and folders, opened with Shift+F10 or a right-click. It includes Open With, Open in Terminal, the clipboard actions, and Properties.
 - [x] Inactive split panels are dimmed under a translucent overlay.
 - [x] The sidebar runs the full window height, and its Recents section collapses.
 - [x] Row icons resolve through the freedesktop icon theme chain. A COSMIC session is detected from `XDG_CURRENT_DESKTOP`.
-- [ ] Grid or thumbnail view and a density slider. Not started.
-- [ ] Drag and drop affordances.
+- [x] Drag and drop. Drag rows to a panel to copy them, or hold Shift to move them. Files dragged in from other applications are copied into the folder.
 
 Maintainer discipline:
 
 - [ ] Pre-commit or validation hook for size and secrets checks.
 - [ ] Keep ROADMAP and TODOS updated as milestones land.
 
+## Packaging
+
+- [x] Linux desktop entry at `packaging/linux/file-explorer.desktop`. The README has the install steps.
+- [ ] Choose a distribution format and the release flow ([release readiness](docs/release.md)).
+
 ## Later
 
 These items have no phase yet. Items that touch the trigger list in [ADR triggers](docs/decisions/README.md) need an ADR first.
 
-- [ ] Session restore across restarts: tabs and folders. Needs an ADR, because it stores state on disk.
-- [ ] User-configurable bookmarks. Needs an ADR, because it stores state on disk.
 - [ ] Archive browsing, extraction, and creation.
 - [ ] File hashes. The inspector already shows file properties.
 - [ ] Tags.
@@ -164,7 +170,7 @@ These items have no phase yet. Items that touch the trigger list in [ADR trigger
 Goal: a Windows backend behind the same crate boundaries, once the Linux build is solid.
 
 - [ ] Move Windows-only logic into a platform crate that joins the workspace. `crates/platform-windows` still holds the old Windows shell code and is excluded from the workspace.
-- [ ] Replace the Windows `TODO` in `crates/fs/src/ops.rs` with file-ID comparison for case-only rename.
+- [ ] Add file-ID comparison for case-only rename on Windows in `crates/fs/src/ops.rs`. The `TODO` that once marked this is gone from that file, so this item tracks the work until the Windows backend lands.
 - [ ] Define platform backend contracts for listing, places, trash, and opening with the default application.
 - [ ] Add a Windows no-overwrite publish for queued operations ([ADR 0003](docs/decisions/0003-queued-file-operations.md)).
 - [ ] Add other platform backends, such as macOS, after the Windows port meets the budgets.

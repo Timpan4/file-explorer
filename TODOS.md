@@ -1,13 +1,14 @@
 # TODOs
 
-Near-term work. [ROADMAP.md](ROADMAP.md) has the phases, the open milestones, and what is already done.
+Near-term work. [ROADMAP.md](ROADMAP.md) has the phases, the open milestones, and what is already done. Line counts below are from commit 1b601bd.
 
 ## Immediate
 
-- [ ] Move user-triggered sort, filter, and hidden-toggle projection off the foreground thread (`Pane::reproject` in `crates/app/src/pane/mod.rs`). Initial loads already project off the foreground thread.
+- [ ] Move sort, filter, and hidden-toggle projection off the foreground thread for folders of every size. Folders of 500 or more entries already project in the background (`REPROJECT_THRESHOLD` in `crates/app/src/pane/load.rs`). Smaller folders still project on the foreground thread.
 - [ ] Clear the selection on an empty-space click. Escape clears it today.
-- [ ] Split `crates/app/src/panel.rs` (992 lines). It is past the 800-line hard cap in [file size and split triggers](docs/handbook/file-size-and-split.md), so split it before adding behavior.
-- [ ] Plan splits for the other files past the 500-line soft cap: `crates/app/src/search.rs` (769), `crates/fs/src/transfer/mod.rs` (745), `crates/app/src/inspector/mod.rs` (746), `crates/app/src/workspace.rs` (691), `crates/fs/src/icons.rs` (680), `crates/fs/src/inspector.rs` (644), `crates/app/src/file_ops/mod.rs` (604), and `crates/app/src/goto.rs` (555).
+- [ ] Split `crates/app/src/workspace.rs` (1251 lines). It is past the 800-line hard cap in [file size and split triggers](docs/handbook/file-size-and-split.md), so split it before adding behavior.
+- [ ] Split `crates/fs/src/state_store.rs` (803 lines). It is past the 800-line hard cap, so split it before adding behavior.
+- [ ] Plan splits for the other files past the 500-line soft cap: `crates/app/src/search.rs` (769), `crates/fs/src/transfer/mod.rs` (745), `crates/app/src/inspector/mod.rs` (715), `crates/fs/src/icons.rs` (680), `crates/fs/src/inspector.rs` (644), `crates/app/src/file_ops/mod.rs` (610), `crates/app/src/goto.rs` (555), `crates/app/src/file_list.rs` (539), `crates/core/src/file_type.rs` (518), and `crates/app/src/pane/load.rs` (515).
 
 ## Queued copy, cut, and paste
 
@@ -27,21 +28,35 @@ Design: [ADR 0004](docs/decisions/0004-desktop-process-launch.md). Both actions 
 - [x] Open in Terminal: run `xdg-terminal-exec --dir=<path>`, with the code-defined fallback list.
 - [x] Add both actions to the context menu.
 
+## Packaging
+
+- [x] Linux desktop entry at `packaging/linux/file-explorer.desktop`. Install steps are in the README.
+- [ ] Choose a distribution format and the release flow ([release readiness](docs/release.md)).
+
+## Persistence
+
+Design: [ADR 0005](docs/decisions/0005-persistent-bookmarks-and-session.md). Bookmarks and session state are stored as versioned JSON in the XDG config and state directories.
+
+- [x] Bookmarks and session snapshots, written atomically, with restore and fallback to the nearest existing folder.
+- [x] The stores take their directories as arguments (`Locations::new`), so tests pass temporary directories.
+
 ## Search and preview
 
 - [x] Preview inspector (ROADMAP Phase 4). Text and image previews and properties.
-- [x] Recursive folder search with flattened results (ROADMAP Phase 3). Covered by `crates/app/tests/search.rs`.
+- [x] Recursive folder search with flattened results and Reveal (ROADMAP Phase 3). Covered by `crates/app/tests/search.rs`.
 - [ ] Drive-wide index (ROADMAP Phase 3). An ADR is needed before it is stored on disk.
 
 ## Navigation
 
-- [ ] Fuzzy filter for the file list. The palette and GoTo already rank with fuzzy matching.
+- [x] Fuzzy filter for the file list. It matches by substring or fuzzy subsequence, and the palette and GoTo rank with fuzzy matching too.
 
 ## UX
 
-- [ ] Grid or thumbnail view and a density slider (ROADMAP UX and fidelity). Not started.
+- [x] Details and grid views, with background thumbnails and density zoom (ROADMAP Phase 1).
+- [x] Drag and drop between panels and from other applications.
+- [ ] Clear the selection on an empty-space click (also listed under Immediate).
 
 ## Maintenance
 
 - [ ] Benchmark harness for the budgets in the roadmap.
-- [ ] When the Windows port starts, replace the Windows `TODO` in `crates/fs/src/ops.rs`. Add the Windows no-overwrite publish from ADR 0003.
+- [ ] Add file-ID comparison for case-only rename on Windows in `crates/fs/src/ops.rs`. The Windows `TODO` that once marked it is gone from that file. Add the Windows no-overwrite publish from ADR 0003 when the Windows port starts.
