@@ -3,6 +3,7 @@
 
 use crate::desktop_actions::{self, DesktopLaunch};
 use file_explorer_core::{Entry, History, Selection, SortField, SortSpec, View};
+use futures::lock::Mutex;
 use gpui_kit::{
     AnyWindowHandle, Context, EventEmitter, FocusHandle, ScrollStrategy, Task, TaskExt as _,
     UniformListScrollHandle,
@@ -33,7 +34,7 @@ pub enum LoadState {
 /// folder runs, then swapped in one step.
 struct Listing {
     dir: PathBuf,
-    entries: Arc<Vec<Entry>>,
+    entries: Arc<[Entry]>,
 }
 
 mod create_file;
@@ -53,6 +54,10 @@ pub struct Pane {
     load: LoadState,
     /// Bumped per load; results from an older load are dropped.
     generation: u64,
+    /// Also invalidates projections when the view changes within one load.
+    reproject_generation: u64,
+    reproject_task: Option<Task<()>>,
+    reproject_worker: Arc<Mutex<()>>,
     /// Bumped on every observable change; see `revision`.
     revision: u64,
     cancel: Arc<AtomicBool>,
@@ -92,6 +97,12 @@ pub struct LiveRefresh(pub bool);
 
 impl gpui_kit::Global for LiveRefresh {}
 
+/// Overrides the number of entries at which projection moves off the UI thread.
+/// Tests can exercise the background path with small folders.
+pub struct ReprojectThreshold(pub usize);
+
+impl gpui_kit::Global for ReprojectThreshold {}
+
 impl EventEmitter<PaneEvent> for Pane {}
 
 impl Pane {
@@ -109,6 +120,9 @@ impl Pane {
                 since: Instant::now(),
             },
             generation: 0,
+            reproject_generation: 0,
+            reproject_task: None,
+            reproject_worker: Arc::default(),
             revision: 0,
             cancel: Arc::default(),
             select_after_load: None,
@@ -286,8 +300,7 @@ impl Pane {
             return;
         }
         self.view.filter = filter.to_string();
-        self.reproject();
-        self.scroll_to_cursor();
+        self.request_reprojection(true, cx);
         self.changed(cx);
     }
 
@@ -297,50 +310,14 @@ impl Pane {
 
     pub fn sort_by(&mut self, field: SortField, cx: &mut Context<Self>) {
         self.view.sort = self.view.sort.clicked(field);
-        self.reproject();
-        self.scroll_to_cursor();
+        self.request_reprojection(true, cx);
         self.changed(cx);
     }
 
     pub fn toggle_hidden(&mut self, cx: &mut Context<Self>) {
         self.view.show_hidden = !self.view.show_hidden;
-        self.reproject();
+        self.request_reprojection(false, cx);
         self.changed(cx);
-    }
-
-    fn reproject(&mut self) {
-        let rows = self.view.project(&self.listing.entries);
-        self.set_rows(rows);
-    }
-
-    /// Takes rows a background task projected for `view`, or projects again here
-    /// when the filter, sort, or hidden setting changed while that task ran.
-    fn apply_rows(&mut self, (view, rows): (View, Vec<u32>)) {
-        if view == self.view {
-            self.set_rows(rows);
-        } else {
-            self.reproject();
-        }
-    }
-
-    fn set_rows(&mut self, rows: Vec<u32>) {
-        self.rows = rows;
-        self.selection.retain_visible(&self.rows);
-
-        let entries = &self.listing.entries;
-        let folders = entries.iter().filter(|e| e.kind.is_navigable()).count();
-        let visible_folders = self
-            .rows
-            .iter()
-            .filter(|&&row| entries[row as usize].kind.is_navigable())
-            .count();
-        self.counts = Counts {
-            folders,
-            files: entries.len() - folders,
-            visible_folders,
-            visible_files: self.rows.len() - visible_folders,
-            selected: 0,
-        };
     }
 
     // Selection

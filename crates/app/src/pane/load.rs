@@ -1,18 +1,147 @@
-//! Background loading: the two-pass listing, applying results, and the folder watcher.
+//! Two-pass listing, background projection, and the folder watcher.
 
-use super::{Counts, Listing, LiveRefresh, LoadState, Pane};
+use super::{Counts, Listing, LiveRefresh, LoadState, Pane, ReprojectThreshold};
 use file_explorer_core::{Entry, Selection, View};
 use file_explorer_fs::{self as fs, FsError};
 use gpui_kit::{AppContext as _, Context, ScrollStrategy, Task};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 
+// In a debug projection timing with mixed names and extensions, type sorting
+// took 14 ms at 500 entries and 20 ms at 1,000. Leave room in the 60 Hz frame.
+const REPROJECT_THRESHOLD: usize = 500;
+
+struct Projection {
+    view: View,
+    rows: Vec<u32>,
+    counts: Counts,
+}
+
+impl Projection {
+    fn new(view: View, entries: &[Entry]) -> Self {
+        let rows = view.project(entries);
+        let folders = entries.iter().filter(|e| e.kind.is_navigable()).count();
+        let visible_folders = rows
+            .iter()
+            .filter(|&&row| entries[row as usize].kind.is_navigable())
+            .count();
+        let counts = Counts {
+            folders,
+            files: entries.len() - folders,
+            visible_folders,
+            visible_files: rows.len() - visible_folders,
+            selected: 0,
+        };
+        Self { view, rows, counts }
+    }
+}
+
 impl Pane {
+    fn cancel_reprojection(&mut self) {
+        self.reproject_generation += 1;
+        self.reproject_task = None;
+    }
+
+    // Reveal selects and scrolls immediately using the resulting rows.
+    pub(super) fn reproject(&mut self) {
+        self.cancel_reprojection();
+        self.set_projection(Projection::new(self.view.clone(), &self.listing.entries));
+    }
+
+    pub(super) fn request_reprojection(&mut self, scroll: bool, cx: &mut Context<Self>) {
+        self.cancel_reprojection();
+        if self.is_showing_previous_folder() {
+            return;
+        }
+        let threshold = cx
+            .try_global::<ReprojectThreshold>()
+            .map_or(REPROJECT_THRESHOLD, |threshold| threshold.0);
+        if self.listing.entries.len() < threshold {
+            self.set_projection(Projection::new(self.view.clone(), &self.listing.entries));
+            if scroll {
+                self.scroll_to_cursor();
+            }
+            return;
+        }
+
+        self.spawn_reprojection(scroll, cx);
+    }
+
+    fn spawn_reprojection(&mut self, scroll: bool, cx: &mut Context<Self>) {
+        let entries = self.listing.entries.clone();
+        let source = Arc::downgrade(&entries);
+        let worker = self.reproject_worker.clone();
+        let view = self.view.clone();
+        let listing_generation = self.generation;
+        let reproject_generation = self.reproject_generation;
+        self.reproject_task = Some(cx.spawn(async move |this, cx| {
+            let projected = cx
+                .background_spawn(async move {
+                    // Dropping a task cancels queued work. Let a projection already
+                    // computing finish before starting the next one for this pane.
+                    let _working = worker.lock().await;
+                    Projection::new(view, &entries)
+                })
+                .await;
+            this.update(cx, |pane, cx| {
+                pane.apply_reprojection(
+                    listing_generation,
+                    reproject_generation,
+                    source,
+                    projected,
+                    scroll,
+                    cx,
+                );
+            })
+            .ok();
+        }));
+    }
+
+    fn apply_reprojection(
+        &mut self,
+        listing_generation: u64,
+        reproject_generation: u64,
+        source: Weak<[Entry]>,
+        projected: Projection,
+        scroll: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if listing_generation != self.generation
+            || reproject_generation != self.reproject_generation
+            || projected.view != self.view
+        {
+            return;
+        }
+        self.reproject_task = None;
+        // Metadata replaces the entries in place. A pending metadata sort must use
+        // that new snapshot even though the view and listing generation still match.
+        if self.view.orders_by_metadata() && !source.ptr_eq(&Arc::downgrade(&self.listing.entries))
+        {
+            self.spawn_reprojection(scroll, cx);
+            return;
+        }
+        self.set_projection(projected);
+        if scroll {
+            self.scroll_to_cursor();
+        }
+        self.changed(cx);
+    }
+
+    fn set_projection(&mut self, projected: Projection) {
+        self.rows = projected.rows;
+        self.counts = projected.counts;
+        if self.selection != Selection::default() && self.rows.len() != self.listing.entries.len() {
+            self.selection.retain_visible(&self.rows);
+        }
+    }
+
     /// Reads the current folder in two passes: names first so rows paint
     /// immediately, then sizes and dates.
     pub(super) fn load(&mut self, cx: &mut Context<Self>) {
+        self.cancel_reprojection();
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
         self.generation += 1;
@@ -40,13 +169,13 @@ impl Pane {
                     if let Some(previous) = previous {
                         Entry::carry_metadata(&previous, &mut entries);
                     }
-                    let rows = view.project(&entries);
-                    Ok::<_, FsError>((entries, (view, rows)))
+                    let projected = Projection::new(view, &entries);
+                    Ok::<_, FsError>((Arc::<[Entry]>::from(entries), projected))
                 })
                 .await
             };
-            let (entries, projected) = match listing {
-                Ok((entries, projected)) => (Arc::new(entries), projected),
+            let (entries, mut projected) = match listing {
+                Ok(result) => result,
                 Err(FsError::Cancelled) => return,
                 Err(error) => {
                     this.update(cx, |pane, cx| pane.fail_load(generation, &error, cx))
@@ -54,18 +183,28 @@ impl Pane {
                     return;
                 }
             };
-            let applied = this.update(cx, |pane, cx| {
-                pane.apply_listing(
-                    generation,
-                    dir.clone(),
-                    entries.clone(),
-                    projected,
-                    started,
-                    cx,
-                )
-            });
-            if !matches!(applied, Ok(true)) {
-                return;
+            // Until the latest view has rows, keep the old entries and rows together.
+            loop {
+                let applied = this.update(cx, |pane, cx| {
+                    if generation != pane.generation {
+                        return ControlFlow::Break(false);
+                    }
+                    if projected.view != pane.view {
+                        return ControlFlow::Continue(pane.view.clone());
+                    }
+                    pane.apply_listing(dir.clone(), entries.clone(), projected, started, cx);
+                    ControlFlow::Break(true)
+                });
+                match applied {
+                    Ok(ControlFlow::Break(true)) => break,
+                    Ok(ControlFlow::Continue(view)) => {
+                        let entries = entries.clone();
+                        projected = cx
+                            .background_spawn(async move { Projection::new(view, &entries) })
+                            .await;
+                    }
+                    _ => return,
+                }
             }
             let pending_rename = this
                 .update(cx, |pane, _| pane.rename_after_load.take())
@@ -84,15 +223,14 @@ impl Pane {
             let enriched = cx
                 .background_spawn(async move {
                     let metadata = fs::read_metadata(&dir, &entries, &cancel)?;
-                    let mut entries = Vec::clone(&entries);
+                    let mut entries = entries.to_vec();
                     for (entry, metadata) in entries.iter_mut().zip(metadata) {
                         entry.metadata = metadata;
                     }
-                    let projected = view.orders_by_metadata().then(|| {
-                        let rows = view.project(&entries);
-                        (view, rows)
-                    });
-                    Ok::<_, FsError>((Arc::new(entries), projected))
+                    let projected = view
+                        .orders_by_metadata()
+                        .then(|| Projection::new(view, &entries));
+                    Ok::<_, FsError>((entries.into(), projected))
                 })
                 .await;
             if let Ok((entries, projected)) = enriched {
@@ -106,16 +244,13 @@ impl Pane {
 
     fn apply_listing(
         &mut self,
-        generation: u64,
         dir: PathBuf,
-        entries: Arc<Vec<Entry>>,
-        projected: (View, Vec<u32>),
+        entries: Arc<[Entry]>,
+        projected: Projection,
         started: Instant,
         cx: &mut Context<Self>,
-    ) -> bool {
-        if generation != self.generation {
-            return false;
-        }
+    ) {
+        self.cancel_reprojection();
         let same_folder = self.listing.dir == dir;
         self.selection = if same_folder {
             self.selection.remap(&self.listing.entries, &entries)
@@ -141,7 +276,7 @@ impl Pane {
             // The entry vanished underneath the editor.
             self.abandon_rename(cx);
         }
-        self.apply_rows(projected);
+        self.set_projection(projected);
         if !same_folder {
             self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
@@ -153,14 +288,13 @@ impl Pane {
             took: started.elapsed(),
         };
         self.changed(cx);
-        true
     }
 
     fn apply_metadata(
         &mut self,
         generation: u64,
-        entries: Arc<Vec<Entry>>,
-        projected: Option<(View, Vec<u32>)>,
+        entries: Arc<[Entry]>,
+        projected: Option<Projection>,
         cx: &mut Context<Self>,
     ) {
         if generation != self.generation {
@@ -168,11 +302,12 @@ impl Pane {
         }
         // Same entries in the same order, now with metadata, so selection indices hold.
         self.listing.entries = entries;
-        match projected {
-            Some(projected) => self.apply_rows(projected),
-            // The sort changed to size or date while metadata loaded.
-            None if self.view.orders_by_metadata() => self.reproject(),
-            None => {}
+        if self.view.orders_by_metadata() && self.reproject_task.is_none() {
+            match projected {
+                Some(projected) if projected.view == self.view => self.set_projection(projected),
+                // The view changed while metadata loaded.
+                _ => self.request_reprojection(false, cx),
+            }
         }
         self.finish_load(cx);
     }
@@ -251,6 +386,7 @@ impl Pane {
         if generation != self.generation {
             return;
         }
+        self.cancel_reprojection();
         let message = format!("Cannot open {}: {error}", self.dir().display());
         self.listing = Listing {
             dir: self.dir().to_path_buf(),
@@ -270,4 +406,110 @@ pub(super) struct Watch {
     dir: PathBuf,
     /// Owns the `DirWatcher` once registered; dropping it stops watching.
     _task: Task<()>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use file_explorer_core::SortField;
+    use gpui_kit::TestAppContext;
+
+    #[gpui_kit::test]
+    fn stale_reprojections_cannot_publish_rows(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("file"), b"").unwrap();
+        let pane = cx.update(|cx| {
+            cx.set_global(LiveRefresh(false));
+            cx.new(|cx| Pane::new(dir.path().to_path_buf(), cx))
+        });
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            pane.update(cx, |pane, cx| {
+                let revision = pane.revision();
+                let counts = pane.counts();
+                assert_eq!(pane.rows(), [0]);
+
+                for (listing_generation, reproject_generation, view, stale) in [
+                    (
+                        pane.generation - 1,
+                        pane.reproject_generation,
+                        pane.view.clone(),
+                        "listing generation",
+                    ),
+                    (
+                        pane.generation,
+                        pane.reproject_generation - 1,
+                        pane.view.clone(),
+                        "reprojection generation",
+                    ),
+                    (
+                        pane.generation,
+                        pane.reproject_generation,
+                        View {
+                            filter: "absent".into(),
+                            ..pane.view.clone()
+                        },
+                        "view",
+                    ),
+                ] {
+                    pane.apply_reprojection(
+                        listing_generation,
+                        reproject_generation,
+                        Arc::downgrade(&pane.listing.entries),
+                        Projection {
+                            view,
+                            rows: Vec::new(),
+                            counts: Counts::default(),
+                        },
+                        false,
+                        cx,
+                    );
+                    assert_eq!(pane.rows(), [0], "stale {stale} replaced rows");
+                    assert_eq!(pane.counts(), counts, "stale {stale} replaced counts");
+                    assert_eq!(
+                        pane.revision(),
+                        revision,
+                        "stale {stale} notified observers"
+                    );
+                }
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn pending_size_sort_uses_the_new_metadata_snapshot(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), b"1").unwrap();
+        std::fs::write(dir.path().join("b"), b"12").unwrap();
+        let pane = cx.update(|cx| {
+            cx.set_global(LiveRefresh(false));
+            cx.set_global(ReprojectThreshold(1));
+            cx.new(|cx| Pane::new(dir.path().to_path_buf(), cx))
+        });
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            pane.update(cx, |pane, cx| {
+                pane.sort_by(SortField::Size, cx);
+                let mut entries = pane.entries().to_vec();
+                for entry in &mut entries {
+                    let metadata = entry.metadata.as_mut().unwrap();
+                    metadata.size = 3 - metadata.size;
+                }
+                pane.apply_metadata(pane.generation, entries.into(), None, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let pane = pane.read(cx);
+            let names: Vec<_> = pane
+                .rows()
+                .iter()
+                .map(|&row| pane.entries()[row as usize].name.as_str())
+                .collect();
+            assert_eq!(names, ["b", "a"]);
+        });
+    }
 }
