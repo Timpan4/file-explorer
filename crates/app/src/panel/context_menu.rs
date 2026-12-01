@@ -1,6 +1,7 @@
-use super::{Panel, ROW_HEIGHT};
+use super::Panel;
 use crate::actions::*;
 use crate::desktop_actions::{self, DesktopLaunch, OpenWithApp};
+use crate::file_list::ROW_HEIGHT;
 use crate::file_ops::{ClipboardMode, FileCommand};
 use crate::pane::Pane;
 use file_explorer_core::{EntryKind, TransferKind};

@@ -191,6 +191,66 @@ fn shows_prompt_preview_properties_and_selection_count(cx: &mut TestAppContext) 
     assert!(!rendered(cx, "inspector-text"));
 }
 
+/// Long lines wrap inside the inset frame by default; the wrap chip switches to one
+/// row per line with horizontal scrolling and back, and leaves the list focused.
+#[gpui_kit::test]
+fn text_preview_wraps_by_default_and_toggles_to_scrolling(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    fs::write(dir.path().join("long.txt"), "word ".repeat(2000)).expect("write");
+    fs::write(dir.path().join("short.txt"), "short").expect("write");
+    let (workspace, cx) = open(cx, dir.path());
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(960.0), gpui_kit::px(640.0)));
+    cx.simulate_keystrokes("down ctrl-i");
+    cx.run_until_parked();
+    assert_eq!(
+        shown_path(&workspace, cx),
+        Some(dir.path().join("long.txt"))
+    );
+
+    let bounds = |cx: &mut VisualTestContext, selector| {
+        cx.debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} is not rendered"))
+    };
+    let dock = bounds(cx, "inspector-dock");
+    let frame = bounds(cx, "inspector-text-frame");
+    // The scroll content: as wide as the frame when wrapping, as wide as the longest
+    // line when scrolling.
+    let wrapped = bounds(cx, "inspector-text");
+    assert_eq!(frame.right(), dock.right());
+    assert!(
+        wrapped.left() > frame.left() && wrapped.right() < frame.right(),
+        "the preview has no inset from the dock"
+    );
+
+    let chip = bounds(cx, "inspector-wrap").center();
+    cx.simulate_click(chip, Modifiers::none());
+    cx.run_until_parked();
+    let scrolled = bounds(cx, "inspector-text");
+    assert!(
+        scrolled.size.width > frame.size.width,
+        "without wrapping, a long line scrolls past the frame"
+    );
+    assert!(
+        wrapped.size.height > scrolled.size.height,
+        "wrapping breaks the long line into rows instead of cutting it"
+    );
+    assert!(list_focused(&workspace, cx), "the chip keeps list focus");
+
+    // The choice holds across selections.
+    cx.simulate_keystrokes("down up");
+    cx.run_until_parked();
+    assert_eq!(
+        shown_path(&workspace, cx),
+        Some(dir.path().join("long.txt"))
+    );
+    assert_eq!(bounds(cx, "inspector-text").size, scrolled.size);
+
+    let chip = bounds(cx, "inspector-wrap").center();
+    cx.simulate_click(chip, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(bounds(cx, "inspector-text"), wrapped);
+}
+
 /// Two changes in separate updates with no parking between them: the first load is
 /// still pending when the selection clears, and its result must not land.
 #[gpui_kit::test]
