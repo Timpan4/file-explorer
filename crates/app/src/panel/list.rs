@@ -23,7 +23,7 @@ use std::rc::Rc;
 /// tiles.
 #[derive(Clone, Default)]
 pub(super) struct GridState {
-    scroll: UniformListScrollHandle,
+    pub(super) scroll: UniformListScrollHandle,
     /// Columns of the last laid-out frame, so keyboard moves match what is shown.
     cols: Rc<Cell<usize>>,
     /// What the grid last scrolled to show.

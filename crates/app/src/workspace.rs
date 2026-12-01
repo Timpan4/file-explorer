@@ -344,6 +344,12 @@ impl Workspace {
                     }
                     PanelEvent::FileOperation(command) => this.file_operation(command, cx),
                     PanelEvent::DropTransfer(request) => this.enqueue(request.clone(), cx),
+                    PanelEvent::OpenInOtherPanel(dir) => {
+                        this.open_in_other_panel(panel, dir.clone(), window, cx)
+                    }
+                    PanelEvent::ToggleBookmarkPath(path) => {
+                        this.toggle_bookmark_path(path.clone(), cx)
+                    }
                 },
             );
         let focused = cx.on_focus_in(&focus, window, {
@@ -478,21 +484,39 @@ impl Workspace {
         }
     }
 
+    fn open_in_other_panel(
+        &mut self,
+        source: &Entity<Panel>,
+        dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(other) = self.panels.iter().position(|slot| &slot.panel != source) else {
+            self.add_panel(dir, window, cx);
+            return;
+        };
+        self.active = other;
+        let panel = self.active_panel().clone();
+        panel.update(cx, |panel, cx| panel.navigate(dir, window, cx));
+        self.focus_active(window, cx);
+    }
+
     fn toggle_bookmark(&mut self, _: &ToggleBookmark, _: &mut Window, cx: &mut Context<Self>) {
-        let pane = self.active_pane(cx);
-        let pane = pane.read(cx);
-        let path = pane.dir().to_path_buf();
+        let path = self.active_pane(cx).read(cx).dir().to_path_buf();
+        self.toggle_bookmark_path(path, cx);
+    }
+
+    fn toggle_bookmark_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if !remove_bookmark(&mut self.bookmarks, &path) {
-            add_bookmark(
-                &mut self.bookmarks,
-                Bookmark {
-                    path,
-                    label: pane.title(),
-                },
+            let label = path.file_name().map_or_else(
+                || path.display().to_string(),
+                |name| name.to_string_lossy().into_owned(),
             );
+            add_bookmark(&mut self.bookmarks, Bookmark { path, label });
             self.bookmarks_open = true;
         }
         self.save_bookmarks(cx);
+        cx.notify();
     }
 
     fn save_bookmarks(&mut self, cx: &mut Context<Self>) {

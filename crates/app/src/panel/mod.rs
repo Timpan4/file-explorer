@@ -34,6 +34,11 @@ pub(crate) enum PanelEvent {
     Visited(PathBuf),
     FileOperation(FileCommand),
     DropTransfer(TransferRequest),
+    /// Show a folder in the other panel, splitting the window first. The other panel
+    /// takes focus, as it does when a split opens.
+    OpenInOtherPanel(PathBuf),
+    /// Add the folder to the bookmarks, or remove it if it is already there.
+    ToggleBookmarkPath(PathBuf),
 }
 
 struct Tab {
