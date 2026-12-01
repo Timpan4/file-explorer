@@ -73,6 +73,12 @@ pub struct Counts {
     pub selected: usize,
 }
 
+/// Whether panes watch their folder for changes. Absent means on. Deterministic
+/// tests turn it off, because watcher threads wake tasks outside the test scheduler.
+pub struct LiveRefresh(pub bool);
+
+impl gpui_kit::Global for LiveRefresh {}
+
 struct Watch {
     dir: PathBuf,
     _watcher: fs::DirWatcher,
@@ -376,6 +382,9 @@ impl Pane {
     /// event storm (an archive extracting) costs one refresh per completed load.
     fn watch(&mut self, dir: &Path, cx: &mut Context<Self>) {
         self.watcher = None;
+        if cx.try_global::<LiveRefresh>().is_some_and(|live| !live.0) {
+            return;
+        }
         let (sender, mut receiver) = futures::channel::mpsc::unbounded::<()>();
         let armed = Arc::new(AtomicBool::new(true));
         let watcher = fs::watch_directory(dir, {

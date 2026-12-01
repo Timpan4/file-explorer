@@ -10,8 +10,9 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
+    IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use std::path::{Path, PathBuf};
 
@@ -192,6 +193,34 @@ impl Panel {
             }
             _ => {}
         }
+    }
+
+    /// Typing a printable character in the list starts filtering, as in File Pilot:
+    /// the character goes to the filter and focus follows it.
+    fn type_to_filter(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keystroke = &event.keystroke;
+        let modifiers = keystroke.modifiers;
+        if modifiers.control || modifiers.alt || modifiers.platform {
+            return;
+        }
+        let Some(typed) = keystroke.key_char.as_deref() else {
+            return;
+        };
+        if typed.trim().is_empty() || typed.chars().any(char::is_control) {
+            return;
+        }
+        let filter = format!("{}{typed}", self.filter.read(cx).value());
+        self.filter.update(cx, |input, cx| {
+            input.set_value(filter.clone(), window, cx);
+            input.focus(window, cx);
+        });
+        self.with_pane(cx, |pane, cx| pane.set_filter(&filter, cx));
+        cx.stop_propagation();
     }
 
     fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -490,6 +519,7 @@ impl Panel {
             .id("file-list")
             .key_context(FILE_LIST)
             .track_focus(&focus)
+            .on_key_down(cx.listener(Self::type_to_filter))
             .flex()
             .flex_col()
             .flex_1()
