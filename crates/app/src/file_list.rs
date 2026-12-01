@@ -216,7 +216,7 @@ fn name_cell(pane: &Entity<Pane>, entry: &Entry, cx: &App) -> AnyElement {
         .on_action(move |_: &Escape, window, cx| {
             pane.update(cx, |pane, cx| pane.cancel_rename(window, cx))
         })
-        .child(Input::new(input).xsmall())
+        .child(Input::new(input).id("rename-input").xsmall())
         .into_any_element()
 }
 

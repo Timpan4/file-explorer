@@ -1,13 +1,17 @@
-//! Inline rename driven through real key events in a headless window: F2, typing,
-//! Enter, Escape, focus loss, and Ctrl+Shift+N, with the result checked on disk.
+//! Inline rename driven through real key and pointer events in a headless window:
+//! F2, typing, Enter, Escape, clicks, focus loss, and Ctrl+Shift+N, with the result
+//! checked on disk.
 
 use file_explorer::Workspace;
 use file_explorer::pane::{Pane, PaneEvent};
-use gpui_kit::test::TestWindowExt;
+use gpui_kit::test::{TestEventExt, TestWindowExt};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Entity, Focusable as _, Point, TestAppContext,
-    Window, WindowBounds, WindowOptions, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Entity, Focusable as _, MouseButton, Point,
+    TestAppContext, Window, WindowBounds, WindowOptions, point, px, size,
 };
+
+/// Height of one list row (`file_list::ROW_HEIGHT`).
+const ROW_HEIGHT: f32 = 26.0;
 use std::cell::RefCell;
 use std::fs;
 use std::path::PathBuf;
@@ -311,4 +315,59 @@ fn new_folder_starts_rename_on_the_created_folder(cx: &mut TestAppContext) {
         assert_eq!(cursor_name(pane, cx).as_deref(), Some("Projects"));
         assert_eq!(dir_of(pane, cx), fixture.dir);
     });
+}
+
+#[gpui_kit::test]
+fn clicking_another_row_commits_and_keeps_the_click(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx, &["a.txt", "b.txt"], &[]);
+    fixture.act(cx, |pane, window, cx| {
+        put_cursor_on(pane, "a.txt", cx);
+        window.press("f2", cx);
+        window.input("c", cx);
+    });
+    fixture.act(cx, |_, window, cx| {
+        // The b.txt row sits directly below the editor on the a.txt row.
+        let below = window.find("rename-input").bounds().center() + point(px(0.), px(ROW_HEIGHT));
+        window.pointer_down(below, MouseButton::Left, cx);
+        window.pointer_up(below, MouseButton::Left, cx);
+    });
+
+    assert_eq!(fixture.names_on_disk(), ["b.txt", "c.txt"]);
+    fixture.act(cx, |pane, window, cx| {
+        assert_eq!(pane.read(cx).renaming(), None);
+        assert_eq!(
+            cursor_name(pane, cx).as_deref(),
+            Some("b.txt"),
+            "the clicked row stays selected"
+        );
+        assert!(pane.read(cx).focus.is_focused(window), "the list has focus");
+    });
+}
+
+#[gpui_kit::test]
+fn double_click_inside_the_editor_does_not_open_the_folder(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx, &[], &["photos"]);
+    fixture.act(cx, |pane, window, cx| {
+        put_cursor_on(pane, "photos", cx);
+        window.press("f2", cx);
+    });
+    fixture.act(cx, |_, window, cx| window.double_click("rename-input", cx));
+    fixture.act(cx, |pane, _, cx| {
+        assert_eq!(dir_of(pane, cx), fixture.dir, "the folder did not open");
+        assert_eq!(pane.read(cx).renaming(), Some("photos"));
+    });
+    assert_eq!(fixture.names_on_disk(), ["photos"]);
+}
+
+#[gpui_kit::test]
+fn edge_whitespace_in_an_existing_name_is_not_a_change(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx, &[" padded.txt"], &[]);
+    fixture.act(cx, |pane, window, cx| {
+        put_cursor_on(pane, " padded.txt", cx);
+        window.press("f2", cx);
+        window.press("enter", cx);
+    });
+    assert_eq!(fixture.names_on_disk(), [" padded.txt"]);
+    fixture.act(cx, |pane, _, cx| assert_eq!(pane.read(cx).renaming(), None));
+    assert!(fixture.failures.borrow().is_empty());
 }

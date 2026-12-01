@@ -596,8 +596,11 @@ impl Pane {
         if rename.committing {
             return true;
         }
-        let new_name = rename.input.read(cx).value().trim().to_string();
-        if new_name.is_empty() || new_name == rename.name {
+        let typed = rename.input.read(cx).value();
+        // Compare untrimmed first: an existing name with edge whitespace is unchanged
+        // when left as is, though the filesystem layer would trim it.
+        let new_name = typed.trim().to_string();
+        if typed.as_ref() == rename.name || new_name.is_empty() || new_name == rename.name {
             return false;
         }
         rename.committing = true;
