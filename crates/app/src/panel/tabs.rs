@@ -14,12 +14,21 @@ use std::path::PathBuf;
 impl Panel {
     pub fn open_tab(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let pane = cx.new(|cx| Pane::new(dir, cx));
+        self.push_tab(pane, window, cx);
+        self.activate(self.tabs.len() - 1, window, cx);
+    }
+
+    fn push_tab(
+        &mut self,
+        pane: gpui_kit::Entity<Pane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let subscription = cx.subscribe_in(&pane, window, Self::on_pane_event);
         self.tabs.push(Tab {
             pane,
             _subscription: subscription,
         });
-        self.activate(self.tabs.len() - 1, window, cx);
     }
 
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -140,5 +149,20 @@ impl Panel {
                         this.open_tab(dir, window, cx);
                     })),
             )
+    }
+
+    pub(crate) fn restore_tabs(
+        &mut self,
+        dirs: impl IntoIterator<Item = PathBuf>,
+        active: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for dir in dirs {
+            let pane = cx.new(|cx| Pane::new_deferred(dir, cx));
+            self.push_tab(pane, window, cx);
+        }
+        self.active = active;
+        self.sync_filter(window, cx);
     }
 }
