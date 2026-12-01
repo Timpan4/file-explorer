@@ -5,7 +5,9 @@ ADRs capture decisions that should not change by accident during normal feature 
 ## Current ADRs
 
 - [0001: Rust-owned filesystem boundary](0001-rust-owned-filesystem-boundary.md). Partly superseded by ADR 0002. The rule that Rust owns filesystem behavior still applies.
-- [0002: GPUI renderer, Linux first](0002-gpui-linux-first.md). The current decision.
+- [0002: GPUI renderer, Linux first](0002-gpui-linux-first.md). The renderer decision. ADRs 0003 and 0004 extend it.
+- [0003: Queued file operations](0003-queued-file-operations.md). Copy, cut, paste, conflicts, no-overwrite publish, and Trash retirement.
+- [0004: Desktop process launch](0004-desktop-process-launch.md). Open With and Open in Terminal, with no shell execution.
 
 ## Add an ADR before changing
 
