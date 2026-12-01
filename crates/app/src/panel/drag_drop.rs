@@ -1,0 +1,168 @@
+use super::{Panel, PanelEvent};
+use crate::pane::Pane;
+use file_explorer_core::{TransferKind, TransferRequest};
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, EntityId, ExternalPaths, InteractiveElement,
+    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement,
+    StyleRefinement, Styled as _, WeakEntity, Window, div,
+};
+use std::cell::OnceCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+struct DraggedEntries {
+    source_pane: EntityId,
+    paths: Vec<PathBuf>,
+}
+
+// GPUI takes the payload when building the row. Resolve the selection when the drag starts.
+type InternalDrag = OnceCell<DraggedEntries>;
+
+pub(crate) fn drag_row<E: StatefulInteractiveElement>(
+    row: E,
+    pane: Entity<Pane>,
+    index: u32,
+    path: PathBuf,
+) -> E {
+    row.on_drag(InternalDrag::new(), move |payload, _, _, cx| {
+        let entries = payload.get_or_init(|| {
+            let state = pane.read(cx);
+            let paths = if state.selection().is_selected(index) && state.entry_path(index) == path {
+                state.selected_paths()
+            } else {
+                vec![path.clone()]
+            };
+            DraggedEntries {
+                source_pane: pane.entity_id(),
+                paths,
+            }
+        });
+        let label = match entries.paths.as_slice() {
+            [path] => path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+                .into_owned(),
+            paths => format!("{} items", paths.len()),
+        };
+        cx.new(|_| DragBadge(label.into()))
+    })
+}
+
+struct DragBadge(SharedString);
+
+impl Render for DragBadge {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .max_w(window.viewport_size().width)
+            .truncate()
+            .rounded_sm()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .text_color(theme.popover_foreground)
+            .px_2()
+            .py_1()
+            .text_xs()
+            .child(self.0.clone())
+    }
+}
+
+pub(crate) struct DropTarget {
+    pub(crate) panel: WeakEntity<Panel>,
+    pub(crate) directory: PathBuf,
+    pub(crate) list_pane: Option<EntityId>,
+}
+
+impl DropTarget {
+    pub(crate) fn bind<E: InteractiveElement>(self, element: E) -> E {
+        let target = Rc::new(self);
+        element
+            .drag_over::<InternalDrag>({
+                let target = target.clone();
+                move |style, payload, _, cx| {
+                    if let Some(paths) = target.internal_paths(payload)
+                        && paths.iter().any(|path| target.accepts(path))
+                    {
+                        target_style(style, cx)
+                    } else {
+                        style
+                    }
+                }
+            })
+            .drag_over::<ExternalPaths>({
+                let target = target.clone();
+                move |style, payload, _, cx| {
+                    if external_paths(payload).any(|path| target.accepts(path)) {
+                        target_style(style, cx)
+                    } else {
+                        style
+                    }
+                }
+            })
+            .on_drop::<InternalDrag>({
+                let target = target.clone();
+                move |payload, window, cx| {
+                    if let Some(paths) = target.internal_paths(payload) {
+                        // Internal drops copy by default; Shift at release requests a move.
+                        let kind = if window.modifiers().shift {
+                            TransferKind::Move
+                        } else {
+                            TransferKind::Copy
+                        };
+                        target.enqueue(paths, kind, cx);
+                    }
+                }
+            })
+            .on_drop::<ExternalPaths>(move |payload, _, cx| {
+                target.enqueue(external_paths(payload), TransferKind::Copy, cx);
+            })
+    }
+
+    fn internal_paths<'a>(&self, payload: &'a InternalDrag) -> Option<&'a [PathBuf]> {
+        let entries = payload.get()?;
+        (self.list_pane != Some(entries.source_pane)).then_some(&entries.paths)
+    }
+
+    fn accepts(&self, source: &Path) -> bool {
+        source.file_name().is_some()
+            && source.parent() != Some(self.directory.as_path())
+            && !self.directory.starts_with(source)
+    }
+
+    fn enqueue<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a PathBuf>,
+        kind: TransferKind,
+        cx: &mut App,
+    ) {
+        let sources: Vec<_> = paths
+            .into_iter()
+            .filter(|path| self.accepts(path))
+            .cloned()
+            .collect();
+        if !sources.is_empty() {
+            self.panel
+                .update(cx, |_, cx| {
+                    cx.emit(PanelEvent::DropTransfer(TransferRequest {
+                        id: 0,
+                        kind,
+                        sources,
+                        destination: Some(self.directory.clone()),
+                    }));
+                })
+                .ok();
+        }
+    }
+}
+
+fn external_paths(payload: &ExternalPaths) -> impl Iterator<Item = &PathBuf> {
+    payload.paths().iter().filter(|path| path.is_absolute())
+}
+
+fn target_style(style: StyleRefinement, cx: &App) -> StyleRefinement {
+    let theme = cx.theme();
+    style.border_color(theme.blue).bg(theme.tokens.drop_target)
+}

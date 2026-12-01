@@ -1,4 +1,4 @@
-use crate::{Entry, natural_cmp};
+use crate::{Entry, fuzzy::fuzzy_score, natural_cmp};
 use std::cmp::Ordering;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -70,15 +70,19 @@ impl View {
 
 /// Computes the visible rows: indices into `entries`, filtered and sorted.
 ///
-/// Folders always group first regardless of direction. The filter is a
-/// case-insensitive substring match on the name; an empty filter keeps everything.
+/// Folders always group first regardless of direction. The filter matches names
+/// by case-insensitive substring or fuzzy subsequence without changing their order.
 pub fn project(entries: &[Entry], filter: &str, show_hidden: bool, sort: SortSpec) -> Vec<u32> {
     let needle = filter.trim().to_lowercase();
     let mut rows: Vec<u32> = entries
         .iter()
         .enumerate()
         .filter(|(_, entry)| show_hidden || !entry.hidden)
-        .filter(|(_, entry)| needle.is_empty() || entry.name.to_lowercase().contains(&needle))
+        .filter(|(_, entry)| {
+            needle.is_empty()
+                || entry.name.to_lowercase().contains(&needle)
+                || fuzzy_score(&needle, &entry.name).is_some()
+        })
         .map(|(index, _)| index as u32)
         .collect();
 
@@ -180,6 +184,31 @@ mod tests {
 
         let rows = project(&entries, "report", true, SortSpec::default());
         assert_eq!(names(&entries, &rows), [".hidden-report", "Report.PDF"]);
+    }
+
+    #[test]
+    fn fuzzy_filter_preserves_folders_first_and_the_active_sort() {
+        let entries = [
+            file("fexp.txt", 1),
+            file("file-explorer", 9),
+            Entry::new("FileExports", EntryKind::Directory),
+            file("explorer-file", 10),
+        ];
+        let sort = SortSpec {
+            field: SortField::Size,
+            direction: SortDirection::Descending,
+        };
+        let rows = project(&entries, " FeXp ", false, sort);
+        assert_eq!(
+            names(&entries, &rows),
+            ["FileExports", "file-explorer", "fexp.txt"]
+        );
+
+        let rows = project(&entries, "  ", false, sort);
+        assert_eq!(
+            names(&entries, &rows),
+            ["FileExports", "explorer-file", "file-explorer", "fexp.txt"]
+        );
     }
 
     #[test]

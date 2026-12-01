@@ -1,7 +1,10 @@
 //! Rendering of one pane's details list: the column header and the virtualized rows.
 
+use crate::file_ops::FileClipboard;
 use crate::format;
 use crate::pane::{LoadState, Pane};
+use crate::panel::Panel;
+use crate::panel::drag_drop::{DropTarget, drag_row};
 use file_explorer_core::{Entry, EntryKind, SortDirection, SortField};
 use file_explorer_fs::icons::{IconCatalog, IconNames};
 use gpui_kit::component::input::{Escape, Input};
@@ -9,8 +12,8 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Theme}
 use gpui_kit::{
     AnyElement, App, Asset, ClickEvent, ElementId, Entity, ImageCacheError, ImgResourceLoader,
     InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Pixels,
-    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div, img,
-    prelude::FluentBuilder as _, px, uniform_list,
+    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, WeakEntity,
+    Window, div, img, prelude::FluentBuilder as _, px, uniform_list,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -132,48 +135,71 @@ pub fn header(pane: &Entity<Pane>, columns: Columns, cx: &App) -> impl IntoEleme
         })
 }
 
-pub fn body(
+pub(crate) struct Interactions<F> {
+    pub(crate) open_context_menu: F,
+    pub(crate) panel: WeakEntity<Panel>,
+    pub(crate) clipboard: Entity<FileClipboard>,
+}
+
+pub(crate) fn body(
     pane: &Entity<Pane>,
     columns: Columns,
-    open_context_menu: impl Fn(usize, &MouseDownEvent, &mut Window, &mut App) + Clone + 'static,
+    interactions: Interactions<
+        impl Fn(usize, &MouseDownEvent, &mut Window, &mut App) + Clone + 'static,
+    >,
     cx: &App,
 ) -> AnyElement {
     let state = pane.read(cx);
     if let LoadState::Failed(message) = state.load_state() {
         return empty_message(message.clone(), cx);
     }
-    if state.rows().is_empty() && matches!(state.load_state(), LoadState::Ready { .. }) {
-        let message = if state.filter().is_empty() {
-            "This folder is empty"
+    let target = DropTarget {
+        panel: interactions.panel.clone(),
+        directory: state.dir().to_path_buf(),
+        list_pane: Some(pane.entity_id()),
+    };
+    let show_previous = state.is_showing_previous_folder();
+    let contents =
+        if state.rows().is_empty() && matches!(state.load_state(), LoadState::Ready { .. }) {
+            let message = if state.filter().is_empty() {
+                "This folder is empty"
+            } else {
+                "No items match the filter"
+            };
+            empty_message(message, cx)
         } else {
-            "No items match the filter"
-        };
-        return empty_message(message, cx);
-    }
-
-    let row_count = state.rows().len();
-    let scroll = state.scroll.clone();
-    let pane_for_rows = pane.clone();
-    uniform_list("file-rows", row_count, move |range, _window, cx| {
-        let rows = pane_for_rows.read(cx).rows();
-        range
-            .filter_map(|position| {
-                let entry_index = *rows.get(position)?;
-                Some(row(
-                    &pane_for_rows,
-                    position,
-                    entry_index,
-                    columns,
-                    open_context_menu.clone(),
-                    cx,
-                ))
+            let row_count = state.rows().len();
+            let scroll = state.scroll.clone();
+            let pane = pane.clone();
+            uniform_list("file-rows", row_count, move |range, _window, cx| {
+                let rows = pane.read(cx).rows();
+                range
+                    .filter_map(|position| {
+                        let entry_index = *rows.get(position)?;
+                        Some(row(
+                            &pane,
+                            position,
+                            entry_index,
+                            columns,
+                            &interactions,
+                            cx,
+                        ))
+                    })
+                    .collect()
             })
-            .collect()
-    })
-    .track_scroll(&scroll)
-    .size_full()
-    .px_1()
-    .into_any_element()
+            .track_scroll(&scroll)
+            .size_full()
+            .px_1()
+            .into_any_element()
+        };
+
+    div()
+        .size_full()
+        .border_1()
+        .border_color(cx.theme().border.opacity(0.0))
+        .when(!show_previous, |el| target.bind(el))
+        .child(contents)
+        .into_any_element()
 }
 
 fn empty_message(message: impl Into<SharedString>, cx: &App) -> AnyElement {
@@ -193,13 +219,19 @@ fn row(
     position: usize,
     entry_index: u32,
     columns: Columns,
-    open_context_menu: impl Fn(usize, &MouseDownEvent, &mut Window, &mut App) + 'static,
+    interactions: &Interactions<
+        impl Fn(usize, &MouseDownEvent, &mut Window, &mut App) + Clone + 'static,
+    >,
     cx: &App,
 ) -> AnyElement {
     let state = pane.read(cx);
     let entry = &state.entries()[entry_index as usize];
     let selected = state.selection().is_selected(entry_index);
+    let preserve_on_drag = selected && state.selection().len() > 1;
     let cursor = state.selection().cursor() == Some(entry_index);
+    let path = state.entry_path(entry_index);
+    let cut = interactions.clipboard.read(cx).is_cut(&path);
+    let open_context_menu = interactions.open_context_menu.clone();
     let theme = cx.theme();
     let pane_for_click = pane.clone();
     let icon = row_icon(pane, entry_index, entry, cx);
@@ -236,7 +268,7 @@ fn row(
         .rounded(px(4.0))
         .text_sm()
         .border_1()
-        .border_color(gpui_kit::transparent_black())
+        .border_color(theme.border.opacity(0.0))
         .when(selected, |el| el.bg(selection_fill(theme)))
         .when(!selected, |el| el.hover(|style| style.bg(theme.list_hover)))
         .when(cursor, |el| el.border_color(theme.blue))
@@ -245,6 +277,9 @@ fn row(
             let pane = pane_for_click.clone();
             move |event, _window, cx| {
                 let modifiers = event.modifiers;
+                if preserve_on_drag && !modifiers.control && !modifiers.shift {
+                    return;
+                }
                 pane.update(cx, |pane, cx| {
                     pane.click_row(position, modifiers.control, modifiers.shift, cx)
                 });
@@ -255,9 +290,29 @@ fn row(
             open_context_menu(position, event, window, cx);
         })
         .on_click(move |event: &ClickEvent, _window, cx| {
+            if preserve_on_drag
+                && let ClickEvent::Mouse(click) = event
+                && !click.down.modifiers.control
+                && !click.down.modifiers.shift
+            {
+                pane_for_click.update(cx, |pane, cx| pane.click_row(position, false, false, cx));
+            }
             if event.click_count() >= 2 {
                 pane_for_click.update(cx, |pane, cx| pane.open_row(position, cx));
             }
+        })
+        .when(!state.is_showing_previous_folder(), |el| {
+            el.when(entry.kind.is_navigable(), |el| {
+                DropTarget {
+                    panel: interactions.panel.clone(),
+                    directory: path.clone(),
+                    list_pane: None,
+                }
+                .bind(el)
+            })
+            .when(state.rename_input(&entry.raw_name).is_none(), |el| {
+                drag_row(el, pane.clone(), entry_index, path)
+            })
         })
         .child(
             div()
@@ -267,6 +322,10 @@ fn row(
                 .items_center()
                 .gap_2()
                 .px_2()
+                .when(cut, |el| {
+                    el.opacity(0.5)
+                        .debug_selector(|| format!("cut-file-row-{}", entry.name))
+                })
                 .child(icon)
                 .child(name_cell(pane, entry, cx)),
         )

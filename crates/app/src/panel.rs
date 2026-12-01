@@ -4,10 +4,10 @@
 
 use crate::actions::*;
 use crate::file_list::{self, Columns, ROW_HEIGHT};
-use crate::file_ops::{ClipboardMode, FileCommand};
+use crate::file_ops::{ClipboardMode, FileClipboard, FileCommand};
 use crate::pane::{LoadState, Pane, PaneEvent};
 use context_menu::ContextMenu;
-use file_explorer_core::TransferKind;
+use file_explorer_core::{TransferKind, TransferRequest};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -28,6 +28,7 @@ const CRUMB_PAD: Pixels = px(6.0);
 const CRUMB_MENU: Pixels = px(24.0);
 
 mod context_menu;
+pub(crate) mod drag_drop;
 
 pub(crate) enum PanelEvent {
     /// The panel's last tab was closed.
@@ -35,6 +36,7 @@ pub(crate) enum PanelEvent {
     /// One of the panel's tabs arrived at a folder.
     Visited(PathBuf),
     FileOperation(FileCommand),
+    DropTransfer(TransferRequest),
 }
 
 struct Tab {
@@ -52,6 +54,7 @@ pub struct Panel {
     /// Last failed action, shown in the bottom bar until the next navigation.
     error: Option<String>,
     context_menu: Option<ContextMenu>,
+    clipboard: Entity<FileClipboard>,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -60,11 +63,22 @@ impl EventEmitter<PanelEvent> for Panel {}
 
 impl Panel {
     pub fn new(start: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let clipboard = cx.new(|_| FileClipboard::default());
+        Self::with_clipboard(start, clipboard, window, cx)
+    }
+
+    pub(crate) fn with_clipboard(
+        start: PathBuf,
+        clipboard: Entity<FileClipboard>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let address = cx.new(|cx| InputState::new(window, cx));
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
         let subscriptions = vec![
             cx.subscribe_in(&address, window, Self::on_address_event),
             cx.subscribe_in(&filter, window, Self::on_filter_event),
+            cx.observe(&clipboard, |_, _, cx| cx.notify()),
         ];
         let mut panel = Self {
             tabs: Vec::new(),
@@ -74,6 +88,7 @@ impl Panel {
             filter,
             error: None,
             context_menu: None,
+            clipboard,
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
@@ -663,6 +678,7 @@ impl Panel {
         let dimmed = state.is_showing_previous_folder();
         let pane_id = pane.entity_id();
         let panel = cx.weak_entity();
+        let clipboard = self.clipboard.clone();
         div()
             .id("file-list")
             .key_context(FILE_LIST)
@@ -791,7 +807,16 @@ impl Panel {
                                     })
                                     .ok();
                             })
-                            .child(file_list::body(&pane, columns, open_row_menu, cx))
+                            .child(file_list::body(
+                                &pane,
+                                columns,
+                                file_list::Interactions {
+                                    open_context_menu: open_row_menu,
+                                    panel: panel.clone(),
+                                    clipboard: clipboard.clone(),
+                                },
+                                cx,
+                            ))
                             .vertical_scrollbar(&scroll),
                     )
             }))
