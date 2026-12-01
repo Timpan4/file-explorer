@@ -96,6 +96,7 @@ pub fn header(pane: &Entity<Pane>, columns: Columns, cx: &App) -> impl IntoEleme
         let pane = pane.clone();
         div()
             .id(id)
+            .debug_selector(|| id.to_string())
             .flex()
             .items_center()
             .gap_1()
@@ -334,13 +335,23 @@ fn row(
                 .child(name_cell(pane, entry, cx)),
         )
         .when(columns.modified, |el| {
-            el.child(cell(modified, MODIFIED_WIDTH, theme.muted_foreground))
+            el.child(
+                cell(modified, MODIFIED_WIDTH, theme.muted_foreground)
+                    .debug_selector(|| format!("modified-cell-{}", entry.name)),
+            )
         })
         .when(columns.kind, |el| {
-            el.child(cell(kind, TYPE_WIDTH, theme.muted_foreground))
+            el.child(
+                cell(kind, TYPE_WIDTH, theme.muted_foreground)
+                    .debug_selector(|| format!("type-cell-{}", entry.name)),
+            )
         })
         .when(columns.size, |el| {
-            el.child(cell(size, SIZE_WIDTH, theme.muted_foreground).justify_end())
+            el.child(
+                cell(size, SIZE_WIDTH, theme.muted_foreground)
+                    .justify_end()
+                    .debug_selector(|| format!("size-cell-{}", entry.name)),
+            )
         })
         .into_any_element()
 }
