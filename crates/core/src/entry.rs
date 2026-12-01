@@ -53,6 +53,18 @@ impl Entry {
         self
     }
 
+    /// Fills missing metadata in `next` from same-named entries of `previous`, so a
+    /// refresh keeps showing sizes and dates until the new metadata pass lands.
+    pub fn carry_metadata(previous: &[Entry], next: &mut [Entry]) {
+        let by_name: std::collections::HashMap<&str, Metadata> = previous
+            .iter()
+            .filter_map(|entry| Some((entry.name.as_str(), entry.metadata?)))
+            .collect();
+        for entry in next.iter_mut().filter(|entry| entry.metadata.is_none()) {
+            entry.metadata = by_name.get(entry.name.as_str()).copied();
+        }
+    }
+
     /// Lower-cased extension used for the "Type" column and type sorting.
     pub fn extension(&self) -> Option<&str> {
         if self.kind.is_navigable() {
@@ -60,5 +72,37 @@ impl Entry {
         }
         let (stem, extension) = self.name.rsplit_once('.')?;
         (!stem.is_empty() && !extension.is_empty()).then_some(extension)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn carry_metadata_fills_by_name_only() {
+        let metadata = Metadata {
+            size: 7,
+            modified: None,
+        };
+        let previous = vec![Entry::new("kept", EntryKind::File).with_metadata(metadata)];
+        let mut next = vec![
+            Entry::new("kept", EntryKind::File),
+            Entry::new("new", EntryKind::File),
+        ];
+        Entry::carry_metadata(&previous, &mut next);
+        assert_eq!(next[0].metadata, Some(metadata));
+        assert_eq!(next[1].metadata, None);
+    }
+
+    #[test]
+    fn extension_ignores_dotfiles_and_folders() {
+        assert_eq!(
+            Entry::new("a.tar.gz", EntryKind::File).extension(),
+            Some("gz")
+        );
+        assert_eq!(Entry::new(".bashrc", EntryKind::File).extension(), None);
+        assert_eq!(Entry::new("v1.2", EntryKind::Directory).extension(), None);
+        assert!(Entry::new(".git", EntryKind::Directory).hidden);
     }
 }

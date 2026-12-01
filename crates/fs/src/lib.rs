@@ -4,10 +4,12 @@
 mod listing;
 mod ops;
 mod places;
+mod watch;
 
 pub use listing::{list_directory, read_metadata};
 pub use ops::{create_folder, rename, trash};
 pub use places::{Place, PlaceKind, home_dir, places};
+pub use watch::{DirWatcher, watch_directory};
 
 /// Set by the owner when a newer request supersedes this one.
 pub type CancelFlag = std::sync::atomic::AtomicBool;

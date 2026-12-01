@@ -51,6 +51,13 @@ pub struct Pane {
     select_after_load: Option<String>,
     /// Folder and file totals, recomputed with the rows.
     counts: Counts,
+    /// A load (listing or metadata pass) is running.
+    in_flight: bool,
+    /// The folder changed on disk while a load was running; refresh once it ends.
+    refresh_pending: bool,
+    /// Live updates for `listing.dir`. `None` when the folder cannot be watched;
+    /// manual refresh still works.
+    watcher: Option<Watch>,
     _load_task: Option<Task<()>>,
     pub scroll: UniformListScrollHandle,
     pub focus: FocusHandle,
@@ -64,6 +71,12 @@ pub struct Counts {
     pub visible_folders: usize,
     pub visible_files: usize,
     pub selected: usize,
+}
+
+struct Watch {
+    dir: PathBuf,
+    _watcher: fs::DirWatcher,
+    _task: Task<()>,
 }
 
 impl EventEmitter<PaneEvent> for Pane {}
@@ -88,6 +101,9 @@ impl Pane {
             cancel: Arc::default(),
             select_after_load: None,
             counts: Counts::default(),
+            in_flight: false,
+            refresh_pending: false,
+            watcher: None,
             _load_task: None,
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
@@ -244,14 +260,23 @@ impl Pane {
         let generation = self.generation;
         let cancel = self.cancel.clone();
         let dir = self.dir().to_path_buf();
+        let previous = (self.listing.dir == dir).then(|| self.listing.entries.clone());
+        self.in_flight = true;
+        self.refresh_pending = false;
         cx.notify();
 
         self._load_task = Some(cx.spawn(async move |this, cx| {
             let started = Instant::now();
             let listing = {
                 let (dir, cancel) = (dir.clone(), cancel.clone());
-                cx.background_spawn(async move { fs::list_directory(&dir, &cancel) })
-                    .await
+                cx.background_spawn(async move {
+                    let mut entries = fs::list_directory(&dir, &cancel)?;
+                    if let Some(previous) = previous {
+                        Entry::carry_metadata(&previous, &mut entries);
+                    }
+                    Ok::<_, FsError>(entries)
+                })
+                .await
             };
             let entries = match listing {
                 Ok(entries) => Arc::new(entries),
@@ -295,15 +320,22 @@ impl Pane {
         } else {
             Selection::default()
         };
-        self.listing = Listing { dir, entries };
-        if let Some(name) = self.select_after_load.take() {
-            self.selection.select_name(&self.listing.entries, &name);
+        if !same_folder || self.watcher.is_none() {
+            self.watch(&dir, cx);
         }
+        self.listing = Listing { dir, entries };
+        let selected_by_name = self
+            .select_after_load
+            .take()
+            .is_some_and(|name| self.selection.select_name(&self.listing.entries, &name));
         self.reproject();
         if !same_folder {
             self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
-        self.scroll_to_cursor();
+        // A background refresh must not yank the view back to the cursor.
+        if !same_folder || selected_by_name {
+            self.scroll_to_cursor();
+        }
         self.load = LoadState::Ready {
             took: started.elapsed(),
         };
@@ -327,7 +359,66 @@ impl Pane {
         if matches!(self.sort.field, SortField::Size | SortField::Modified) {
             self.reproject();
         }
-        cx.notify();
+        self.finish_load(cx);
+    }
+
+    fn finish_load(&mut self, cx: &mut Context<Self>) {
+        self.in_flight = false;
+        if self.refresh_pending {
+            self.load(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Replaces the watcher with one for `dir`. Change signals coalesce: the watcher
+    /// thread sends one wake-up and stays quiet until this side re-arms it, so an
+    /// event storm (an archive extracting) costs one refresh per completed load.
+    fn watch(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        self.watcher = None;
+        let (sender, mut receiver) = futures::channel::mpsc::unbounded::<()>();
+        let armed = Arc::new(AtomicBool::new(true));
+        let watcher = fs::watch_directory(dir, {
+            let armed = armed.clone();
+            move || {
+                if armed.swap(false, Ordering::AcqRel) {
+                    sender.unbounded_send(()).ok();
+                }
+            }
+        });
+        let Ok(watcher) = watcher else {
+            return;
+        };
+        let task = cx.spawn(async move |this, cx| {
+            use futures::StreamExt as _;
+            while receiver.next().await.is_some() {
+                armed.store(true, Ordering::Release);
+                let alive = this.update(cx, |pane, cx| pane.on_disk_change(cx));
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+        self.watcher = Some(Watch {
+            dir: dir.to_path_buf(),
+            _watcher: watcher,
+            _task: task,
+        });
+    }
+
+    fn on_disk_change(&mut self, cx: &mut Context<Self>) {
+        let watching_current = self
+            .watcher
+            .as_ref()
+            .is_some_and(|watch| watch.dir == self.dir());
+        if !watching_current {
+            return;
+        }
+        if self.in_flight {
+            self.refresh_pending = true;
+        } else {
+            self.load(cx);
+        }
     }
 
     fn fail_load(&mut self, generation: u64, error: &FsError, cx: &mut Context<Self>) {
@@ -342,8 +433,10 @@ impl Pane {
         self.rows.clear();
         self.counts = Counts::default();
         self.selection.clear();
+        self.watcher = None;
         self.load = LoadState::Failed(message);
-        cx.notify();
+        self.refresh_pending = false;
+        self.finish_load(cx);
     }
 
     // Projection

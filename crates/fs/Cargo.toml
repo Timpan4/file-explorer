@@ -9,6 +9,7 @@ description = "Filesystem IO for the explorer: listing, metadata, places, and fi
 [dependencies]
 file-explorer-core.workspace = true
 trash = "5.4.0"
+notify = { version = "9.0.0", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
