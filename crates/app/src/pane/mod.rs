@@ -1,0 +1,389 @@
+//! One tab's folder view: what is listed, how it is projected, what is selected, and
+//! the background load that keeps it current.
+
+use file_explorer_core::{Entry, History, Selection, SortField, SortSpec, View};
+use gpui_kit::{
+    AnyWindowHandle, Context, EventEmitter, FocusHandle, ScrollStrategy, Task,
+    UniformListScrollHandle,
+};
+use load::Watch;
+use rename::Rename;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+pub enum PaneEvent {
+    /// The pane's folder changed; the address bar follows it.
+    Navigated,
+    /// A filesystem action failed; the workspace shows the message.
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum LoadState {
+    Loading { since: Instant },
+    Ready { took: Duration },
+    Failed(String),
+}
+
+/// The entries of `dir` as last read. Kept visible while a refresh of the same
+/// folder runs, then swapped in one step.
+struct Listing {
+    dir: PathBuf,
+    entries: Arc<Vec<Entry>>,
+}
+
+mod file_ops;
+mod load;
+mod rename;
+
+pub struct Pane {
+    history: History,
+    listing: Listing,
+    /// Visible rows: indices into `listing.entries` in display order.
+    rows: Vec<u32>,
+    /// Filter, sort, and hidden-file setting that decide `rows`.
+    view: View,
+    selection: Selection,
+    load: LoadState,
+    /// Bumped per load; results from an older load are dropped.
+    generation: u64,
+    cancel: Arc<AtomicBool>,
+    /// Name to select once the next listing arrives (the folder we came up from, a
+    /// newly created folder).
+    select_after_load: Option<String>,
+    /// Folder and file totals, recomputed with the rows.
+    counts: Counts,
+    /// A load (listing or metadata pass) is running.
+    in_flight: bool,
+    /// The folder changed on disk while a load was running; refresh once it ends.
+    refresh_pending: bool,
+    /// Live updates for `listing.dir`. `None` when the folder cannot be watched;
+    /// manual refresh still works.
+    watcher: Option<Watch>,
+    /// Entry to start renaming once the next listing arrives (a newly created folder).
+    rename_after_load: Option<(String, AnyWindowHandle)>,
+    rename: Option<Rename>,
+    _load_task: Option<Task<()>>,
+    pub scroll: UniformListScrollHandle,
+    pub focus: FocusHandle,
+}
+
+/// Status bar numbers for the current listing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub folders: usize,
+    pub files: usize,
+    pub visible_folders: usize,
+    pub visible_files: usize,
+    pub selected: usize,
+}
+
+/// Whether panes watch their folder for changes. Absent means on. Deterministic
+/// tests turn it off, because watcher threads wake tasks outside the test scheduler.
+pub struct LiveRefresh(pub bool);
+
+impl gpui_kit::Global for LiveRefresh {}
+
+impl EventEmitter<PaneEvent> for Pane {}
+
+impl Pane {
+    pub fn new(dir: PathBuf, cx: &mut Context<Self>) -> Self {
+        let mut pane = Self {
+            history: History::new(dir.clone()),
+            listing: Listing {
+                dir,
+                entries: Arc::default(),
+            },
+            rows: Vec::new(),
+            view: View::default(),
+            selection: Selection::default(),
+            load: LoadState::Loading {
+                since: Instant::now(),
+            },
+            generation: 0,
+            cancel: Arc::default(),
+            select_after_load: None,
+            counts: Counts::default(),
+            in_flight: false,
+            refresh_pending: false,
+            watcher: None,
+            rename_after_load: None,
+            rename: None,
+            _load_task: None,
+            scroll: UniformListScrollHandle::new(),
+            focus: cx.focus_handle(),
+        };
+        pane.load(cx);
+        pane
+    }
+
+    pub fn dir(&self) -> &Path {
+        self.history.current()
+    }
+
+    pub fn title(&self) -> String {
+        let dir = self.dir();
+        dir.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| dir.display().to_string())
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.listing.entries
+    }
+
+    pub fn rows(&self) -> &[u32] {
+        &self.rows
+    }
+
+    pub fn selection(&self) -> &Selection {
+        &self.selection
+    }
+
+    pub fn counts(&self) -> Counts {
+        Counts {
+            selected: self.selection.len(),
+            ..self.counts
+        }
+    }
+
+    pub fn sort(&self) -> SortSpec {
+        self.view.sort
+    }
+
+    pub fn load_state(&self) -> &LoadState {
+        &self.load
+    }
+
+    pub fn show_hidden(&self) -> bool {
+        self.view.show_hidden
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        self.history.can_go_back()
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        self.history.can_go_forward()
+    }
+
+    /// True when the visible list belongs to a folder other than the current one,
+    /// which happens while the first load of a newly visited folder runs.
+    pub fn is_showing_previous_folder(&self) -> bool {
+        self.listing.dir != self.dir()
+    }
+
+    pub fn entry_path(&self, entry: u32) -> PathBuf {
+        self.listing
+            .dir
+            .join(&self.listing.entries[entry as usize].name)
+    }
+
+    pub fn selected_paths(&self) -> Vec<PathBuf> {
+        self.selection
+            .selected_in(&self.rows)
+            .into_iter()
+            .map(|entry| self.entry_path(entry))
+            .collect()
+    }
+
+    // Navigation
+
+    pub fn navigate(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        self.history.visit(dir);
+        self.after_navigation(cx);
+    }
+
+    pub fn go_back(&mut self, cx: &mut Context<Self>) {
+        if self.history.back().is_some() {
+            self.after_navigation(cx);
+        }
+    }
+
+    pub fn go_forward(&mut self, cx: &mut Context<Self>) {
+        if self.history.forward().is_some() {
+            self.after_navigation(cx);
+        }
+    }
+
+    pub fn go_up(&mut self, cx: &mut Context<Self>) {
+        let current = self.dir().to_path_buf();
+        let Some(parent) = current.parent() else {
+            return;
+        };
+        let child = current
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
+        self.history.visit(parent.to_path_buf());
+        self.after_navigation(cx);
+        self.select_after_load = child;
+    }
+
+    fn after_navigation(&mut self, cx: &mut Context<Self>) {
+        self.leave_rename(cx);
+        self.view.filter.clear();
+        self.select_after_load = None;
+        self.rename_after_load = None;
+        self.load(cx);
+        cx.emit(PaneEvent::Navigated);
+    }
+
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.load(cx);
+    }
+
+    /// Opens the entry at display position `position`: folders navigate, files go
+    /// to the system default application.
+    pub fn open_row(&mut self, position: usize, cx: &mut Context<Self>) {
+        let Some(&entry) = self.rows.get(position) else {
+            return;
+        };
+        let path = self.entry_path(entry);
+        if self.listing.entries[entry as usize].kind.is_navigable() {
+            self.navigate(path, cx);
+        } else {
+            cx.open_with_system(&path);
+        }
+    }
+
+    pub fn open_cursor(&mut self, cx: &mut Context<Self>) {
+        if let Some(position) = self.selection.cursor_position(&self.rows) {
+            self.open_row(position, cx);
+        }
+    }
+
+    // Projection
+
+    pub fn set_filter(&mut self, filter: &str, cx: &mut Context<Self>) {
+        if self.view.filter == filter {
+            return;
+        }
+        self.view.filter = filter.to_string();
+        self.reproject();
+        self.scroll_to_cursor();
+        cx.notify();
+    }
+
+    pub fn filter(&self) -> &str {
+        &self.view.filter
+    }
+
+    pub fn sort_by(&mut self, field: SortField, cx: &mut Context<Self>) {
+        self.view.sort = self.view.sort.clicked(field);
+        self.reproject();
+        self.scroll_to_cursor();
+        cx.notify();
+    }
+
+    pub fn toggle_hidden(&mut self, cx: &mut Context<Self>) {
+        self.view.show_hidden = !self.view.show_hidden;
+        self.reproject();
+        cx.notify();
+    }
+
+    pub(super) fn reproject(&mut self) {
+        let rows = self.view.project(&self.listing.entries);
+        self.set_rows(rows);
+    }
+
+    /// Takes rows a background task projected for `view`, or projects again here
+    /// when the filter, sort, or hidden setting changed while that task ran.
+    pub(super) fn apply_rows(&mut self, (view, rows): (View, Vec<u32>)) {
+        if view == self.view {
+            self.set_rows(rows);
+        } else {
+            self.reproject();
+        }
+    }
+
+    fn set_rows(&mut self, rows: Vec<u32>) {
+        self.rows = rows;
+        self.selection.retain_visible(&self.rows);
+
+        let entries = &self.listing.entries;
+        let folders = entries.iter().filter(|e| e.kind.is_navigable()).count();
+        let visible_folders = self
+            .rows
+            .iter()
+            .filter(|&&row| entries[row as usize].kind.is_navigable())
+            .count();
+        self.counts = Counts {
+            folders,
+            files: entries.len() - folders,
+            visible_folders,
+            visible_files: self.rows.len() - visible_folders,
+            selected: 0,
+        };
+    }
+
+    // Selection
+
+    pub fn move_cursor(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
+        if self.selection.move_by(&self.rows, delta, extend).is_some() {
+            self.scroll_to_cursor();
+            cx.notify();
+        }
+    }
+
+    pub fn move_cursor_to(&mut self, position: usize, extend: bool, cx: &mut Context<Self>) {
+        if self
+            .selection
+            .move_to(&self.rows, position, extend)
+            .is_some()
+        {
+            self.scroll_to_cursor();
+            cx.notify();
+        }
+    }
+
+    /// Right-click keeps an existing selection that contains the row, so the menu
+    /// acts on all of it; otherwise the row becomes the selection.
+    pub fn select_for_context_menu(&mut self, position: usize, cx: &mut Context<Self>) {
+        let Some(&entry) = self.rows.get(position) else {
+            return;
+        };
+        if !self.selection.is_selected(entry) {
+            self.selection.select_only(entry);
+            cx.notify();
+        }
+    }
+
+    pub fn click_row(
+        &mut self,
+        position: usize,
+        toggle: bool,
+        extend: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.selection.click(&self.rows, position, toggle, extend);
+        cx.notify();
+    }
+
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.selection.select_all(&self.rows);
+        cx.notify();
+    }
+
+    pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        if !self.selection.is_empty() || self.selection.cursor().is_some() {
+            self.selection.clear();
+            cx.notify();
+        }
+    }
+
+    /// Rows the viewport shows, for page up/down. Falls back to one row before the
+    /// first layout.
+    pub fn page_rows(&self, row_height: f32) -> usize {
+        let viewport = self.scroll.0.borrow().base_handle.bounds().size.height;
+        ((f32::from(viewport) / row_height).floor() as usize).max(1)
+    }
+
+    pub(super) fn scroll_to_cursor(&mut self) {
+        if let Some(position) = self.selection.cursor_position(&self.rows) {
+            self.scroll
+                .scroll_to_item(position, ScrollStrategy::Nearest);
+        }
+    }
+}
