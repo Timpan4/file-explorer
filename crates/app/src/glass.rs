@@ -2,8 +2,9 @@
 //!
 //! One sheet lies behind the sidebar, the tab strips and the docks. Content is
 //! opaque on top of it, and raised or floating surfaces are opaque with a lit edge.
-//! The sheet is translucent only when the window itself was opened translucent;
-//! tests and offscreen screenshots always get solid colours.
+//! The sheet is translucent only after `set_backdrop` declares the window
+//! translucent, which `main.rs` does. Tests and offscreen screenshots get solid
+//! colours unless they set the backdrop themselves.
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{App, BoxShadow, Global, Hsla, Styled, black, px};

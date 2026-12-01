@@ -103,7 +103,7 @@ Rules:
 - Only the sheet lets the desktop through. File names, metadata, and previews sit on an opaque layer.
 - GPUI cannot blur what is inside the window. Depth comes from lit edges, hairlines, and shadows, not from one surface blurring another.
 - The sheet must stay readable with no blur at all. X11 and some Wayland compositors give plain transparency.
-- Tests and offscreen screenshots render every layer solid.
+- Tests and offscreen screenshots render every layer solid by default. The screenshot example's `--glass` flag renders the translucent sheet over a stand-in desktop.
 - Take fills and lines from `Glass::of(cx)` and other colors from the theme tokens (`cx.theme()`), not from literal values.
 
 Dark mode should be calm, precise, low-glare, and contrasty enough for long sessions. Avoid neon accents, glow, and all-blue surfaces.
