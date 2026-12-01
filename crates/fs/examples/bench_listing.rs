@@ -17,11 +17,12 @@ use std::fs::{self, File};
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const DEFAULT_FILES: usize = 100_000;
 const DEFAULT_RUNS: usize = 10;
 const FIXTURE_FOLDERS: usize = 300;
+const SECONDS_PER_YEAR: u64 = 365 * 24 * 60 * 60;
 const FILTER: &str = "report";
 const SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 const STEMS: [&str; 16] = [
@@ -111,7 +112,8 @@ impl Fixture {
         let started = Instant::now();
         let mut rng = Rng(SEED);
         for index in 0..files {
-            File::create(fixture.root.join(file_name(index, &mut rng)))?;
+            let file = File::create(fixture.root.join(file_name(index, &mut rng)))?;
+            file.set_modified(modified_time(&mut rng))?;
         }
         for index in 0..FIXTURE_FOLDERS {
             fs::create_dir(fixture.root.join(format!("Folder {index:03}")))?;
@@ -131,6 +133,19 @@ impl Drop for Fixture {
             eprintln!("could not remove fixture {}: {error}", self.root.display());
         }
     }
+}
+
+/// Modified times spread over the last year at nanosecond resolution. Files created back
+/// to back would otherwise share a timestamp and make the modified sort fall through to
+/// name ties.
+fn modified_time(rng: &mut Rng) -> SystemTime {
+    let age = Duration::new(
+        rng.next_u64() % SECONDS_PER_YEAR,
+        (rng.next_u64() % 1_000_000_000) as u32,
+    );
+    SystemTime::now()
+        .checked_sub(age)
+        .unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
 /// Unique names with varied stems, extensions, and numbers, about 1 in 50 hidden.
@@ -181,6 +196,10 @@ fn benchmark(dir: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
         field: SortField::Modified,
         direction: SortDirection::Ascending,
     };
+    let type_sort = SortSpec {
+        field: SortField::Type,
+        direction: SortDirection::Ascending,
+    };
     let mut rows: Vec<(String, Vec<Duration>)> = vec![
         ("list_directory".into(), list_times),
         ("read_metadata".into(), metadata_times),
@@ -189,6 +208,7 @@ fn benchmark(dir: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
         ("project: name sort", name_sort),
         ("project: size sort", size_sort),
         ("project: modified sort", modified_sort),
+        ("project: type sort", type_sort),
     ] {
         let times = sample(options.runs, || {
             Ok::<_, Infallible>(project(&entries, "", false, sort))
