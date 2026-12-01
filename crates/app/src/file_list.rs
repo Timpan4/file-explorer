@@ -3,14 +3,19 @@
 use crate::format;
 use crate::pane::{LoadState, Pane};
 use file_explorer_core::{Entry, EntryKind, SortDirection, SortField};
+use file_explorer_fs::icons::{IconCatalog, IconNames};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, Entity, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    div, prelude::FluentBuilder as _, px, uniform_list,
+    AnyElement, App, Asset, ClickEvent, Context, Entity, ImageCacheError, ImgResourceLoader,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div, img,
+    prelude::FluentBuilder as _, px, uniform_list,
 };
+use std::path::Path;
+use std::sync::Arc;
 
 pub const ROW_HEIGHT: f32 = 26.0;
+const ICON_SIZE: u16 = 16;
 const MODIFIED_WIDTH: f32 = 140.0;
 const TYPE_WIDTH: f32 = 90.0;
 const SIZE_WIDTH: f32 = 90.0;
@@ -90,6 +95,7 @@ pub fn body(pane: &Entity<Pane>, cx: &mut Context<crate::workspace::Workspace>) 
                 Some(row(
                     &pane_for_rows,
                     position,
+                    entry_index,
                     entry,
                     pane.selection().is_selected(entry_index),
                     pane.selection().cursor() == Some(entry_index),
@@ -119,6 +125,7 @@ fn empty_message(message: impl Into<SharedString>, cx: &App) -> AnyElement {
 fn row(
     pane: &Entity<Pane>,
     position: usize,
+    entry_index: u32,
     entry: &Entry,
     selected: bool,
     cursor: bool,
@@ -126,10 +133,7 @@ fn row(
 ) -> AnyElement {
     let theme = cx.theme();
     let pane_for_click = pane.clone();
-    let (icon, icon_color) = match entry.kind {
-        EntryKind::Directory | EntryKind::SymlinkToDirectory => (IconName::Folder, theme.warning),
-        _ => (IconName::File, theme.muted_foreground),
-    };
+    let icon = row_icon(pane, entry_index, entry, cx);
     let (modified, size) = match entry.metadata {
         Some(metadata) => (
             metadata.modified.map(format::modified).unwrap_or_default(),
@@ -189,13 +193,82 @@ fn row(
                 .items_center()
                 .gap_2()
                 .px_2()
-                .child(Icon::new(icon).small().text_color(icon_color))
+                .child(icon)
                 .child(div().truncate().child(entry.name.clone())),
         )
         .child(cell(modified, MODIFIED_WIDTH, theme.muted_foreground))
         .child(cell(kind, TYPE_WIDTH, theme.muted_foreground))
         .child(cell(size, SIZE_WIDTH, theme.muted_foreground).justify_end())
         .into_any_element()
+}
+
+struct LoadIconCatalog;
+
+impl Asset for LoadIconCatalog {
+    type Source = ();
+    type Output = Arc<IconCatalog>;
+
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "The future runs without the app borrow"
+    )]
+    fn load((): (), _: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
+        async { Arc::new(IconCatalog::load()) }
+    }
+}
+
+struct ResolveIcon;
+
+impl Asset for ResolveIcon {
+    type Source = (IconNames, u16);
+    type Output = Option<Arc<Path>>;
+
+    fn load(
+        (names, scale): Self::Source,
+        cx: &mut App,
+    ) -> impl Future<Output = Self::Output> + Send + 'static {
+        let catalog = cx.fetch_asset::<LoadIconCatalog>(&());
+        async move { catalog?.resolve(&names, ICON_SIZE, scale) }
+    }
+}
+
+fn row_icon(pane: &Entity<Pane>, index: u32, entry: &Entry, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    let directory = entry
+        .kind
+        .is_navigable()
+        .then(|| pane.read(cx).entry_path(index));
+    let (glyph, color) = if directory.is_some() {
+        (IconName::Folder, theme.warning)
+    } else {
+        (IconName::File, theme.muted_foreground)
+    };
+    let filename = entry.name.clone();
+    let size = px(f32::from(ICON_SIZE));
+    let fallback = move || {
+        div()
+            .size(size)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(Icon::new(glyph.clone()).small().text_color(color))
+            .into_any_element()
+    };
+
+    img(move |window: &mut Window, cx: &mut App| {
+        let catalog = window.use_asset::<LoadIconCatalog>(&(), cx)?;
+        let names = catalog.names(&filename, directory.as_deref());
+        let scale = window.scale_factor().ceil() as u16;
+        let Some(path) = window.use_asset::<ResolveIcon>(&(names, scale), cx)? else {
+            return Some(Err(ImageCacheError::Asset("No desktop icon".into())));
+        };
+        window.use_asset::<ImgResourceLoader>(&path.into(), cx)
+    })
+    .id("type-icon")
+    .size(size)
+    .flex_none()
+    .with_loading(fallback.clone())
+    .with_fallback(fallback)
 }
 
 fn cell(text: String, width: f32, color: gpui_kit::Hsla) -> gpui_kit::Div {

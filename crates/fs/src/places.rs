@@ -30,8 +30,6 @@ pub fn home_dir() -> PathBuf {
 /// removable or extra mounts.
 pub fn places() -> Vec<Place> {
     let home = home_dir();
-    let user_dirs =
-        std::fs::read_to_string(home.join(".config/user-dirs.dirs")).unwrap_or_default();
     let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
 
     let mut places = vec![Place {
@@ -39,17 +37,8 @@ pub fn places() -> Vec<Place> {
         path: home.clone(),
         kind: PlaceKind::Home,
     }];
-    for (key, kind, fallback) in [
-        ("XDG_DESKTOP_DIR", PlaceKind::Desktop, "Desktop"),
-        ("XDG_DOCUMENTS_DIR", PlaceKind::Documents, "Documents"),
-        ("XDG_DOWNLOAD_DIR", PlaceKind::Downloads, "Downloads"),
-        ("XDG_MUSIC_DIR", PlaceKind::Music, "Music"),
-        ("XDG_PICTURES_DIR", PlaceKind::Pictures, "Pictures"),
-        ("XDG_VIDEOS_DIR", PlaceKind::Videos, "Videos"),
-    ] {
-        let path = user_dir(&user_dirs, key, &home).unwrap_or_else(|| home.join(fallback));
-        // XDG points unset folders at $HOME; skip those and folders that do not exist.
-        if path != home && path.is_dir() {
+    for (kind, path) in user_directories(&home, &config_home(&home)) {
+        if path.is_dir() {
             places.push(Place {
                 label: label_of(&path),
                 path,
@@ -68,6 +57,32 @@ pub fn places() -> Vec<Place> {
         kind: PlaceKind::Mount,
     }));
     places
+}
+
+pub(crate) fn config_home(home: &Path) -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".config"))
+}
+
+pub(crate) fn user_directories(home: &Path, config: &Path) -> Vec<(PlaceKind, PathBuf)> {
+    let user_dirs = std::fs::read_to_string(config.join("user-dirs.dirs")).unwrap_or_default();
+    [
+        ("XDG_DESKTOP_DIR", PlaceKind::Desktop, "Desktop"),
+        ("XDG_DOCUMENTS_DIR", PlaceKind::Documents, "Documents"),
+        ("XDG_DOWNLOAD_DIR", PlaceKind::Downloads, "Downloads"),
+        ("XDG_MUSIC_DIR", PlaceKind::Music, "Music"),
+        ("XDG_PICTURES_DIR", PlaceKind::Pictures, "Pictures"),
+        ("XDG_VIDEOS_DIR", PlaceKind::Videos, "Videos"),
+    ]
+    .into_iter()
+    .filter_map(|(key, kind, fallback)| {
+        let path = user_dir(&user_dirs, key, home).unwrap_or_else(|| home.join(fallback));
+        // XDG points disabled folders at $HOME.
+        (path != home).then_some((kind, path))
+    })
+    .collect()
 }
 
 fn label_of(path: &Path) -> String {
