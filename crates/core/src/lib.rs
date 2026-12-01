@@ -7,6 +7,7 @@ mod goto;
 mod history;
 mod natural;
 mod projection;
+pub mod search;
 mod selection;
 
 pub use entry::{Entry, EntryKind, Metadata};
@@ -17,4 +18,5 @@ pub use goto::{
 pub use history::History;
 pub use natural::natural_cmp;
 pub use projection::{SortDirection, SortField, SortSpec, View, project};
+pub use search::{SearchCandidate, SearchHit, SearchQuery, rank_hits};
 pub use selection::Selection;
