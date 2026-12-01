@@ -11,14 +11,17 @@ use crate::pane::Pane;
 use crate::panel::{BAR_HEIGHT, Panel, PanelEvent};
 use file_explorer_core::RecentFolders;
 use file_explorer_fs::{Place, PlaceKind, Usage, places, usage};
+use gpui_kit::assets::IconName as AssetIcon;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
-    Action, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
-    div, prelude::FluentBuilder as _, px, relative,
+    Action, AppContext as _, Context, ElementId, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div, prelude::FluentBuilder as _, px, relative,
 };
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const SIDEBAR_WIDTH: f32 = 210.0;
 
@@ -34,7 +37,9 @@ pub struct Workspace {
     places: Vec<Place>,
     /// Capacity of each device place, filled in by a background read.
     usage: HashMap<PathBuf, Usage>,
-    /// Folders visited this session in any panel, for GoTo.
+    sidebar_open: bool,
+    recents_open: bool,
+    /// Folders visited this session in any panel.
     recent: RecentFolders,
     overlay: Option<overlays::Overlay>,
 }
@@ -50,6 +55,8 @@ impl Workspace {
             active: 0,
             places: places(),
             usage: HashMap::new(),
+            sidebar_open: true,
+            recents_open: true,
             recent: RecentFolders::default(),
             overlay: None,
         };
@@ -100,7 +107,10 @@ impl Workspace {
             window,
             |this, panel, event, window, cx| match event {
                 PanelEvent::Closed => this.close_panel(panel, window, cx),
-                PanelEvent::Visited(dir) => this.recent.visit(dir),
+                PanelEvent::Visited(dir) => {
+                    this.recent.visit(dir);
+                    cx.notify();
+                }
             },
         );
         let focused = cx.on_focus_in(&focus, window, {
@@ -193,43 +203,100 @@ impl Workspace {
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let current = self.active_pane(cx).read(cx).dir().to_path_buf();
+        let sidebar_open = self.sidebar_open;
+        let sidebar_label = if sidebar_open {
+            "Hide sidebar"
+        } else {
+            "Show sidebar"
+        };
+        let header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(BAR_HEIGHT))
+            .px_1()
+            .gap_2()
+            .bg(theme.tab_bar)
+            .border_b_1()
+            .border_color(theme.sidebar_border)
+            .child(
+                Button::new("sidebar-toggle")
+                    .debug_selector(|| "sidebar-toggle".into())
+                    .ghost()
+                    .small()
+                    .icon(if sidebar_open {
+                        AssetIcon::PanelLeftClose
+                    } else {
+                        AssetIcon::PanelLeftOpen
+                    })
+                    .aria_expanded(sidebar_open)
+                    .accessibility_label(sidebar_label)
+                    .tooltip(sidebar_label)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sidebar_open = !this.sidebar_open;
+                        cx.notify();
+                    })),
+            )
+            .when(sidebar_open, |el| el.child("Folders"));
+        let shell = div()
+            .id("sidebar")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(if sidebar_open {
+                SIDEBAR_WIDTH
+            } else {
+                BAR_HEIGHT
+            }))
+            .h_full()
+            .bg(theme.sidebar)
+            .border_r_1()
+            .border_color(theme.sidebar_border)
+            .text_sm()
+            .child(header);
+        if !sidebar_open {
+            return shell;
+        }
+
         let section = |label: &'static str| {
             div()
                 .flex()
+                .flex_none()
                 .items_center()
                 .h(px(ROW_HEIGHT))
-                .px_4()
+                .px_2()
                 .mt_2()
                 .text_xs()
                 .text_color(theme.muted_foreground)
                 .child(label)
         };
-        let item = |index: usize, place: &Place, cx: &mut Context<Self>| {
-            let active = place.path == current;
-            let path = place.path.clone();
-            let usage = self.usage.get(&place.path).copied();
-            div()
-                .id(("place", index))
-                .flex()
-                .items_center()
-                .gap_2()
+        let item = |id: ElementId,
+                    path: &Path,
+                    label: SharedString,
+                    icon,
+                    usage: Option<Usage>,
+                    cx: &mut Context<Self>| {
+            let active = path == current;
+            let path = path.to_path_buf();
+            Button::new(id)
+                .ghost()
+                .small()
+                .flex_none()
                 .h(px(ROW_HEIGHT))
-                .mx_2()
+                .w_full()
                 .px_2()
                 .rounded(px(4.0))
-                .cursor_pointer()
+                .accessibility_label(label.clone())
+                .tooltip(path.display().to_string())
                 .text_color(cx.theme().sidebar_foreground)
                 .when(active, |el| el.bg(cx.theme().sidebar_accent))
-                .when(!active, |el| {
-                    el.hover(|style| style.bg(cx.theme().sidebar_accent))
-                })
                 .child(
-                    Icon::new(place_icon(place.kind))
+                    Icon::new(icon)
                         .small()
                         .text_color(cx.theme().muted_foreground),
                 )
                 .when(usage.is_none(), |el| {
-                    el.child(div().truncate().child(place.label.clone()))
+                    el.child(div().flex_1().min_w_0().truncate().child(label.clone()))
                 })
                 .when_some(usage, |el, usage| {
                     el.h_auto().py_1().child(
@@ -239,7 +306,7 @@ impl Workspace {
                             .flex_1()
                             .min_w_0()
                             .gap_1()
-                            .child(div().truncate().child(place.label.clone()))
+                            .child(div().truncate().child(label))
                             .child(
                                 div()
                                     .h(px(4.0))
@@ -274,33 +341,77 @@ impl Workspace {
                 }))
         };
 
-        let mut sidebar = div()
-            .id("sidebar")
-            .flex()
-            .flex_col()
+        let places = |devices: bool, cx: &mut Context<Self>| {
+            self.places
+                .iter()
+                .enumerate()
+                .filter(|(_, place)| is_device(place) == devices)
+                .map(|(index, place)| {
+                    item(
+                        ("place", index).into(),
+                        &place.path,
+                        place.label.clone().into(),
+                        place_icon(place.kind),
+                        self.usage.get(&place.path).copied(),
+                        cx,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let recents_open = self.recents_open;
+        let recents = Button::new("recents-toggle")
+            .debug_selector(|| "recents-toggle".into())
+            .ghost()
+            .xsmall()
             .flex_none()
-            .w(px(SIDEBAR_WIDTH))
-            .h_full()
-            .pb_2()
-            .overflow_y_scroll()
-            .bg(theme.sidebar)
-            .border_r_1()
-            .border_color(theme.sidebar_border)
-            .text_sm()
-            .child(div().h(px(BAR_HEIGHT - 8.0)))
-            .child(section("Places"));
-        for (index, place) in self.places.iter().enumerate() {
-            if !is_device(place) {
-                sidebar = sidebar.child(item(index, place, cx));
-            }
-        }
-        sidebar = sidebar.child(section("Devices"));
-        for (index, place) in self.places.iter().enumerate() {
-            if is_device(place) {
-                sidebar = sidebar.child(item(index, place, cx));
-            }
-        }
-        sidebar
+            .h(px(ROW_HEIGHT))
+            .w_full()
+            .px_2()
+            .text_color(theme.muted_foreground)
+            .aria_expanded(recents_open)
+            .accessibility_label("Recents")
+            .child(
+                Icon::new(if recents_open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .xsmall(),
+            )
+            .child(div().flex_1().child("Recents"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.recents_open = !this.recents_open;
+                cx.notify();
+            }));
+        shell.child(
+            div()
+                .id("sidebar-items")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .px_2()
+                .pb_2()
+                .overflow_y_scroll()
+                .child(section("Places"))
+                .children(places(false, cx))
+                .child(section("Devices"))
+                .children(places(true, cx))
+                .child(recents.mt_2())
+                .when(recents_open, |el| {
+                    el.children(self.recent.paths().iter().map(|path| {
+                        let label = path.file_name().unwrap_or(path.as_os_str());
+                        item(
+                            Arc::<Path>::from(path.as_path()).into(),
+                            path,
+                            label.to_string_lossy().into_owned().into(),
+                            IconName::Folder,
+                            None,
+                            cx,
+                        )
+                    }))
+                }),
+        )
     }
 }
 
@@ -342,18 +453,31 @@ impl Render for Workspace {
             .children(self.panels.iter().enumerate().map(|(index, slot)| {
                 div()
                     .flex()
+                    .relative()
                     .flex_1()
                     .min_w_0()
                     .h_full()
                     .when(index > 0, |el| el.border_l_1().border_color(theme.border))
-                    // In split view, a thin accent marks which panel the keyboard drives.
-                    .border_t_2()
-                    .border_color(if split && index == active {
-                        theme.blue
-                    } else {
-                        theme.tab_bar
-                    })
                     .child(slot.panel.clone())
+                    .when(split && index == active, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(2.0))
+                                .bg(theme.blue),
+                        )
+                    })
+                    .when(split && index != active, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .bg(theme.background.opacity(0.20)),
+                        )
+                    })
             }))
             .children(self.overlay.as_ref().map(|overlay| overlay.view.clone()))
     }
@@ -369,5 +493,65 @@ fn place_icon(kind: PlaceKind) -> IconName {
         PlaceKind::Music => IconName::Mic,
         PlaceKind::Pictures => IconName::Frame,
         PlaceKind::Videos => IconName::Play,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::{Modifiers, TestAppContext, point, size};
+
+    #[gpui_kit::test]
+    fn sidebar_disclosures_keep_recents_available_to_the_active_panel(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.set_global(crate::pane::LiveRefresh(false));
+        });
+        let root = tempfile::tempdir().expect("temp dir");
+        let child = root.path().join("child");
+        std::fs::create_dir(&child).expect("create child");
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::new(root.path().to_path_buf(), window, cx));
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_resize(size(px(1000.0), px(900.0)));
+        workspace.update(cx, |workspace, cx| {
+            workspace.places.clear();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(ToggleSplit);
+        cx.update(|window, cx| {
+            let panel = workspace.read(cx).active_panel().clone();
+            panel.update(cx, |panel, cx| {
+                panel.navigate(child.clone(), window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        for (selector, sidebar_open, recents_open) in [
+            ("recents-toggle", true, false),
+            ("sidebar-toggle", false, false),
+            ("sidebar-toggle", true, false),
+            ("recents-toggle", true, true),
+        ] {
+            let button = cx.debug_bounds(selector).expect("disclosure button");
+            cx.simulate_click(button.center(), Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds("recents-toggle").is_some(), sidebar_open);
+            assert_eq!(
+                cx.update(|_, cx| workspace.read(cx).recents_open),
+                recents_open
+            );
+        }
+        let recents = cx.debug_bounds("recents-toggle").expect("Recents heading");
+        let previous_folder = point(recents.center().x, recents.bottom() + px(1.5 * ROW_HEIGHT));
+        cx.simulate_click(previous_folder, Modifiers::none());
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let workspace = workspace.read(cx);
+            assert_eq!(workspace.active, 1);
+            assert_eq!(workspace.active_pane(cx).read(cx).dir(), root.path());
+        });
     }
 }

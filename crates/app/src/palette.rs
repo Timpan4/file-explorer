@@ -11,9 +11,12 @@ use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::{ActiveTheme as _, h_flex};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
-    IntoElement, Keystroke, ParentElement as _, Render, Styled as _, Subscription, Window, div,
+    IntoElement, Keystroke, ParentElement as _, Render, Styled as _, Subscription, Window, div, px,
+    rems,
 };
 use std::rc::Rc;
+
+const ROW_CONTENT_REMS: f32 = 1.5;
 
 pub struct Palette {
     command: Entity<CommandState>,
@@ -72,7 +75,7 @@ impl Palette {
 }
 
 impl Render for Palette {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = cx.entity().downgrade();
         let matches = self.matches.clone();
         let items = matches.iter().map(|&index| {
@@ -82,11 +85,43 @@ impl Render for Palette {
                 .child(move |_, cx| command_row(spec, cx))
         });
 
+        // The kit adds `py_1p5` to each row and `p_1` to the virtual list.
+        // Its first row starts after the top inset, so include that inset at the clip edge.
+        let rem = window.rem_size().as_f32();
+        let row_height = (ROW_CONTENT_REMS + 0.75) * rem;
+        let top_inset = 0.25 * rem;
+        // Reserve the query, footer, and their borders before applying Command's default cap.
+        let chrome = (2.25 + 2.0) * rem + 4.0;
+        let list_budget =
+            (window.viewport_size().height.as_f32() - overlay::PANEL_TOP - chrome).min(18.75 * rem);
+        let rows = ((list_budget - top_inset) / row_height).floor().max(1.0);
         let command = Command::new(&self.command)
             .bordered(false)
+            .bg(overlay::surface(cx))
+            .max_h(px(top_inset + rows * row_height))
             .filterable(false)
             .placeholder("Type a command")
             .items(items)
+            .footer(|_, _, cx| {
+                let hint = |key, label| {
+                    h_flex()
+                        .gap_1()
+                        .child(Kbd::label(key).outline())
+                        .child(label)
+                };
+                h_flex()
+                    .flex_none()
+                    .h_8()
+                    .gap_3()
+                    .px_3()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(hint("↑↓", "Navigate"))
+                    .child(hint("Enter", "Run"))
+                    .child(hint("Esc", "Close"))
+            })
             .on_query({
                 let palette = palette.clone();
                 move |query, _, cx| {
@@ -133,6 +168,7 @@ fn command_row(spec: &'static CommandSpec, cx: &gpui_kit::App) -> gpui_kit::AnyE
         .filter_map(|(_, key)| Keystroke::parse(key).ok())
         .map(|keystroke| Kbd::new(keystroke).outline());
     h_flex()
+        .h(rems(ROW_CONTENT_REMS))
         .flex_1()
         .min_w_0()
         .gap_3()

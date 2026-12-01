@@ -64,7 +64,7 @@ impl IconCatalog {
             folders,
             folder: icon_names(["folder"]),
             unknown: icon_names(["application-octet-stream", "unknown", "text-x-generic"]),
-            themes: theme_chain(theme, &roots),
+            themes: theme_chain(theme.as_deref(), cosmic, &roots),
             unthemed: roots.into_iter().filter_map(IconDirectory::read).collect(),
             cache: Mutex::default(),
         }
@@ -123,14 +123,14 @@ fn data_directories(home: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-fn desktop_theme(config: &Path, cosmic: bool) -> String {
+fn desktop_theme(config: &Path, cosmic: bool) -> Option<String> {
     if cosmic
         && let Ok(contents) =
             fs::read_to_string(config.join("cosmic/com.system76.CosmicTk/v1/icon_theme"))
         && let Ok(name) = ron::from_str::<String>(&contents)
         && is_component(&name)
     {
-        return name;
+        return Some(name);
     }
     if let Ok(contents) = fs::read_to_string(config.join("gtk-3.0/settings.ini"))
         && let Some(name) = sections(&contents)
@@ -138,9 +138,9 @@ fn desktop_theme(config: &Path, cosmic: bool) -> String {
             .and_then(|settings| settings.get("gtk-icon-theme-name"))
             .filter(|name| is_component(name))
     {
-        return (*name).to_owned();
+        return Some((*name).to_owned());
     }
-    "hicolor".to_owned()
+    None
 }
 
 type Section<'a> = HashMap<&'a str, &'a str>;
@@ -180,8 +180,13 @@ fn comma_list(value: &str) -> impl DoubleEndedIterator<Item = &str> {
         .filter(|name| !name.is_empty())
 }
 
-fn theme_chain(active: String, roots: &[PathBuf]) -> Vec<IconTheme> {
-    let mut pending = vec!["Adwaita".to_owned(), "hicolor".to_owned(), active];
+fn theme_chain(active: Option<&str>, cosmic: bool, roots: &[PathBuf]) -> Vec<IconTheme> {
+    let mut pending: Vec<_> = ["hicolor", "Adwaita"]
+        .into_iter()
+        .chain(cosmic.then_some("Cosmic"))
+        .chain(active)
+        .map(str::to_owned)
+        .collect();
     let mut seen = HashSet::new();
     let mut themes = Vec::new();
     while let Some(name) = pending.pop() {
@@ -203,7 +208,8 @@ fn theme_chain(active: String, roots: &[PathBuf]) -> Vec<IconTheme> {
             pending.extend(
                 comma_list(parents)
                     .rev()
-                    .filter(|name| is_component(name))
+                    // Apply the freedesktop fallback after the desktop themes.
+                    .filter(|name| *name != "hicolor" && is_component(name))
                     .map(str::to_owned),
             );
         }
@@ -314,6 +320,10 @@ impl IconDirectory {
 }
 
 fn find_icon(name: &str, locations: &[IconDirectory]) -> Option<PathBuf> {
+    // These icons are painted as images, without the desktop's symbolic recoloring.
+    if name.ends_with("-symbolic") {
+        return None;
+    }
     let png = format!("{name}.png");
     let svg = format!("{name}.svg");
     locations
@@ -492,7 +502,7 @@ mod tests {
     fn reads_cosmic_ron_then_gtk_settings() {
         let config = tempfile::tempdir().unwrap();
         let config = config.path();
-        assert_eq!(desktop_theme(config, true), "hicolor");
+        assert_eq!(desktop_theme(config, true), None);
         write(
             config,
             "gtk-3.0/settings.ini",
@@ -500,10 +510,63 @@ mod tests {
         );
         let cosmic_file = "cosmic/com.system76.CosmicTk/v1/icon_theme";
         write(config, cosmic_file, "\"COSMIC \\u{2603}\"");
-        assert_eq!(desktop_theme(config, true), "COSMIC ☃");
-        assert_eq!(desktop_theme(config, false), "GTK theme");
+        assert_eq!(desktop_theme(config, true).as_deref(), Some("COSMIC ☃"));
+        assert_eq!(desktop_theme(config, false).as_deref(), Some("GTK theme"));
         write(config, cosmic_file, "\"../outside\"");
-        assert_eq!(desktop_theme(config, true), "GTK theme");
+        assert_eq!(desktop_theme(config, true).as_deref(), Some("GTK theme"));
+    }
+
+    #[test]
+    fn resolves_fallbacks_in_desktop_order_when_unconfigured() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let config = root.join("config");
+        let cosmic_root = root.join("cosmic");
+        let system_root = root.join("system");
+        for (root, theme) in [
+            (&cosmic_root, "Cosmic"),
+            (&system_root, "Adwaita"),
+            (&system_root, "hicolor"),
+        ] {
+            write(
+                root,
+                &format!("{theme}/index.theme"),
+                "[Icon Theme]\nInherits=hicolor\nDirectories=16/mimetypes\n[16/mimetypes]\nSize=16\nType=Fixed\n",
+            );
+        }
+        let cosmic = write(&cosmic_root, "Cosmic/16/mimetypes/text-x-generic.svg", "");
+        let adwaita = write(&system_root, "Adwaita/16/mimetypes/text-x-generic.svg", "");
+        write(&system_root, "hicolor/16/mimetypes/text-x-generic.svg", "");
+        let hicolor = write(&system_root, "hicolor/16/mimetypes/image-x-generic.svg", "");
+        let generic = "text-x-generic";
+        for (desktop_is_cosmic, roots, icon, expected) in [
+            (
+                true,
+                vec![cosmic_root.clone(), system_root.clone()],
+                generic,
+                cosmic,
+            ),
+            (true, vec![system_root.clone()], generic, adwaita.clone()),
+            (
+                false,
+                vec![cosmic_root.clone(), system_root.clone()],
+                generic,
+                adwaita,
+            ),
+            (
+                true,
+                vec![cosmic_root, system_root],
+                "image-x-generic",
+                hicolor,
+            ),
+        ] {
+            let configured = desktop_theme(&config, desktop_is_cosmic);
+            let themes = theme_chain(configured.as_deref(), desktop_is_cosmic, &roots);
+            assert_eq!(
+                themes.iter().find_map(|theme| theme.lookup(icon, 16, 1)),
+                Some(expected)
+            );
+        }
     }
 
     #[test]
@@ -537,15 +600,14 @@ ScaledDirectories=16@2/places\n\
         let double_scale = write(&system, "Active/16@2/places/folder.png", "");
         let inherited = write(&system, "Parent/32/places/user-home.svg", "");
         write(&system, "hicolor/16/places/user-home.png", "");
-        let hicolor = write(&system, "hicolor/16/places/user-desktop.png", "");
-        write(&system, "Adwaita/16/places/user-desktop.svg", "");
-        let adwaita = write(&system, "Adwaita/16/places/folder-music.svg", "");
+        let hicolor = write(&system, "hicolor/16/places/folder-videos.png", "");
+        let adwaita = write(&system, "Adwaita/16/places/user-desktop.svg", "");
         let catalog = IconCatalog {
             mime: MimeGlobs::load([]),
             folders: HashMap::new(),
             folder: icon_names(["folder"]),
             unknown: icon_names(["text-x-generic"]),
-            themes: theme_chain("Active".into(), &roots),
+            themes: theme_chain(Some("Active"), false, &roots),
             unthemed: Vec::new(),
             cache: Mutex::default(),
         };
@@ -553,8 +615,8 @@ ScaledDirectories=16@2/places\n\
             ("folder", 1, active),
             ("folder", 2, double_scale),
             ("user-home", 1, inherited),
-            ("user-desktop", 1, hicolor),
-            ("folder-music", 1, adwaita),
+            ("user-desktop", 1, adwaita),
+            ("folder-videos", 1, hicolor),
         ] {
             let names = icon_names([name]);
             let first = catalog.resolve(&names, 16, scale).unwrap();

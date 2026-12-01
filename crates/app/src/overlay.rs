@@ -3,7 +3,7 @@
 
 use gpui_kit::component::{ActiveTheme as _, ThemeStyled as _};
 use gpui_kit::{
-    Action, App, Context, Div, ElementId, EventEmitter, FocusHandle, InteractiveElement as _,
+    Action, App, Context, Div, ElementId, EventEmitter, FocusHandle, Hsla, InteractiveElement as _,
     IntoElement, ParentElement as _, Stateful, Styled as _, Subscription, Window, div, px,
 };
 use std::path::PathBuf;
@@ -38,31 +38,41 @@ pub fn dismiss_on_focus_out<V: EventEmitter<OverlayEvent>>(
 
 const PANEL_WIDTH: f32 = 560.0;
 /// Clears the tab bar and toolbar so the address stays readable.
-const PANEL_TOP: f32 = 84.0;
+pub const PANEL_TOP: f32 = 84.0;
+
+pub fn surface(cx: &App) -> Hsla {
+    let theme = cx.theme();
+    theme.popover.blend(theme.muted_foreground.opacity(0.10))
+}
 
 /// The floating surface. Callers add their key context, focus tracking and content.
 pub fn panel(cx: &App) -> Div {
     div()
         .flex()
         .flex_col()
+        .flex_none()
         .w(px(PANEL_WIDTH))
         .max_w_full()
         .overflow_hidden()
         .popover_style(cx)
+        .bg(surface(cx))
         .border_1()
-        .border_color(cx.theme().border)
+        .border_color(cx.theme().ring.opacity(0.55))
         .rounded(cx.theme().radius_lg)
 }
 
 /// A dimmed layer over the window, like the kit's dialogs, that blocks pointer input to the list
 /// underneath and holds `panel` centered near the top.
 pub fn frame(id: impl Into<ElementId>, panel: impl IntoElement, cx: &App) -> Stateful<Div> {
+    let theme = cx.theme();
     div()
         .id(id)
         .absolute()
         .inset_0()
         .occlude()
-        .bg(cx.theme().overlay)
+        .bg(theme
+            .overlay
+            .alpha(if theme.is_dark() { 0.32 } else { 0.16 }))
         .flex()
         .flex_col()
         .items_center()
