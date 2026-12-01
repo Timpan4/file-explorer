@@ -5,7 +5,7 @@ use file_explorer::Workspace;
 use file_explorer::actions::{ShowInspector, ToggleSplit};
 use file_explorer::inspector::Status;
 use gpui_kit::base::Root;
-use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+use gpui_kit::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -122,6 +122,27 @@ fn space_types_into_inputs_instead_of_toggling(cx: &mut TestAppContext) {
         !inspector_open(&workspace, cx),
         "space in the filter must not toggle"
     );
+}
+
+/// The dock is removed on click; keys must still reach the workspace afterwards.
+#[gpui_kit::test]
+fn close_button_hides_the_dock_and_keys_still_work(cx: &mut TestAppContext) {
+    let dir = sample_folder();
+    let (workspace, cx) = open(cx, dir.path());
+    cx.simulate_keystrokes("ctrl-i");
+    cx.run_until_parked();
+
+    let close = cx.debug_bounds("inspector-close").expect("close button");
+    cx.simulate_click(close.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(!inspector_open(&workspace, cx));
+
+    cx.simulate_keystrokes("ctrl-i");
+    cx.run_until_parked();
+    assert!(inspector_open(&workspace, cx), "ctrl-i reopens after a click");
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    assert!(status(&workspace, cx, |s| matches!(s, Status::Ready(_))));
 }
 
 #[gpui_kit::test]

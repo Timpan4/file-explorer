@@ -442,8 +442,9 @@ impl Inspector {
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .child(format!(
-                                "Showing the first {} · {line_count} lines",
-                                format::size(LIMITS.max_text_bytes as u64)
+                                "Showing the first {} · {line_count} {}",
+                                format::size(LIMITS.max_text_bytes as u64),
+                                if *line_count == 1 { "line" } else { "lines" }
                             )),
                     )
                 })
@@ -575,6 +576,7 @@ impl Render for Inspector {
             .child("Inspector")
             .child(
                 Button::new("inspector-close")
+                    .debug_selector(|| "inspector-close".into())
                     .ghost()
                     .small()
                     .icon(IconName::Close)
