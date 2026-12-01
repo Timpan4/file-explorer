@@ -1,9 +1,8 @@
 //! Rendering of one pane's grid view: virtualized rows of tiles, each showing a
 //! thumbnail or type icon above the entry name.
 
-use crate::file_list::{
-    Interactions, bind_entry, empty_message, entry_icon, name_cell, selection_fill,
-};
+use crate::file_list::{Interactions, bind_entry, empty_message, entry_icon, name_cell};
+use crate::glass::{self, Glass};
 use crate::pane::{LoadState, Pane};
 use crate::panel::drag_drop::DropTarget;
 use crate::thumbnails::{Thumbnail, Thumbnails};
@@ -11,12 +10,14 @@ use file_explorer_core::{Entry, EntryKind, GridDensity, grid_columns};
 use file_explorer_fs::thumbnails::ThumbnailKey;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
-    AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement, MouseDownEvent,
-    ObjectFit, ParentElement as _, Pixels, Styled as _, StyledImage as _, UniformListScrollHandle,
-    Window, div, img, prelude::FluentBuilder as _, px, uniform_list,
+    AnyElement, App, BoxShadow, ElementId, Entity, InteractiveElement as _, IntoElement,
+    MouseDownEvent, ObjectFit, ParentElement as _, Pixels, RenderImage, Styled as _,
+    StyledImage as _, UniformListScrollHandle, Window, div, img, prelude::FluentBuilder as _, px,
+    uniform_list,
 };
 use image::ImageFormat;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Space between tiles and between rows.
 const GAP: f32 = 8.0;
@@ -29,6 +30,20 @@ const LABEL_HEIGHT: f32 = 18.0;
 
 /// Share of the picture square a type icon fills when there is no thumbnail.
 const ICON_SHARE: f32 = 0.75;
+/// Corner radius of a thumbnail card, half the tile's.
+const CARD_RADIUS: f32 = 3.0;
+
+/// What the tiles of one rendered range share.
+struct TileChrome {
+    layout: GridLayout,
+    glass: Glass,
+    /// The drop under a tile while the pointer is over it.
+    lift: Vec<BoxShadow>,
+    /// The lit edge, ring and short drop of a thumbnail card.
+    card: Vec<BoxShadow>,
+    /// Device pixels per logical pixel.
+    scale: f32,
+}
 
 /// How tiles of one density fill a list of a given width.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -105,6 +120,13 @@ pub(crate) fn body(
         let thumbnails = thumbnails.clone();
         uniform_list("file-grid-rows", row_count, move |range, window, cx| {
             let max_edge = layout.max_edge(window);
+            let chrome = TileChrome {
+                layout,
+                glass: Glass::of(cx),
+                lift: glass::lift_shadow(cx),
+                card: glass::raised_shadow(cx),
+                scale: window.scale_factor(),
+            };
             let state = pane.read(cx);
             let dir = state.dir().to_path_buf();
             // Rows of the folder just left stay visible until the new listing lands;
@@ -149,8 +171,8 @@ pub(crate) fn body(
                             &pane,
                             position,
                             entry_index,
-                            layout,
                             picture,
+                            &chrome,
                             &interactions,
                             cx,
                         ));
@@ -198,8 +220,8 @@ fn tile(
     pane: &Entity<Pane>,
     position: usize,
     entry_index: u32,
-    layout: GridLayout,
     picture: Thumbnail,
+    chrome: &TileChrome,
     interactions: &Interactions<
         impl Fn(usize, &MouseDownEvent, &mut Window, &mut App) + Clone + 'static,
     >,
@@ -214,13 +236,11 @@ fn tile(
         .read(cx)
         .is_cut(&state.entry_path(entry_index));
     let theme = cx.theme();
+    let (layout, glass) = (chrome.layout, chrome.glass);
     let edge = layout.picture_edge();
     let thumbnail = matches!(picture, Thumbnail::Ready(_));
     let picture = match picture {
-        Thumbnail::Ready(image) => img(image)
-            .size_full()
-            .object_fit(ObjectFit::Contain)
-            .into_any_element(),
+        Thumbnail::Ready(image) => thumbnail_card(image, edge, chrome),
         Thumbnail::Pending | Thumbnail::Unavailable => {
             let icon_size = (edge * ICON_SHARE).round() as u16;
             let glyph = px(f32::from(icon_size));
@@ -272,10 +292,28 @@ fn tile(
         .rounded(px(6.0))
         .text_xs()
         .border(px(BORDER_WIDTH))
-        .border_color(theme.border.opacity(0.0))
-        .when(selected, |el| el.bg(selection_fill(theme)))
-        .when(!selected, |el| el.hover(|style| style.bg(theme.list_hover)))
-        .when(cursor, |el| el.border_color(theme.blue))
+        .border_color(glass.hairline.opacity(0.0))
+        .when(selected, |el| {
+            el.bg(glass.selected).border_color(glass.selected_edge)
+        })
+        .when(cursor, |el| el.border_color(glass.accent))
+        // A drop shadow paints under the whole tile, so the lifted tile takes its
+        // fill composited onto the content colour: the same colour, made opaque.
+        .hover(|style| {
+            let fill = if selected {
+                glass.selected
+            } else {
+                glass.hover
+            };
+            let style = style
+                .bg(glass.content.blend(fill))
+                .shadow(chrome.lift.clone());
+            if selected || cursor {
+                style
+            } else {
+                style.border_color(glass.edge)
+            }
+        })
         .when(entry.hidden, |el| el.opacity(0.6));
     bind_entry(element, pane, position, entry_index, interactions, cx)
         .child(
@@ -301,6 +339,28 @@ fn tile(
                 )
                 .child(div().flex().flex_1().items_center().min_w_0().child(label)),
         )
+        .into_any_element()
+}
+
+/// The thumbnail as a raised card the size of the fitted image, so a letterboxed
+/// picture gets its frame on the picture and not around the whole square. The size
+/// snaps to device pixels, which keeps the ring sharp.
+fn thumbnail_card(image: Arc<RenderImage>, edge: f32, chrome: &TileChrome) -> AnyElement {
+    let size = image.size(0);
+    let (width, height) = (size.width.0 as f32, size.height.0 as f32);
+    let picture = img(image).object_fit(ObjectFit::Contain);
+    if width <= 0.0 || height <= 0.0 {
+        return picture.size_full().into_any_element();
+    }
+    let fit = (edge / width).min(edge / height);
+    let snap = |length: f32| px((length * fit * chrome.scale).round().max(1.0) / chrome.scale);
+    picture
+        .flex_none()
+        .w(snap(width))
+        .h(snap(height))
+        .rounded(px(CARD_RADIUS))
+        .bg(chrome.glass.raised)
+        .shadow(chrome.card.clone())
         .into_any_element()
 }
 
