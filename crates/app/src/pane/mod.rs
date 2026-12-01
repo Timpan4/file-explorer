@@ -38,6 +38,7 @@ struct Listing {
 mod file_ops;
 mod load;
 mod rename;
+mod reveal;
 
 pub struct Pane {
     history: History,

@@ -52,6 +52,7 @@ actions!(
         FocusList,
         OpenCommandPalette,
         GoToFolder,
+        OpenSearch,
         ToggleSplit,
         FocusOtherPanel,
     ]
@@ -88,6 +89,7 @@ macro_rules! commands {
 commands! {
     "Command palette" => OpenCommandPalette [WORKSPACE: "ctrl-shift-p"],
     "Go to folder" => GoToFolder [WORKSPACE: "ctrl-p", WORKSPACE: "ctrl-g"],
+    "Search in folder" => OpenSearch [WORKSPACE: "ctrl-shift-f"],
     "Open" => OpenSelected [LIST: "enter"],
     "Go back" => GoBack [WORKSPACE: "alt-left"],
     "Go forward" => GoForward [WORKSPACE: "alt-right"],
@@ -119,4 +121,18 @@ commands! {
     "Select last" => SelectLast [LIST: "end"],
     "Extend selection to first" => ExtendFirst [LIST: "shift-home"],
     "Extend selection to last" => ExtendLast [LIST: "shift-end"],
+}
+
+/// Key context of the recursive search overlay.
+pub const SEARCH: &str = "Search";
+
+actions!(search, [ToggleSearchIgnored, ToggleSearchHidden]);
+
+/// Search filter toggles. They act only inside the search overlay, so they stay out
+/// of [`COMMANDS`] and the palette.
+pub fn bind_search_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("alt-i", ToggleSearchIgnored, Some(SEARCH)),
+        KeyBinding::new("alt-h", ToggleSearchHidden, Some(SEARCH)),
+    ]);
 }

@@ -9,6 +9,7 @@ mod overlay;
 mod palette;
 pub mod pane;
 mod panel;
+pub mod search;
 pub mod workspace;
 
 pub use workspace::Workspace;
@@ -17,4 +18,5 @@ pub use workspace::Workspace;
 pub fn init(cx: &mut gpui_kit::App) {
     gpui_kit::init(cx);
     actions::bind_keys(cx);
+    actions::bind_search_keys(cx);
 }
