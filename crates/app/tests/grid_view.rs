@@ -192,3 +192,38 @@ fn image_tiles_load_thumbnails_in_the_background(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-1");
     assert_eq!(thumbnail(cx), (0, true));
 }
+
+#[gpui_kit::test]
+fn leaving_a_folder_cancels_its_pending_thumbnails(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    RgbaImage::from_pixel(8, 8, Rgba([0, 0, 0, 255]))
+        .save_with_format(dir.path().join("photo.png"), ImageFormat::Png)
+        .unwrap();
+    std::fs::create_dir(dir.path().join("other")).unwrap();
+    let (workspace, cx) = open(cx, dir.path());
+    let panel = cx.update(|_, cx| workspace.read(cx).active_panel().clone());
+    let pane = cx.update(|_, cx| workspace.read(cx).active_pane(cx));
+    let photo = cx.update(|_, cx| pane.read(cx).dir().join("photo.png"));
+    let thumbnail = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let thumbnails = panel.read(cx).thumbnails().read(cx);
+            (thumbnails.pending(), thumbnails.is_ready(&photo))
+        })
+    };
+
+    cx.update(|_, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.set_view_mode(ViewMode::Grid(GridDensity::default()), cx)
+        })
+    });
+    assert_eq!(thumbnail(cx), (1, false));
+
+    // The old rows stay on screen until the new listing lands, without decoding.
+    let other = cx.update(|_, cx| pane.read(cx).dir().join("other"));
+    cx.update(|_, cx| pane.update(cx, |pane, cx| pane.navigate(other, cx)));
+    assert!(cx.debug_bounds("grid-tile-photo.png").is_some());
+    assert_eq!(thumbnail(cx), (0, false));
+
+    cx.run_until_parked();
+    assert_eq!(thumbnail(cx), (0, false));
+}

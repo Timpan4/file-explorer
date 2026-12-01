@@ -51,7 +51,7 @@ impl GridLayout {
 
     /// Edge of the square picture area inside a tile.
     fn picture_edge(&self) -> f32 {
-        self.tile - 2.0 * TILE_PADDING
+        self.tile - 2.0 * (BORDER_WIDTH + TILE_PADDING)
     }
 
     /// Longest thumbnail edge in device pixels.
@@ -97,6 +97,9 @@ pub(crate) fn body(
             let max_edge = layout.max_edge(window);
             let state = pane.read(cx);
             let dir = state.dir().to_path_buf();
+            // Rows of the folder just left stay visible until the new listing lands;
+            // they show what is cached but start no decodes in the new folder's scope.
+            let decode = !state.is_showing_previous_folder();
             let rows = state.rows();
             let end = (range.end * layout.cols).min(rows.len());
             let tiles: Vec<(usize, u32, Option<ThumbnailKey>)> = (range.start * layout.cols..end)
@@ -113,7 +116,8 @@ pub(crate) fn body(
                 tiles
                     .iter()
                     .map(|(_, _, key)| match key {
-                        Some(key) => thumbnails.request(key.clone(), cx),
+                        Some(key) if decode => thumbnails.request(key.clone(), cx),
+                        Some(key) => thumbnails.cached(key).unwrap_or(Thumbnail::Pending),
                         None => Thumbnail::Unavailable,
                     })
                     .collect()

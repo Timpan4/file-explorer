@@ -105,13 +105,7 @@ impl Thumbnails {
 
     /// The cached result for `key`, or starts decoding it once.
     pub(crate) fn request(&mut self, key: ThumbnailKey, cx: &mut Context<Self>) -> Thumbnail {
-        if let Some(index) = self.entries.iter().rposition(|(cached, _)| *cached == key) {
-            let entry = self.entries.remove(index);
-            let thumbnail = match entry.as_ref().and_then(|(_, image)| image.clone()) {
-                Some(image) => Thumbnail::Ready(image),
-                None => Thumbnail::Unavailable,
-            };
-            self.entries.extend(entry);
+        if let Some(thumbnail) = self.cached(&key) {
             return thumbnail;
         }
         if self.in_flight.contains_key(&key) {
@@ -140,6 +134,18 @@ impl Thumbnails {
         });
         self.in_flight.insert(key, task);
         Thumbnail::Pending
+    }
+
+    /// The cached result for `key`, marked most recently used. Starts no decode.
+    pub(crate) fn cached(&mut self, key: &ThumbnailKey) -> Option<Thumbnail> {
+        let index = self.entries.iter().rposition(|(cached, _)| cached == key)?;
+        let entry = self.entries.remove(index)?;
+        let thumbnail = match &entry.1 {
+            Some(image) => Thumbnail::Ready(image.clone()),
+            None => Thumbnail::Unavailable,
+        };
+        self.entries.push_back(entry);
+        Some(thumbnail)
     }
 
     fn finish(
