@@ -1,9 +1,11 @@
-//! File operations started from the pane: new folder and trash.
+//! Pane updates for folder creation and completed Trash jobs.
 
-use super::{Pane, PaneEvent};
+use super::Pane;
 use file_explorer_fs::{self as fs, FsError};
 use gpui_kit::{AppContext as _, Context, Task, Window};
+use std::collections::HashSet;
 use std::ffi::OsString;
+use std::path::PathBuf;
 
 impl Pane {
     /// Creates a folder in the current folder, selects it once listed, and starts
@@ -34,32 +36,22 @@ impl Pane {
         })
     }
 
-    pub fn trash_selected(&mut self, cx: &mut Context<Self>) {
-        let paths = self.selected_paths();
-        if paths.is_empty() {
-            return;
+    pub(crate) fn refresh_after_transfer(
+        &mut self,
+        trashed: &HashSet<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if !trashed.is_empty()
+            && let Some(cursor) = self.selection.cursor_position(&self.rows)
+            && trashed.contains(&self.entry_path(self.rows[cursor]))
+        {
+            self.select_after_load = self.rows[cursor..]
+                .iter()
+                .find(|&&entry| {
+                    !self.selection.is_selected(entry) && !trashed.contains(&self.entry_path(entry))
+                })
+                .map(|&entry| self.listing.entries[entry as usize].raw_name.clone());
         }
-        // Keep the cursor near where the deleted rows were.
-        let next = self
-            .selection
-            .cursor_position(&self.rows)
-            .and_then(|position| {
-                self.rows[position..]
-                    .iter()
-                    .find(|entry| !self.selection.is_selected(**entry))
-            })
-            .map(|&entry| self.listing.entries[entry as usize].raw_name.clone());
-        cx.spawn(async move |this, cx| {
-            let result = cx.background_spawn(async move { fs::trash(&paths) }).await;
-            this.update(cx, |pane, cx| {
-                if let Err(error) = result {
-                    cx.emit(PaneEvent::Failed(error.to_string()));
-                }
-                pane.select_after_load = next;
-                pane.refresh(cx);
-            })
-            .ok();
-        })
-        .detach();
+        self.refresh(cx);
     }
 }

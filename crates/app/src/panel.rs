@@ -4,7 +4,9 @@
 
 use crate::actions::*;
 use crate::file_list::{self, Columns, ROW_HEIGHT};
+use crate::file_ops::{ClipboardMode, FileCommand};
 use crate::pane::{LoadState, Pane, PaneEvent};
+use file_explorer_core::TransferKind;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
@@ -24,11 +26,12 @@ const CRUMB_CHEVRON: Pixels = px(12.0);
 const CRUMB_PAD: Pixels = px(6.0);
 const CRUMB_MENU: Pixels = px(24.0);
 
-pub enum PanelEvent {
+pub(crate) enum PanelEvent {
     /// The panel's last tab was closed.
     Closed,
     /// One of the panel's tabs arrived at a folder.
     Visited(PathBuf),
+    FileOperation(FileCommand),
 }
 
 struct Tab {
@@ -79,6 +82,15 @@ impl Panel {
 
     pub fn active_pane(&self) -> &Entity<Pane> {
         &self.tabs[self.active].pane
+    }
+
+    pub(crate) fn panes(&self) -> impl Iterator<Item = &Entity<Pane>> {
+        self.tabs.iter().map(|tab| &tab.pane)
+    }
+
+    fn file_operation(&self, cx: &mut Context<Self>, command: impl FnOnce(&Pane) -> FileCommand) {
+        let pane = self.active_pane().read(cx);
+        cx.emit(PanelEvent::FileOperation(command(pane)));
     }
 
     pub fn open_tab(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -675,7 +687,27 @@ impl Panel {
                 }
             }))
             .on_action(cx.listener(|this, _: &TrashSelected, _, cx| {
-                this.with_pane(cx, |p, cx| p.trash_selected(cx))
+                this.file_operation(cx, |pane| {
+                    FileCommand::Transfer(TransferKind::Trash, pane.selected_paths())
+                });
+            }))
+            .on_action(cx.listener(|this, _: &CopySelection, _, cx| {
+                this.file_operation(cx, |pane| {
+                    FileCommand::Capture(ClipboardMode::Copy, pane.selected_paths())
+                });
+            }))
+            .on_action(cx.listener(|this, _: &CutSelection, _, cx| {
+                this.file_operation(cx, |pane| {
+                    FileCommand::Capture(ClipboardMode::Cut, pane.selected_paths())
+                });
+            }))
+            .on_action(cx.listener(|this, _: &PasteSelection, _, cx| {
+                this.file_operation(cx, |pane| FileCommand::Paste(pane.dir().to_path_buf()));
+            }))
+            .on_action(cx.listener(|this, _: &DuplicateSelection, _, cx| {
+                this.file_operation(cx, |pane| {
+                    FileCommand::Transfer(TransferKind::Duplicate, pane.selected_paths())
+                });
             }))
             .child(container_query(move |size, _window, cx| {
                 let columns = Columns::fit(size.width);
@@ -696,6 +728,10 @@ impl Panel {
                                 menu.action_context(focus.clone())
                                     .menu("Open", Box::new(OpenSelected))
                                     .menu("Rename", Box::new(Rename))
+                                    .menu("Copy", Box::new(CopySelection))
+                                    .menu("Cut", Box::new(CutSelection))
+                                    .menu("Paste", Box::new(PasteSelection))
+                                    .menu("Duplicate", Box::new(DuplicateSelection))
                                     .menu("Copy path", Box::new(CopyPath))
                                     .menu("Move to trash", Box::new(TrashSelected))
                                     .separator()

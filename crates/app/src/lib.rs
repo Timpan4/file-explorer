@@ -3,6 +3,7 @@
 
 pub mod actions;
 mod file_list;
+mod file_ops;
 mod format;
 mod goto;
 mod overlay;
