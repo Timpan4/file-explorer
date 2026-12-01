@@ -25,6 +25,7 @@ actions!(
         OpenSelected,
         Rename,
         TrashSelected,
+        CopyPath,
     ]
 );
 
@@ -67,6 +68,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", OpenSelected, list),
         KeyBinding::new("f2", Rename, list),
         KeyBinding::new("delete", TrashSelected, list),
+        KeyBinding::new("ctrl-shift-c", CopyPath, list),
         KeyBinding::new("backspace", GoUp, list),
         KeyBinding::new("tab", FocusOtherPanel, list),
         KeyBinding::new("alt-left", GoBack, workspace),

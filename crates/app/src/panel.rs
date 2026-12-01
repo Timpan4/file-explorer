@@ -6,11 +6,12 @@ use crate::actions::*;
 use crate::file_list::{self, ROW_HEIGHT};
 use crate::pane::{LoadState, Pane, PaneEvent};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
+    AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
     prelude::FluentBuilder as _, px,
 };
@@ -566,6 +567,17 @@ impl Panel {
             .on_action(cx.listener(|this, _: &OpenSelected, _, cx| {
                 this.with_pane(cx, |p, cx| p.open_cursor(cx))
             }))
+            .on_action(cx.listener(|this, _: &CopyPath, _, cx| {
+                let paths = this.active_pane().read(cx).selected_paths();
+                if !paths.is_empty() {
+                    let text = paths
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            }))
             .on_action(cx.listener(|this, _: &TrashSelected, _, cx| {
                 this.with_pane(cx, |p, cx| p.trash_selected(cx))
             }))
@@ -577,7 +589,19 @@ impl Panel {
                     .flex_1()
                     .min_h_0()
                     .child(file_list::body(&pane, cx))
-                    .vertical_scrollbar(&scroll),
+                    .vertical_scrollbar(&scroll)
+                    .context_menu(move |menu, _window, _cx| {
+                        menu.action_context(focus.clone())
+                            .menu("Open", Box::new(OpenSelected))
+                            .menu("Rename", Box::new(Rename))
+                            .menu("Copy path", Box::new(CopyPath))
+                            .menu("Move to trash", Box::new(TrashSelected))
+                            .separator()
+                            .menu("New folder", Box::new(NewFolder))
+                            .menu("New tab", Box::new(NewTab))
+                            .menu("Show hidden files", Box::new(ToggleHidden))
+                            .menu("Refresh", Box::new(Refresh))
+                    }),
             )
     }
 }

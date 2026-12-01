@@ -522,6 +522,18 @@ impl Pane {
         }
     }
 
+    /// Right-click keeps an existing selection that contains the row, so the menu
+    /// acts on all of it; otherwise the row becomes the selection.
+    pub fn select_for_context_menu(&mut self, position: usize, cx: &mut Context<Self>) {
+        let Some(&entry) = self.rows.get(position) else {
+            return;
+        };
+        if !self.selection.is_selected(entry) {
+            self.selection.select_only(entry);
+            cx.notify();
+        }
+    }
+
     pub fn click_row(
         &mut self,
         position: usize,

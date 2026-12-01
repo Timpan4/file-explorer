@@ -176,6 +176,12 @@ fn row(
                 });
             }
         })
+        .on_mouse_down(MouseButton::Right, {
+            let pane = pane_for_click.clone();
+            move |_, _window, cx| {
+                pane.update(cx, |pane, cx| pane.select_for_context_menu(position, cx));
+            }
+        })
         .on_click(move |event: &ClickEvent, _window, cx| {
             if event.click_count() >= 2 {
                 pane_for_click.update(cx, |pane, cx| pane.open_row(position, cx));
