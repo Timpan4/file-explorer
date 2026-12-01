@@ -1,4 +1,5 @@
 use crate::FsError;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -24,9 +25,10 @@ pub fn create_folder(parent: &Path) -> Result<String, FsError> {
     unreachable!("the attempt counter is unbounded")
 }
 
-/// Renames `old_name` to `new_name` inside `dir`. Refuses names that would move the
-/// entry elsewhere and never overwrites an existing entry.
-pub fn rename(dir: &Path, old_name: &str, new_name: &str) -> Result<PathBuf, FsError> {
+/// Renames `old_name`, the raw name on disk, to `new_name` inside `dir`. Refuses names
+/// that would move the entry elsewhere and never overwrites an existing entry.
+pub fn rename(dir: &Path, old_name: impl AsRef<OsStr>, new_name: &str) -> Result<PathBuf, FsError> {
+    let old_name = old_name.as_ref();
     let new_name = validate_name(new_name)?;
     let target = dir.join(new_name);
     if old_name == new_name {

@@ -1,5 +1,6 @@
 use crate::Entry;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 
 /// Selection over one listing, keyed by entry index so it survives re-sorting and
 /// re-filtering. Operations take `rows`, the currently visible entry indices in
@@ -132,29 +133,29 @@ impl Selection {
         }
     }
 
-    /// Carries the selection to a new listing of the same folder by entry name.
+    /// Carries the selection to a new listing of the same folder by raw entry name.
     pub fn remap(&self, old: &[Entry], new: &[Entry]) -> Self {
         if self.selected.is_empty() && self.cursor.is_none() && self.anchor.is_none() {
             return Self::default();
         }
         // Map only the names this selection uses; folders can hold far more entries
         // than are selected, and this runs on every refresh.
-        let mut by_name: HashMap<&str, Option<u32>> = self
+        let mut by_name: HashMap<&OsStr, Option<u32>> = self
             .selected
             .iter()
             .chain(self.cursor.iter())
             .chain(self.anchor.iter())
             .filter_map(|&entry| old.get(entry as usize))
-            .map(|entry| (entry.name.as_str(), None))
+            .map(|entry| (entry.raw_name.as_os_str(), None))
             .collect();
         for (index, entry) in new.iter().enumerate() {
-            if let Some(slot) = by_name.get_mut(entry.name.as_str()) {
+            if let Some(slot) = by_name.get_mut(entry.raw_name.as_os_str()) {
                 *slot = Some(index as u32);
             }
         }
         let translate = |entry: u32| {
             old.get(entry as usize)
-                .and_then(|entry| by_name.get(entry.name.as_str()).copied().flatten())
+                .and_then(|entry| by_name.get(entry.raw_name.as_os_str()).copied().flatten())
         };
         Self {
             selected: self.selected.iter().filter_map(|&e| translate(e)).collect(),
@@ -163,9 +164,10 @@ impl Selection {
         }
     }
 
-    /// Selects the entry named `name`, if present. Used after create and rename.
-    pub fn select_name(&mut self, entries: &[Entry], name: &str) -> bool {
-        match entries.iter().position(|entry| entry.name == name) {
+    /// Selects the entry whose raw name is `name`, if present. Used after create and
+    /// rename.
+    pub fn select_name(&mut self, entries: &[Entry], name: &OsStr) -> bool {
+        match entries.iter().position(|entry| entry.raw_name == name) {
             Some(index) => {
                 self.select_only(index as u32);
                 true
@@ -251,5 +253,32 @@ mod tests {
         let mut gone = Selection::default();
         gone.select_only(0);
         assert!(gone.remap(&old, &new).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remap_and_select_name_tell_apart_names_that_display_alike() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt as _;
+        let invalid_name = OsString::from_vec(b"bad\xff".to_vec());
+        let invalid = || Entry::from_raw(invalid_name.clone(), EntryKind::File);
+        let replacement = || Entry::new("bad\u{FFFD}", EntryKind::File);
+        assert_eq!(invalid().name, replacement().name);
+
+        let old = vec![invalid(), replacement()];
+        let new = vec![replacement(), invalid()];
+        for (selected, expected) in [(0, 1), (1, 0)] {
+            let mut selection = Selection::default();
+            selection.select_only(selected);
+            let remapped = selection.remap(&old, &new);
+            assert_eq!(remapped.selected_in(&[0, 1]), vec![expected]);
+            assert_eq!(remapped.cursor(), Some(expected));
+        }
+
+        let mut selection = Selection::default();
+        assert!(selection.select_name(&new, &invalid_name));
+        assert_eq!(selection.cursor(), Some(1));
+        assert!(selection.select_name(&new, OsStr::new("bad\u{FFFD}")));
+        assert_eq!(selection.cursor(), Some(0));
     }
 }

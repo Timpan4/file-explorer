@@ -14,12 +14,11 @@ pub fn list_directory(dir: &Path, cancel: &CancelFlag) -> Result<Vec<Entry>, FsE
             return Err(FsError::Cancelled);
         }
         let item = item?;
-        let name = item.file_name().to_string_lossy().into_owned();
         let kind = match item.file_type() {
             Ok(file_type) => kind_of(file_type, &item.path()),
             Err(_) => EntryKind::Other,
         };
-        entries.push(Entry::new(name, kind));
+        entries.push(Entry::from_raw(item.file_name(), kind));
     }
     Ok(entries)
 }
@@ -52,7 +51,7 @@ pub fn read_metadata(
         if cancel.load(Ordering::Relaxed) {
             return Err(FsError::Cancelled);
         }
-        let path = dir.join(&entry.name);
+        let path = dir.join(&entry.raw_name);
         let stat = fs::metadata(&path).or_else(|_| fs::symlink_metadata(&path));
         metadata.push(stat.ok().map(|stat| Metadata {
             size: stat.len(),
@@ -96,6 +95,27 @@ mod tests {
         let file_index = entries.iter().position(|e| e.name == "file.txt").unwrap();
         assert_eq!(metadata[file_index].unwrap().size, 5);
         assert!(metadata.iter().all(Option::is_some));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keeps_raw_names_that_display_alike_apart() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let invalid = OsString::from_vec(b"bad\xff".to_vec());
+        fs::write(dir.path().join(&invalid), b"1").unwrap();
+        fs::write(dir.path().join("bad\u{FFFD}"), b"22").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let entries = list_directory(dir.path(), &cancel).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, entries[1].name);
+        let metadata = read_metadata(dir.path(), &entries, &cancel).unwrap();
+        for (entry, metadata) in entries.iter().zip(metadata) {
+            let expected = if entry.raw_name == invalid { 1 } else { 2 };
+            assert_eq!(metadata.unwrap().size, expected);
+        }
     }
 
     #[test]
