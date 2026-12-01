@@ -1,11 +1,11 @@
-//! The toolbar: navigation buttons, the breadcrumb or typed address, and the search
-//! and inspector toggles.
+//! The toolbar: navigation buttons, the tab lock and bookmark buttons, the breadcrumb
+//! or typed address, and the search and inspector toggles.
 
 use super::breadcrumb::{
     CRUMB_INSET, breadcrumb_fits, breadcrumb_segments, breadcrumb_start, crumb_widths,
     render_breadcrumb,
 };
-use super::{BAR_HEIGHT, Panel};
+use super::{BAR_HEIGHT, CHROME_TEXT, Panel, PanelEvent};
 use crate::actions::*;
 use crate::glass::Glass;
 use file_explorer_core::{History, display_path};
@@ -22,11 +22,27 @@ use gpui_kit::{
 };
 use std::path::{Path, PathBuf};
 
-const TOOL_BUTTON: Pixels = px(26.0);
+const TOOL_BUTTON: Pixels = px(24.0);
 /// `gap_1` between toolbar items.
 pub(super) const TOOL_GAP: Pixels = px(4.0);
-/// `gap_0p5` inside the navigation cluster, which leaves the breadcrumb more room.
+/// `gap_0p5` inside a button cluster, which leaves the breadcrumb more room.
 const NAV_GAP: Pixels = px(2.0);
+/// A 1px rule with `mx_1` on each side.
+const DIVIDER_SLOT: Pixels = px(9.0);
+
+/// The lock and bookmark buttons and the rule after them.
+fn pins_width() -> Pixels {
+    TOOL_BUTTON * 2.0 + NAV_GAP * 2.0 + DIVIDER_SLOT
+}
+
+fn divider(glass: &Glass) -> Div {
+    div()
+        .flex_none()
+        .w(px(1.0))
+        .h(px(16.0))
+        .mx_1()
+        .bg(glass.hairline)
+}
 
 impl Panel {
     pub(super) fn edit_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -75,6 +91,7 @@ impl Panel {
     pub(super) fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let pane = self.active_pane().read(cx);
         let (can_back, can_forward) = (pane.can_go_back(), pane.can_go_forward());
+        let locked = pane.is_locked();
         let dir = pane.dir().to_path_buf();
         let can_up = dir.parent().is_some();
         let segments = breadcrumb_segments(&dir);
@@ -92,6 +109,51 @@ impl Panel {
         let edit = cx.listener(|this, _, window, cx| this.edit_address(window, cx));
         let panel = cx.entity().downgrade();
         let glass = Glass::of(cx);
+        let muted = cx.theme().muted_foreground;
+        let (lock_icon, lock_label, lock_color) = if locked {
+            (AssetIcon::Lock, "Unlock tab", glass.accent)
+        } else {
+            (AssetIcon::LockOpen, "Lock tab", muted)
+        };
+        let pins = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .w(pins_width())
+            .gap(NAV_GAP)
+            .child(
+                tool_button("toolbar-lock", lock_icon, true, cx, |this, window, cx| {
+                    this.toggle_tab_lock(&ToggleTabLock, window, cx);
+                    this.focus_list(window, cx);
+                })
+                .text_color(lock_color)
+                .tooltip(move |window, cx| {
+                    Tooltip::new(lock_label)
+                        .action(&ToggleTabLock, Some(PANEL))
+                        .build(window, cx)
+                }),
+            )
+            .child(
+                tool_button(
+                    "toolbar-bookmark",
+                    AssetIcon::Bookmark,
+                    true,
+                    cx,
+                    |this, window, cx| {
+                        let dir = this.active_pane().read(cx).dir().to_path_buf();
+                        cx.emit(PanelEvent::ToggleBookmarkPath(dir));
+                        this.focus_list(window, cx);
+                    },
+                )
+                .text_color(muted)
+                .tooltip(|window, cx| {
+                    Tooltip::new("Bookmark this folder")
+                        .action(&ToggleBookmark, Some(WORKSPACE))
+                        .build(window, cx)
+                }),
+            )
+            .child(divider(&glass))
+            .into_any_element();
         let toggles = div()
             .flex()
             .flex_none()
@@ -136,12 +198,13 @@ impl Panel {
             .flex()
             .flex_none()
             .items_center()
-            .h(px(BAR_HEIGHT + 2.0))
-            .px_2()
+            .h(px(BAR_HEIGHT))
+            .px_1p5()
             .gap_1()
             .border_b_1()
             .border_color(glass.hairline)
-            .text_sm()
+            // The breadcrumb measures its segments at this size.
+            .text_size(CHROME_TEXT)
             .child(
                 div()
                     .debug_selector(|| "nav-buttons".into())
@@ -179,31 +242,36 @@ impl Panel {
                         |this, _, cx| this.with_pane(cx, |pane, cx| pane.refresh(cx)),
                     )),
             )
-            .child(div().w(px(1.0)).h(px(18.0)).mx_1().bg(glass.hairline))
+            .child(divider(&glass))
             .child(div().flex_1().min_w_0().h_full().child(container_query(
                 move |size, window, cx| {
                     let widths = crumb_widths(&segments, window);
                     let full = size.width - CRUMB_INSET * 2.0;
+                    // Buttons beside the breadcrumb show only when it keeps every
+                    // segment, at full width, that it would show without them. The
+                    // search and inspector toggles come first, then the pins.
+                    let keeps = |taken: Pixels| {
+                        let narrowed = full - taken;
+                        breadcrumb_start(&widths, narrowed) == breadcrumb_start(&widths, full)
+                            && breadcrumb_fits(&widths, narrowed)
+                    };
                     let toggles_width = (TOOL_BUTTON + TOOL_GAP) * 2.0;
-                    // The toggles show only when the breadcrumb keeps every segment, at
-                    // full width, that it would show without them.
-                    let narrowed = full - toggles_width;
-                    let show_toggles = breadcrumb_start(&widths, narrowed)
-                        == breadcrumb_start(&widths, full)
-                        && breadcrumb_fits(&widths, narrowed);
+                    let pins_width = pins_width() + TOOL_GAP;
+                    let show_toggles = keeps(toggles_width);
+                    let show_pins = show_toggles && keeps(toggles_width + pins_width);
+                    let taken = if show_toggles { toggles_width } else { px(0.0) }
+                        + if show_pins { pins_width } else { px(0.0) };
                     let location = match address {
                         Some(address) => address,
-                        None => {
-                            let width = full - if show_toggles { toggles_width } else { px(0.0) };
-                            render_breadcrumb(segments, &widths, width, panel, edit, cx)
-                                .into_any_element()
-                        }
+                        None => render_breadcrumb(segments, &widths, full - taken, panel, edit, cx)
+                            .into_any_element(),
                     };
                     div()
                         .flex()
                         .items_center()
                         .size_full()
                         .gap_1()
+                        .when(show_pins, |row| row.child(pins))
                         .child(location)
                         .when(show_toggles, |row| row.child(toggles))
                 },
@@ -309,7 +377,7 @@ fn tool_button(
         .items_center()
         .justify_center()
         .size(TOOL_BUTTON)
-        .rounded(px(6.0))
+        .rounded(px(5.0))
         .text_color(if enabled {
             theme.foreground
         } else {

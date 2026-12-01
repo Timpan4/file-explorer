@@ -53,10 +53,10 @@ pub(super) fn render_breadcrumb(
         .flex()
         .flex_1()
         .min_w_0()
-        .h(px(28.0))
+        .h(px(24.0))
         .items_center()
         .px(CRUMB_INSET)
-        .rounded(px(6.0))
+        .rounded(px(5.0))
         .hover(|style| style.bg(glass.hover))
         .when(menu, |el| {
             let hidden = hidden.to_vec();
@@ -105,7 +105,7 @@ pub(super) fn render_breadcrumb(
                         div().flex_none().w(CRUMB_CHEVRON).child(
                             Icon::new(IconName::ChevronRight)
                                 .xsmall()
-                                .text_color(theme.muted_foreground),
+                                .text_color(theme.muted_foreground.opacity(0.6)),
                         ),
                     )
                 })

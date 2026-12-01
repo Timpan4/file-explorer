@@ -1,9 +1,9 @@
 //! The panel's tab strip and the tab lifecycle: open, duplicate, lock, activate,
 //! close, cycle.
 
-use super::{BAR_HEIGHT, Panel, PanelEvent, Tab};
+use super::{BAR_HEIGHT, CHROME_TEXT, Panel, PanelEvent, Tab};
 use crate::actions::{CloseOtherTabs, CloseTab, DuplicateTab, ToggleTabLock};
-use crate::glass::{self, Glass};
+use crate::glass::Glass;
 use crate::motion::{self, Speed};
 use crate::pane::Pane;
 use gpui_kit::assets::IconName as AssetIcon;
@@ -11,11 +11,21 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
-    AppContext as _, BoxShadow, ClickEvent, Context, EntityId, InteractiveElement as _,
-    IntoElement, MouseButton, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
+    AppContext as _, ClickEvent, Context, EntityId, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, Pixels, StatefulInteractiveElement as _, Styled as _,
     WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 use std::path::PathBuf;
+
+/// A tab is this tall and stands on the strip's bottom edge, which leaves 4px of
+/// the sheet above it.
+const TAB_HEIGHT: Pixels = px(28.0);
+/// Short folder names still give a tab a target this wide.
+const TAB_MIN_WIDTH: Pixels = px(112.0);
+const TAB_MAX_WIDTH: Pixels = px(200.0);
+const TAB_RADIUS: Pixels = px(6.0);
+const TAB_GAP: Pixels = px(2.0);
+const NEW_TAB_BUTTON: Pixels = px(22.0);
 
 /// What the tab context menu does to the tab it was opened on.
 #[derive(Clone, Copy)]
@@ -201,8 +211,8 @@ impl Panel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        // How much of the raised pill each tab shows: 1 for the active tab, 0 for
-        // the others, and in between while a switch settles.
+        // How much of the content well's fill each tab shows: 1 for the active tab,
+        // 0 for the others, and in between while a switch settles.
         let lit: Vec<f32> = self
             .tabs
             .iter()
@@ -214,7 +224,6 @@ impl Panel {
             })
             .collect();
         let glass = Glass::of(cx);
-        let pill_shadow = glass::raised_shadow(cx);
         let theme = cx.theme();
         let panel = cx.weak_entity();
         let sole = self.tabs.len() == 1;
@@ -243,10 +252,13 @@ impl Panel {
             .id("tabs")
             .flex()
             .flex_none()
-            .items_center()
+            // Tabs stand on the strip's bottom edge, so the active one runs into
+            // the toolbar below it.
+            .items_end()
             .h(px(BAR_HEIGHT))
-            .px_2()
-            .gap_1()
+            .px_1p5()
+            .gap(TAB_GAP)
+            .text_size(CHROME_TEXT)
             .overflow_x_scroll()
             .children(
                 tabs.into_iter()
@@ -292,25 +304,30 @@ impl Panel {
                             .flex()
                             .flex_none()
                             .items_center()
-                            .gap_2()
-                            .h(px(28.0))
-                            .px_3()
-                            .max_w(px(220.0))
-                            .rounded(px(6.0))
-                            .text_sm()
+                            .gap_1p5()
+                            .h(TAB_HEIGHT)
+                            .min_w(TAB_MIN_WIDTH)
+                            .max_w(TAB_MAX_WIDTH)
+                            .pl_2p5()
+                            .pr_1()
+                            .rounded_t(TAB_RADIUS)
+                            // The edge is always laid out, so a switch moves no label.
+                            .border_t_1()
+                            .border_x_1()
+                            .border_color(glass.edge.opacity(lit))
                             .cursor_pointer()
-                            .bg(glass.raised.opacity(lit))
+                            .bg(glass.content.opacity(lit))
                             .text_color(theme.muted_foreground.blend(theme.foreground.opacity(lit)))
-                            .when(lit > 0.0, |el| el.shadow(faded_shadow(&pill_shadow, lit)))
                             .when(!active, |el| {
                                 el.hover(|style| style.bg(glass.hover).text_color(theme.foreground))
                             })
                             .child(
                                 Icon::new(IconName::Folder)
                                     .small()
+                                    .flex_none()
                                     .text_color(theme.warning),
                             )
-                            .child(div().truncate().child(title))
+                            .child(div().flex_1().min_w_0().truncate().child(title))
                             .child(trailing)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if let Some(index) = this.tab_index(id) {
@@ -340,8 +357,9 @@ impl Panel {
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .size(px(28.0))
-                    .rounded(px(6.0))
+                    .size(NEW_TAB_BUTTON)
+                    .mb((TAB_HEIGHT - NEW_TAB_BUTTON) / 2.0)
+                    .rounded(px(5.0))
                     .cursor_pointer()
                     .text_color(theme.muted_foreground)
                     .hover(|style| style.bg(glass.hover).text_color(theme.foreground))
@@ -367,20 +385,6 @@ impl Panel {
         self.active = active;
         self.sync_filter(window, cx);
     }
-}
-
-/// `shadows` at `lit` of their strength. A drop shadow paints under the whole pill
-/// and the fill is translucent while a switch settles, so the ink follows the
-/// square of `lit` and stays out of the fill until that is nearly opaque.
-fn faded_shadow(shadows: &[BoxShadow], lit: f32) -> Vec<BoxShadow> {
-    shadows
-        .iter()
-        .cloned()
-        .map(|mut shadow| {
-            shadow.color = shadow.color.opacity(lit * lit);
-            shadow
-        })
-        .collect()
 }
 
 /// The right-click menu of one tab, captured at render time.
@@ -432,10 +436,10 @@ mod tests {
     use gpui_kit::component::ActiveTheme as _;
     use gpui_kit::{TestAppContext, VisualTestContext};
 
-    /// Motion is off in every other test, so this is the one that samples the pill
-    /// through keyed transition state from the panel's render.
+    /// Motion is off in every other test, so this is the one that samples the tab
+    /// fill through keyed transition state from the panel's render.
     #[gpui_kit::test]
-    fn tab_pill_animates_on_a_switch_and_not_on_mount(cx: &mut TestAppContext) {
+    fn tab_fill_animates_on_a_switch_and_not_on_mount(cx: &mut TestAppContext) {
         cx.update(|cx| {
             crate::init(cx);
             crate::motion::enable(cx);

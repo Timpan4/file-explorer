@@ -2,7 +2,7 @@
 //! load status. Also owns type-to-filter from the list.
 
 use super::toolbar::TOOL_GAP;
-use super::{BAR_HEIGHT, DENSITY_STEP_PX, Panel, shaped_width};
+use super::{DENSITY_STEP_PX, Panel, shaped_width};
 use crate::actions::*;
 use crate::glass::{Glass, GlassStyled as _};
 use crate::pane::LoadState;
@@ -17,6 +17,8 @@ use gpui_kit::{
     Styled as _, Window, container_query, div, prelude::FluentBuilder as _, px,
 };
 
+/// Shorter than the bars above the list: it holds one 24px field and small labels.
+const BOTTOM_HEIGHT: Pixels = px(30.0);
 const FILTER_WIDTH: Pixels = px(240.0);
 /// `gap_3` between bottom bar items.
 const BOTTOM_GAP: Pixels = px(12.0);
@@ -125,6 +127,7 @@ impl Panel {
             .child(
                 Input::new(&self.filter)
                     .small()
+                    .rounded_full()
                     .prefix(Icon::new(IconName::Search).small()),
             );
         let error = div()
@@ -136,8 +139,8 @@ impl Panel {
 
         div()
             .flex_none()
-            .h(px(BAR_HEIGHT))
-            .px_2()
+            .h(BOTTOM_HEIGHT)
+            .px_1p5()
             .border_t_1()
             .border_color(Glass::of(cx).hairline)
             .text_xs()
