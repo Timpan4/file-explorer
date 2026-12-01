@@ -139,7 +139,10 @@ fn close_button_hides_the_dock_and_keys_still_work(cx: &mut TestAppContext) {
 
     cx.simulate_keystrokes("ctrl-i");
     cx.run_until_parked();
-    assert!(inspector_open(&workspace, cx), "ctrl-i reopens after a click");
+    assert!(
+        inspector_open(&workspace, cx),
+        "ctrl-i reopens after a click"
+    );
     cx.simulate_keystrokes("down");
     cx.run_until_parked();
     assert!(status(&workspace, cx, |s| matches!(s, Status::Ready(_))));
