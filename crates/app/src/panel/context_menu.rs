@@ -116,7 +116,7 @@ impl Panel {
         self.open_context_menu(pane_id, position, at, window, cx);
     }
 
-    /// Below the cursor row in the details view, or the bottom middle of the cursor
+    /// Below the cursor row in the details view, or at the bottom right of the cursor
     /// tile in the grid; the top of the list without a cursor. `None` before the list
     /// is laid out.
     fn keyboard_anchor(&self, pane: &Pane, position: Option<usize>) -> Option<Point<Pixels>> {
@@ -137,12 +137,13 @@ impl Panel {
         let (row, x) = match self.view_mode {
             ViewMode::Details => (position, bounds.left()),
             // The grid's padding and gaps stay private to `file_grid`, so x steps by the
-            // tile alone and lands left of the tile middle by the padding plus one gap
-            // per column.
+            // tile alone and lands left of the tile's right edge by the padding plus one
+            // gap per column, which keeps it on the tile for the first `tile / gap - 1`
+            // columns.
             ViewMode::Grid(density) => {
                 let cols = self.grid.columns();
                 let tile = px(f32::from(density.tile_px()));
-                let x = bounds.left() + tile * (position % cols) as f32 + tile / 2.0;
+                let x = bounds.left() + tile * (position % cols + 1) as f32;
                 (position / cols, x.min(bounds.right()))
             }
         };

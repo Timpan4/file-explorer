@@ -430,28 +430,54 @@ fn menus_pin_and_unpin_folder_bookmarks(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn shift_f10_in_the_grid_opens_beside_the_cursor_tile(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    for name in ["a", "b", "c"] {
+    let names: Vec<String> = (0..40).map(|index| format!("f{index:02}")).collect();
+    for name in &names {
         std::fs::create_dir(dir.path().join(name)).unwrap();
     }
     let (workspace, cx) = open(cx, dir.path());
     cx.simulate_resize(size(px(1200.0), px(1400.0)));
-    keys(cx, "ctrl-2 home right");
-    let cols = workspace.read_with(cx, |workspace, cx| {
-        workspace.active_panel().read(cx).grid_columns()
-    });
-    assert!(cols >= 3, "all tiles share the first row");
-    assert_eq!(selected(&workspace, cx), [dir.path().join("b")]);
+    keys(cx, "ctrl-2");
+    let window_right = cx.update(|window, _| window.viewport_size().width);
 
-    keys(cx, "shift-f10");
-    let tile = cx.debug_bounds("grid-tile-b").unwrap();
-    let menu = cx.debug_bounds("context-menu").unwrap();
-    assert!(tile.left() < menu.left() && menu.left() < tile.right());
-    assert!(tile.top() < menu.top() && menu.top() <= tile.bottom());
+    // Second-row tiles, at the default and the smallest tile size.
+    for zoom in ["ctrl-0", "ctrl-- ctrl-- ctrl--"] {
+        keys(cx, zoom);
+        let cols = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_panel().read(cx).grid_columns()
+        });
+        assert!(cols > 2 && 2 * cols <= names.len());
+        for col in [1, cols - 1] {
+            let target = &names[cols + col];
+            keys(cx, "home down");
+            for _ in 0..col {
+                keys(cx, "right");
+            }
+            assert_eq!(selected(&workspace, cx), [dir.path().join(target)]);
 
-    keys(cx, "down down down down down down down down enter");
-    assert_eq!(
-        copied(cx).unwrap(),
-        dir.path().join("b").display().to_string()
-    );
-    assert!(cx.debug_bounds("context-menu").is_none());
+            keys(cx, "shift-f10");
+            let selector: &'static str = Box::leak(format!("grid-tile-{target}").into_boxed_str());
+            let tile = cx.debug_bounds(selector).unwrap();
+            let menu = cx.debug_bounds("context-menu").unwrap();
+            let context = format!("{zoom} column {col}: menu {menu:?}, tile {tile:?}");
+            assert!(
+                tile.top() < menu.top() && menu.top() <= tile.bottom(),
+                "{context}"
+            );
+            // A menu that would cross the window's 8px snap margin slides left but
+            // still covers the tile.
+            let beside = tile.left() < menu.left() && menu.left() < tile.right();
+            let snapped = menu.right() >= window_right - px(8.0)
+                && menu.left() < tile.right()
+                && tile.left() < menu.right();
+            assert!(beside || snapped, "{context}");
+            assert!(beside || col != 1, "{context}: room to the right, no snap");
+
+            keys(cx, "down down down down down down down down enter");
+            assert_eq!(
+                copied(cx).unwrap(),
+                dir.path().join(target).display().to_string()
+            );
+            assert!(cx.debug_bounds("context-menu").is_none());
+        }
+    }
 }
