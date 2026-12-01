@@ -1,95 +1,112 @@
 # File Explorer
 
-Windows-first desktop file explorer with a Rust filesystem core and a thin Tauri/Svelte renderer.
+A keyboard-first file explorer for Linux, written in Rust on GPUI through GPUI Kit. It aims at the panel-and-tab style of [File Pilot](https://filepilot.tech). COSMIC on Wayland comes first. Windows follows later behind the same crate boundaries.
 
-The goal is simple: feel like the file manager Windows should have shipped. It should be native-feeling, theme-aware, compact, calm, modern, and visibly faster than Files.
+## Status
 
-## Quick Start
+The app is early. At this commit it can:
 
-Requirements:
+- open, close, and switch tabs
+- browse from a places sidebar: Home, the XDG folders that exist, the root, and mounted removable drives or `/mnt` entries
+- select with the keyboard and the mouse
+- open folders in place, and open files with the system default application
+- go back, forward, up, and refresh, and type a path in the address bar (`~` expands to home)
+- sort by column and filter names by substring
+- show or hide dotfiles
+- move the selection to the trash and create a new folder
+- follow the system light or dark appearance at launch
 
-- Bun
-- Rust and Cargo
-- Tauri 2 Windows system prerequisites
+Delete moves the selection to the trash immediately. There is no confirmation step yet.
 
-Install dependencies and start the desktop app:
+Not built yet: rename, split panels, GoTo with recents, path completion, the command palette, fuzzy filtering, search, previews, batch rename, saved layouts, and custom themes. [ROADMAP.md](ROADMAP.md) tracks each item.
+
+## Build and run
+
+Install a stable Rust toolchain with `rustfmt` and `clippy`. The workspace uses Rust edition 2024.
+
+Install the system packages for your distribution.
+
+Arch:
 
 ```sh
-bun install
-bun run tauri dev
+sudo pacman -S wayland libxkbcommon vulkan-icd-loader fontconfig
 ```
 
-Useful checks:
+Debian and Ubuntu:
 
 ```sh
-bun run typecheck
-bun run test
-bun run rust:test
-bun run rust:check
-bun run check
-bun run build
+sudo apt-get install libwayland-dev libxkbcommon-x11-dev libvulkan-dev libfontconfig-dev libxcb1-dev
 ```
 
-`bun run check` runs the full local bundle: frontend typecheck, Bun tests, Rust tests, and Rust check.
-`bun run rust:test` and `bun run rust:check` cover the full Rust workspace on Windows; on non-Windows hosts they run the portable core crate and leave Windows platform verification to a Windows machine.
-Pull requests to `main` run `.github/workflows/ci.yml` in GitHub Actions on Windows and Ubuntu with the same testing standard, followed by `bun run build`.
+The Ubuntu CI job also installs `libx11-xcb-dev`, `libssl-dev`, and `pkg-config`.
 
-To slow navigation for UI testing, set `VITE_EXPLORER_NAV_DELAY_MS` before starting dev.
+Run the app with an optional folder. Without one, or when the path does not exist, it opens your home folder.
 
-```powershell
-$env:VITE_EXPLORER_NAV_DELAY_MS = "500"
-bun run tauri dev
+```sh
+cargo run --release -p file-explorer -- ~/some/folder
 ```
 
-## Current Capabilities
+Run the same checks as CI on Ubuntu:
 
-- Rust-backed streamed directory navigation
-- snapshot caching and cancellation-aware jobs
-- native Windows icon hydration
-- virtualized details list
-- breadcrumbs and path navigation
-- tabs
-- keyboard navigation and selection
-- rename, delete-to-recycle-bin, and create-folder actions
-- Rust-owned sort, filter, and search
-- developer timing traces and artificial navigation delay controls
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
 
-## Product Rules
+## Screenshots without a desktop
 
-- Rust owns directory enumeration, sorting, filtering, search, metadata hydration, cancellation, and file operations.
-- Svelte renders typed state and sends typed user intent through Tauri wrappers.
-- Large lists stay virtualized.
-- Expensive enrichments such as thumbnails, Git state, hashes, previews, cloud metadata, archive inspection, and network providers stay off the navigation hot path.
-- Windows is the first-class platform; Rust boundaries should still leave room for future macOS/Linux backends.
+The screenshot example renders the workspace offscreen and writes a PNG. Use it to review visual changes.
 
-## Stack
+```sh
+cargo run --release -p file-explorer --example screenshot -- ~/dev /tmp/shot.png --select 3
+```
 
-- Tauri 2
-- SvelteKit and Svelte 5
-- TypeScript
-- Bun
-- Rust workspace crates
-- Windows shell and filesystem APIs through `crates/platform-windows`
+Options:
 
-## Current Focus
+- `--size WxH`: window size in logical pixels (default `960x720`)
+- `--scale F`: device scale factor (default `1`)
+- `--light`: light theme (the default is dark)
+- `--select N`: select N rows, starting at the second row
+- `--filter TEXT`: type TEXT into the filter
 
-The project is moving from fast single-pane navigation toward daily-driver file work:
+## Keyboard
 
-- queued copy/move operations with progress, cancellation, and conflict handling
-- startup, navigation, sort, search, and scroll metrics
-- dual-pane state model
-- native or shell-backed Windows context menu flow
-- full session restore across app restarts
+| Keys | Action |
+| --- | --- |
+| Up, Down | Move the cursor |
+| Shift+Up, Shift+Down | Extend the selection |
+| Page Up, Page Down | Move by one page |
+| Home, End | First or last row (Shift extends) |
+| Ctrl+A | Select all visible rows |
+| Escape | Clear the selection |
+| Enter | Open the cursor row |
+| Backspace, Alt+Up | Go to the parent folder |
+| Alt+Left, Alt+Right | Back and forward |
+| F5, Ctrl+R | Refresh |
+| Ctrl+H | Show or hide dotfiles |
+| Ctrl+Shift+N | New folder |
+| Delete | Move the selection to the trash |
+| Ctrl+T, Ctrl+W | New tab and close tab |
+| Ctrl+Tab, Ctrl+Shift+Tab | Next and previous tab |
+| Ctrl+L | Focus the address bar |
+| Ctrl+F | Focus the filter |
+
+With the mouse, click selects, Ctrl+click toggles a row, Shift+click extends the selection, and double-click opens.
+
+## Crates
+
+- `crates/core`: the pure model. Entries, sorting, filtering, selection, and history. No IO and no GPUI.
+- `crates/fs`: blocking filesystem IO. Listing, metadata, places, and file operations.
+- `crates/app`: the GPUI app, its views, and key bindings.
+- `crates/platform-windows`: old Windows shell code, kept outside the workspace until the Windows port.
+
+See the [architecture blueprint](docs/architecture-blueprint.md) for ownership and data flow.
 
 ## Docs
 
-Start with the [docs index](docs/README.md). Key entry points:
-
-- [Product Vision](docs/product-vision.md)
-- [Architecture Blueprint](docs/architecture-blueprint.md)
-- [Development Workflow](docs/development-workflow.md)
-- [Engineering Handbook](docs/handbook/README.md)
-- [Contributor Guide](CONTRIBUTING.md)
-- [Agent Guide](AGENTS.md)
-
-UI work follows [DESIGN.md](DESIGN.md). Product tracking lives in [ROADMAP.md](ROADMAP.md) and [TODOS.md](TODOS.md).
+- [Contributing](CONTRIBUTING.md)
+- [Agent guide](AGENTS.md)
+- [Docs index](docs/README.md)
+- [Design brief](DESIGN.md)
+- [Roadmap](ROADMAP.md) and [TODOs](TODOS.md)

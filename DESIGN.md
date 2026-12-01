@@ -1,126 +1,89 @@
-# Design Brief
+# Design brief
 
-This document is the design authority for the file explorer shell.
+This document is the design authority for the file explorer window.
 
-## North Star
+## North star
 
-Design it like the file manager Windows should have had: native-feeling, theme-aware, compact, calm, modern, and visibly faster than Files.
+A compact, keyboard-first file explorer for Linux. It should feel calm, dense, and quick. Use the stock file managers for behavior and predictability. Keep the chrome quiet.
 
 ## Positioning
 
-The app is not a flashy alternative file manager and not a generic web app in desktop clothing. It should feel like Explorer's familiar shell model rebuilt with sharper hierarchy, better theme handling, and less latency.
+The app is not a flashy alternative file manager, a web app in a desktop window, or a dashboard. It uses the [File Pilot](https://filepilot.tech) model: keyboard first, panels and tabs, and fast selection. Visual weight stays low.
 
-Use:
+Avoid heavy surfaces, decorative layering, and slow-feeling chrome. The interface should look built for speed.
 
-- Windows Explorer for behavior, predictability, and shell familiarity.
-- Files for polish, cleanliness, and modern proportions.
+## Hard constraints
 
-Avoid inheriting Files' visual heaviness, soft layering, and slow-feeling chrome. The interface should look engineered for speed.
-
-## Hard Constraints
-
-- Light and dark mode are first-class.
-- The default theme follows the Windows system theme.
-- A manual light/dark override may live in settings.
-- The app must be credible as a daily Explorer replacement.
+- Light and dark appearance are both first-class. The window follows the system light or dark setting.
+- A manual override may come later in settings.
+- Every action is reachable from the keyboard.
+- The app must be credible as a daily file manager.
 - Density matters, but the UI must not feel cramped.
-- The working shell must not look like a website, dashboard, or marketing page.
+- The working window must not look like a website, dashboard, or marketing page.
 
 ## Layout
 
-Use the classic file-manager structure:
+From top to bottom:
 
-- left sidebar for global navigation
-- compact top area for navigation, actions, path, and search
-- main content pane for the current directory
-- bottom status bar for counts, progress, and stable feedback
+- Tab bar. Each tab shows a folder icon and the folder name. A `+` button opens a new tab.
+- Toolbar. Back, forward, up, and refresh, then the address field.
+- Body. A fixed-width places sidebar on the left and the file list in the center.
+- Status bar. The filter field on the left, the last error in the middle, and on the right the item count, the selected count, a hidden-files marker, and the load state.
 
 Optional preview or details panes should be opt-in and should not complicate the default layout.
 
 ## Sidebar
 
-The sidebar provides global navigation context. It should contain Home, Favorites or Quick Access, drives, and future optional entries such as cloud storage, libraries, network, or tags.
+The sidebar gives global navigation context: Home, the XDG folders that exist, the root, and mounted drives. Future entries may add cloud storage, network locations, or tags.
 
 Rules:
 
 - Keep it fixed-width, slim, and structured.
-- Use compact rows and muted section labels.
-- Make active and hover states obvious but quiet.
+- Use compact rows.
+- Make the active row obvious but quiet.
 - Prefer collapsible groups over extra nesting.
 - Do not use cards, oversized surfaces, or website-style navigation.
 
-## Header
+## Address bar and filter
 
-Use a compact two-row header when space allows.
+The address bar is a primary control, not decoration.
 
-Row 1: navigation and actions.
+- It shows the current folder as editable text. Enter navigates. A path that is not a folder shows an error in the status bar.
+- Target: clickable breadcrumb segments and clear current-location emphasis. The current field is text only.
+- Keyboard-driven navigation through the address bar stays available.
 
-- Back
-- Forward
-- Up
-- Refresh
-- New tab when tabs are enabled
-- contextual file or folder actions
-- stable status indicators aligned to the right
+The filter is a compact field in the status bar. Enter jumps to the first match, and Escape clears it. It matches names by substring.
 
-Row 2: path and search.
+## File list
 
-- breadcrumb path bar
-- editable path mode
-- compact search field
+The file list is the center of gravity. If it feels wrong, the product feels wrong.
 
-Rules:
-
-- Controls should be small, clear, and native-feeling.
-- Disabled states must be visible.
-- Do not use oversized pill buttons, decorative chrome, heavy blur, or flashy transitions.
-
-## Path And Search
-
-The path bar is a primary control, not decoration.
-
-It must support:
-
-- clickable breadcrumb segments
-- fast edit mode
-- clear current-location emphasis
-- keyboard-driven navigation
-
-Search should be compact, integrated with the header, and easy to ignore when not needed. It should not look like a web app command box unless the product intentionally adds an omnibar.
-
-## File List
-
-The details list is the center of gravity. If it feels wrong, the product feels wrong.
-
-Default columns:
-
-- Name
-- Type
-- Modified
-- Size
+Columns, in order: Name, Modified, Type, Size.
 
 Rules:
 
 - Name is the widest and strongest column.
 - Size is right-aligned.
 - Metadata is visually quieter than filenames.
+- Folders group first in both sort directions.
+- Click a column header to sort. The active column shows its direction.
+- Selected rows use a soft accent tint. The cursor row has an accent border.
+- Hidden entries are dimmed.
 - Rows are compact but readable.
-- Hover, selected, unfocused-selected, and keyboard focus states are clear.
 - Avoid default striping unless it proves useful.
-- Use a sticky header only if it feels native and helps scanning.
-- Large lists must stay virtualized.
+- Large lists stay virtualized.
 
-Icons should load fast, distinguish files and folders clearly, and show special states such as symlinks without relying on text alone.
+Transient states keep stable slots. Loading appears in the status bar, not as a spinner that moves rows. A folder that fails to load shows its error in the list area.
+
+Icons should load fast and distinguish files and folders clearly. Symlinks should show a distinct state, such as an icon or badge, without relying on the Type text alone. Today the Type column shows `Link` or `Folder link`, and the icon does not change.
 
 ## Tabs
 
 Tabs are utility chrome, not browser chrome.
 
-Rules:
-
 - Keep tabs small and quick to scan.
 - Switching should feel cheap.
-- Avoid heavy animations, oversized tab bars, and features that make each tab feel expensive.
+- Avoid heavy animations, oversized tab bars, and features that make each tab expensive.
 
 ## Theme
 
@@ -130,17 +93,19 @@ Use restrained surface levels:
 
 - app background
 - sidebar surface
-- header surface
+- tab bar and status bar surfaces
 - content surface
 - selected state surface
 
-Dark mode should be calm, precise, low-glare, and sufficiently contrasty for long sessions. Avoid neon accents, glow, all-blue surfaces, and glass effects.
+Dark mode should be calm, precise, low-glare, and contrasty enough for long sessions. Avoid neon accents, glow, all-blue surfaces, and glass effects.
 
 Light mode should be crisp, clean, and structured. Avoid pure-white emptiness, weak hierarchy, and borderless flatness.
 
-## Typography And Color
+Take colors from the theme tokens (`cx.theme()`), not from literal values.
 
-Use system-friendly sans-serif typography. Keep hierarchy compact:
+## Typography and color
+
+Use a system-friendly sans-serif face. Keep hierarchy compact:
 
 - primary: filenames, current path, selected content
 - secondary: column headers, controls, section labels
@@ -148,35 +113,34 @@ Use system-friendly sans-serif typography. Keep hierarchy compact:
 
 Use color sparingly:
 
-- accent color for selected state, active navigation, and small emphasis
+- accent color for selection, the cursor, and active navigation
 - muted metadata
-- clear folder/file distinction
-- no decorative gradients in the working shell
+- a clear folder and file distinction
+- no decorative gradients
 - no color-only meaning
 
 ## Interaction
 
-Preserve Windows shell expectations:
+Users should not need to relearn file management. Match these expectations:
 
 - fast hover response
 - crisp selection feedback
-- intuitive multi-select
-- predictable right-click behavior
-- stable inline rename
-- drag-and-drop affordances
-- obvious keyboard focus states
+- Ctrl and Shift for multi-select, the same as common file managers
+- obvious keyboard focus
 - keyboard navigation even when no row is focused
+- no row selected on load
+- stable rename, once rename is wired
+- predictable context menu, once one exists
+- drag-and-drop affordances, once they exist
 
-Users should not need to relearn file management.
-
-## Performance-Aware Visual Rules
+## Performance-aware visual rules
 
 The UI should look like it was designed by people who care about frame time.
 
 Avoid:
 
 - nested decorative surfaces
-- excessive translucency or blur
+- translucency or blur
 - oversized shadows
 - heavy animation
 - complex transitions
@@ -192,7 +156,7 @@ Prefer:
 - strong alignment and hierarchy
 - stable status slots that do not shift layout
 
-## Implementation Guidance
+## Implementation guidance
 
 Future UI proposals should specify:
 
@@ -204,4 +168,4 @@ Future UI proposals should specify:
 - performance risks
 - simplifications compared with the current UI
 
-Keep the result specific enough to guide implementation, not just aesthetic preference.
+Keep the result specific enough to guide implementation.
