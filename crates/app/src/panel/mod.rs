@@ -5,14 +5,16 @@
 use crate::actions::*;
 use crate::file_ops::{FileClipboard, FileCommand};
 use crate::pane::{Pane, PaneEvent};
+use crate::thumbnails::Thumbnails;
 use context_menu::ContextMenu;
-use file_explorer_core::TransferRequest;
+use file_explorer_core::{GridDensity, TransferRequest, ViewMode};
 use gpui_kit::component::input::InputState;
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
     IntoElement, ParentElement as _, Pixels, Render, SharedString, Styled as _, Subscription,
     Window, div,
 };
+use list::GridState;
 use std::path::PathBuf;
 
 pub const BAR_HEIGHT: f32 = 36.0;
@@ -50,9 +52,19 @@ pub struct Panel {
     error: Option<String>,
     context_menu: Option<ContextMenu>,
     clipboard: Entity<FileClipboard>,
+    /// Details or grid, shared by the panel's tabs.
+    view_mode: ViewMode,
+    /// The grid's tile size, kept while the details view shows.
+    density: GridDensity,
+    grid: GridState,
+    thumbnails: Entity<Thumbnails>,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
+
+/// One zoom key press in logical pixels: the step core's density tests exercise
+/// (128 px to 144 px).
+const DENSITY_STEP_PX: i16 = 16;
 
 impl EventEmitter<PanelEvent> for Panel {}
 
@@ -70,10 +82,12 @@ impl Panel {
     ) -> Self {
         let address = cx.new(|cx| InputState::new(window, cx));
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
+        let thumbnails = cx.new(Thumbnails::new);
         let subscriptions = vec![
             cx.subscribe_in(&address, window, Self::on_address_event),
             cx.subscribe_in(&filter, window, Self::on_filter_event),
             cx.observe(&clipboard, |_, _, cx| cx.notify()),
+            cx.observe(&thumbnails, |_, _, cx| cx.notify()),
         ];
         let mut panel = Self {
             tabs: Vec::new(),
@@ -84,6 +98,10 @@ impl Panel {
             error: None,
             context_menu: None,
             clipboard,
+            view_mode: ViewMode::default(),
+            density: GridDensity::default(),
+            grid: GridState::default(),
+            thumbnails,
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
@@ -101,6 +119,54 @@ impl Panel {
 
     pub(crate) fn panes(&self) -> impl Iterator<Item = &Entity<Pane>> {
         self.tabs.iter().map(|tab| &tab.pane)
+    }
+
+    pub fn view_mode(&self) -> ViewMode {
+        self.view_mode
+    }
+
+    /// Switches between details and grid. A grid mode also sets the remembered density.
+    pub fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        if let ViewMode::Grid(density) = mode {
+            self.density = density;
+        }
+        if mode == self.view_mode {
+            return;
+        }
+        match mode {
+            ViewMode::Details => {
+                self.thumbnails
+                    .update(cx, |thumbnails, _| thumbnails.cancel());
+                // `Pane` keeps its own handle in step with the cursor only while
+                // details shows, so bring it back to the cursor.
+                let pane = self.active_pane().read(cx);
+                if let Some(position) = pane.selection().cursor_position(pane.rows()) {
+                    pane.scroll
+                        .scroll_to_item(position, gpui_kit::ScrollStrategy::Nearest);
+                }
+            }
+            ViewMode::Grid(_) => self.grid.reset(),
+        }
+        self.view_mode = mode;
+        cx.notify();
+    }
+
+    /// Resizes grid tiles by `step` pixels, or back to the default with `None`. Does
+    /// nothing in the details view.
+    fn zoom(&mut self, step: Option<i16>, cx: &mut Context<Self>) {
+        if let ViewMode::Grid(density) = self.view_mode {
+            let density = step.map_or_else(GridDensity::default, |step| density.stepped(step));
+            self.set_view_mode(ViewMode::Grid(density), cx);
+        }
+    }
+
+    /// Grid columns of the last laid-out frame.
+    pub fn grid_columns(&self) -> usize {
+        self.grid.columns()
+    }
+
+    pub fn thumbnails(&self) -> &Entity<Thumbnails> {
+        &self.thumbnails
     }
 
     fn file_operation(&self, cx: &mut Context<Self>, command: impl FnOnce(&Pane) -> FileCommand) {
@@ -207,6 +273,19 @@ impl Render for Panel {
             .on_action(cx.listener(|this, _: &FocusFilter, window, cx| {
                 this.filter.update(cx, |input, cx| input.focus(window, cx));
             }))
+            .on_action(
+                cx.listener(|this, _: &ViewDetails, _, cx| {
+                    this.set_view_mode(ViewMode::Details, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &ViewGrid, _, cx| {
+                this.set_view_mode(ViewMode::Grid(this.density), cx)
+            }))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom(Some(DENSITY_STEP_PX), cx)))
+            .on_action(
+                cx.listener(|this, _: &ZoomOut, _, cx| this.zoom(Some(-DENSITY_STEP_PX), cx)),
+            )
+            .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.zoom(None, cx)))
             .child(self.render_tabs(cx))
             .child(self.render_toolbar(cx))
             .child(self.render_list(cx))
