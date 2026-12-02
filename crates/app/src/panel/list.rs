@@ -30,8 +30,15 @@ pub(super) struct GridState {
     followed: Rc<RefCell<Option<Followed>>>,
 }
 
-#[derive(PartialEq, Eq)]
 struct Followed {
+    target: FollowTarget,
+    /// The pane's revision when `target` was taken. While it holds, the target
+    /// cannot have changed, so a render need not find the cursor again.
+    revision: u64,
+}
+
+#[derive(PartialEq, Eq)]
+struct FollowTarget {
     pane: EntityId,
     dir: PathBuf,
     cursor: Option<usize>,
@@ -53,27 +60,39 @@ impl GridState {
     fn follow(&self, pane: &Entity<Pane>, layout: GridLayout, cx: &App) {
         self.cols.set(layout.cols);
         let state = pane.read(cx);
-        let now = Followed {
+        let revision = state.revision();
+        let mut followed = self.followed.borrow_mut();
+        // Thumbnail updates re-render the grid without changing the pane.
+        if followed.as_ref().is_some_and(|last| {
+            last.revision == revision
+                && last.target.pane == pane.entity_id()
+                && last.target.cols == layout.cols
+        }) {
+            return;
+        }
+        let now = FollowTarget {
             pane: pane.entity_id(),
             dir: state.dir().to_path_buf(),
             cursor: state.selection().cursor_position(state.rows()),
             cols: layout.cols,
         };
-        let mut followed = self.followed.borrow_mut();
-        if followed.as_ref() == Some(&now) {
-            return;
+        let last = followed.take().map(|last| last.target);
+        if last.as_ref() != Some(&now) {
+            let elsewhere = last
+                .as_ref()
+                .is_none_or(|last| last.pane != now.pane || last.dir != now.dir);
+            match now.cursor {
+                Some(position) => self
+                    .scroll
+                    .scroll_to_item(position / layout.cols, ScrollStrategy::Nearest),
+                None if elsewhere => self.scroll.scroll_to_item(0, ScrollStrategy::Top),
+                None => {}
+            }
         }
-        let elsewhere = followed
-            .as_ref()
-            .is_none_or(|last| last.pane != now.pane || last.dir != now.dir);
-        match now.cursor {
-            Some(position) => self
-                .scroll
-                .scroll_to_item(position / layout.cols, ScrollStrategy::Nearest),
-            None if elsewhere => self.scroll.scroll_to_item(0, ScrollStrategy::Top),
-            None => {}
-        }
-        *followed = Some(now);
+        *followed = Some(Followed {
+            target: now,
+            revision,
+        });
     }
 }
 
