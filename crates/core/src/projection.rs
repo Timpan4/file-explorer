@@ -162,10 +162,9 @@ fn modified(entry: &Entry) -> Option<std::time::SystemTime> {
 
 fn size(entry: &Entry, show_folder_sizes: bool) -> Option<u64> {
     match entry.kind {
-        EntryKind::Directory if show_folder_sizes => {
-            Some(entry.dir_size.map_or(0, |size| size.bytes))
-        }
-        EntryKind::Directory | EntryKind::SymlinkToDirectory => Some(0),
+        // An unmeasured folder has no size, which sorts apart from a measured 0 B.
+        EntryKind::Directory if show_folder_sizes => entry.dir_size.map(|size| size.bytes),
+        EntryKind::Directory | EntryKind::SymlinkToDirectory => None,
         _ => entry.metadata.map(|metadata| metadata.size),
     }
 }
@@ -270,6 +269,7 @@ mod tests {
         let entries = [
             folder("a-large", 9),
             folder("z-small", 1),
+            folder("y-empty", 0),
             Entry::new("unknown", EntryKind::Directory),
             Entry::new("link", EntryKind::SymlinkToDirectory).with_metadata(Metadata {
                 size: 15,
@@ -284,17 +284,38 @@ mod tests {
         };
         assert_eq!(
             names(&entries, &view.project(&entries)),
-            ["link", "unknown", "z-small", "a-large", "tiny-file"]
+            [
+                "link",
+                "unknown",
+                "y-empty",
+                "z-small",
+                "a-large",
+                "tiny-file"
+            ]
         );
         view.sort.direction = SortDirection::Descending;
         assert_eq!(
             names(&entries, &view.project(&entries)),
-            ["a-large", "z-small", "unknown", "link", "tiny-file"]
+            [
+                "a-large",
+                "z-small",
+                "y-empty",
+                "unknown",
+                "link",
+                "tiny-file"
+            ]
         );
         view.show_folder_sizes = false;
         assert_eq!(
             names(&entries, &view.project(&entries)),
-            ["z-small", "unknown", "link", "a-large", "tiny-file"]
+            [
+                "z-small",
+                "y-empty",
+                "unknown",
+                "link",
+                "a-large",
+                "tiny-file"
+            ]
         );
     }
 
