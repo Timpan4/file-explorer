@@ -120,12 +120,9 @@ impl Panel {
     /// tile in the grid; the top of the list without a cursor. `None` before the list
     /// is laid out.
     fn keyboard_anchor(&self, pane: &Pane, position: Option<usize>) -> Option<Point<Pixels>> {
-        let (scroll, row_height) = match self.view_mode {
-            ViewMode::Details => (pane.scroll.0.borrow().base_handle.clone(), ROW_HEIGHT),
-            ViewMode::Grid(density) => (
-                self.grid.scroll.0.borrow().base_handle.clone(),
-                GridLayout::fit(px(0.), density).row_height(),
-            ),
+        let scroll = match self.view_mode {
+            ViewMode::Details => pane.scroll.0.borrow().base_handle.clone(),
+            ViewMode::Grid(_) => self.grid.scroll.0.borrow().base_handle.clone(),
         };
         let bounds = scroll.bounds();
         if bounds.size.height <= px(0.) {
@@ -134,16 +131,18 @@ impl Panel {
         let Some(position) = position else {
             return Some(bounds.origin);
         };
-        let (row, x) = match self.view_mode {
-            ViewMode::Details => (position, bounds.left()),
+        let (row, x, row_height) = match self.view_mode {
+            ViewMode::Details => (position, bounds.left(), ROW_HEIGHT),
             ViewMode::Grid(density) => {
+                // The laid-out frame, which may predate a density change, gives every
+                // measure, so they agree with the tiles on screen.
                 let layout = self
                     .grid
                     .layout()
                     .unwrap_or_else(|| GridLayout::fit(bounds.size.width, density));
                 let cols = layout.cols.max(1);
                 let x = bounds.left() + px(layout.tile_anchor_x(position % cols));
-                (position / cols, x.min(bounds.right()))
+                (position / cols, x.min(bounds.right()), layout.row_height())
             }
         };
         let y = bounds.top() + scroll.offset().y + px(row_height) * (row + 1);
