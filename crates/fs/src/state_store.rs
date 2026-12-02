@@ -73,7 +73,7 @@ pub fn save_bookmarks(locations: &Locations, bookmarks: &[Bookmark]) -> Result<(
             .iter()
             .map(|bookmark| {
                 Ok(StoredBookmark {
-                    path: StoredPath::encode(&bookmark.path)?,
+                    path: Some(StoredPath::encode(&bookmark.path)?),
                 })
             })
             .collect::<io::Result<_>>()?;
@@ -186,7 +186,17 @@ struct StoredBookmarks {
 
 #[derive(Deserialize, Serialize)]
 struct StoredBookmark {
-    path: StoredPath,
+    #[serde(default, deserialize_with = "lenient_path")]
+    path: Option<StoredPath>,
+}
+
+/// Reads a path container that may be missing, null or the wrong shape as `None`,
+/// so only the entry holding it is dropped.
+fn lenient_path<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<StoredPath>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 fn decode_bookmarks(stored: StoredBookmarks) -> io::Result<(Vec<Bookmark>, usize)> {
@@ -195,7 +205,7 @@ fn decode_bookmarks(stored: StoredBookmarks) -> io::Result<(Vec<Bookmark>, usize
         .bookmarks
         .into_iter()
         .filter_map(|bookmark| {
-            let path = bookmark.path.decode()?;
+            let path = bookmark.path?.decode()?;
             let label = path
                 .file_name()
                 .unwrap_or(path.as_os_str())
@@ -225,7 +235,8 @@ struct StoredPanel {
 
 #[derive(Deserialize, Serialize)]
 struct StoredTab {
-    dir: StoredPath,
+    #[serde(default, deserialize_with = "lenient_path")]
+    dir: Option<StoredPath>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -248,7 +259,7 @@ impl StoredSession {
                     .iter()
                     .map(|tab| {
                         Ok(StoredTab {
-                            dir: StoredPath::encode(&tab.dir)?,
+                            dir: Some(StoredPath::encode(&tab.dir)?),
                         })
                     })
                     .collect::<io::Result<_>>()?;
@@ -281,7 +292,9 @@ fn decode_session(stored: StoredSession) -> io::Result<(Option<SessionSnapshot>,
     let (panels, active_panel) = retain_selection(stored.panels, stored.active_panel, |panel| {
         let count = panel.tabs.len();
         let (tabs, active_tab) = retain_selection(panel.tabs, panel.active_tab, |tab| {
-            tab.dir.decode().map(|dir| TabSnapshot { dir })
+            tab.dir
+                .and_then(StoredPath::decode)
+                .map(|dir| TabSnapshot { dir })
         });
         dropped += count - tabs.len();
         let view_mode = match panel.view_mode {
@@ -591,6 +604,48 @@ mod tests {
         assert!(warning.contains(path.to_str().unwrap()));
         assert!(warning.contains("5 invalid entries"));
         assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn malformed_path_containers_drop_only_their_entries() {
+        let root = tempdir().unwrap();
+        let locations = locations(root.path());
+        fs::create_dir(&locations.config_dir).unwrap();
+        let stored = json!({ "schema_version": 1, "bookmarks": [
+            {"path": null},
+            {},
+            {"path": "2f61"},
+            {"path": {"bytes": "2f61"}},
+        ]});
+        fs::write(
+            locations.config_dir.join(BOOKMARKS_FILE),
+            serde_json::to_vec(&stored).unwrap(),
+        )
+        .unwrap();
+        let loaded = load_bookmarks(&locations);
+        assert_eq!(loaded.value, [bookmark("/a", "a")]);
+        assert!(loaded.warning.unwrap().contains("3 invalid entries"));
+
+        let snapshot = session("/selected".into());
+        save_session(&locations, &snapshot).unwrap();
+        let path = locations.state_dir.join(SESSION_FILE);
+        let mut stored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        stored["panels"][0]["tabs"][0]["dir"] = Value::Null;
+        stored["panels"][1]["tabs"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("dir");
+        fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
+        let loaded = load_session(&locations);
+        assert!(loaded.warning.unwrap().contains("2 invalid entries"));
+        let restored = loaded.value.unwrap();
+        assert_eq!(restored.panels.len(), 1);
+        assert_eq!(
+            restored.panels[0].tabs,
+            [TabSnapshot {
+                dir: "/selected".into()
+            }]
+        );
     }
 
     #[test]
