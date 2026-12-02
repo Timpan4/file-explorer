@@ -276,9 +276,13 @@ fn field(label: &'static str, state: &Entity<InputState>, disabled: bool, cx: &A
                 .child(label),
         )
         .child(
+            // Recessed like the toolbar filter, so empty fields stay visible on the
+            // floating surface in dark mode.
             Input::new(state)
                 .aria_label(label)
                 .small()
+                .bg(Glass::of(cx).hover)
+                .border_color(Glass::of(cx).hairline)
                 .disabled(disabled),
         )
 }
