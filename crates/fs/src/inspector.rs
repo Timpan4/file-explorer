@@ -305,11 +305,17 @@ fn text_preview(buffer: Vec<u8>, truncated: bool) -> PreviewContent {
     let text = match String::from_utf8(buffer) {
         Ok(text) => text,
         Err(error) => {
-            let utf8 = error.utf8_error();
             let mut bytes = error.into_bytes();
-            if truncated && utf8.error_len().is_none() {
-                // Only the last character was cut by the limit.
-                bytes.truncate(utf8.valid_up_to());
+            if truncated {
+                // Drop a final character the limit cut, even after earlier bad bytes.
+                let cut = bytes.utf8_chunks().last().map_or(0, |chunk| {
+                    let tail = chunk.invalid();
+                    match std::str::from_utf8(tail) {
+                        Err(error) if error.error_len().is_none() => tail.len(),
+                        _ => 0,
+                    }
+                });
+                bytes.truncate(bytes.len() - cut);
             }
             String::from_utf8_lossy(&bytes).into_owned()
         }
@@ -473,6 +479,32 @@ mod tests {
         assert!(matches!(
             run(&path, &limits).preview,
             PreviewContent::Text { text, truncated: false, .. } if text == "aébc"
+        ));
+    }
+
+    #[test]
+    fn truncation_drops_a_cut_tail_after_earlier_invalid_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.txt");
+        // A stray Latin-1 byte, then "é" cut in half by a 6-byte limit.
+        fs::write(&path, b"caf\xe9 \xc3\xa9!").unwrap();
+        let limits = InspectLimits {
+            max_text_bytes: 6,
+            ..LIMITS
+        };
+        assert!(matches!(
+            run(&path, &limits).preview,
+            PreviewContent::Text { text, truncated: true, .. } if text == "caf\u{fffd} "
+        ));
+        // A trailing invalid byte that the limit did not cut stays visible.
+        fs::write(&path, b"ab\xff\xff").unwrap();
+        let limits = InspectLimits {
+            max_text_bytes: 3,
+            ..LIMITS
+        };
+        assert!(matches!(
+            run(&path, &limits).preview,
+            PreviewContent::Text { text, truncated: true, .. } if text == "ab\u{fffd}"
         ));
     }
 
