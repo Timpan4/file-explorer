@@ -1564,14 +1564,14 @@ mod tests {
         cx.simulate_resize(size(px(960.0), height));
         cx.run_until_parked();
 
-        let filter_bottom = |cx: &mut VisualTestContext| {
-            cx.debug_bounds("filter-input")
-                .expect("filter input")
+        let view_bottom = |cx: &mut VisualTestContext| {
+            cx.debug_bounds("bottom-view")
+                .expect("bottom view")
                 .bottom()
         };
         let idle = |cx: &mut VisualTestContext| {
             assert!(cx.debug_bounds("file-ops-bar").is_none());
-            assert!(filter_bottom(cx) > height - px(BAR_HEIGHT));
+            assert!(view_bottom(cx) > height - px(BAR_HEIGHT));
         };
         let click = |cx: &mut VisualTestContext, selector: &'static str| {
             let bounds = cx.debug_bounds(selector).expect(selector);
@@ -1597,7 +1597,7 @@ mod tests {
         cx.run_until_parked();
         let bar = cx.debug_bounds("file-ops-bar").expect("bar while busy");
         assert_eq!(bar.bottom(), height);
-        assert!(filter_bottom(cx) <= bar.top());
+        assert!(view_bottom(cx) <= bar.top());
 
         click(cx, "file-ops-skip");
         cx.condition(&queue, |queue, _| !queue.is_busy()).await;

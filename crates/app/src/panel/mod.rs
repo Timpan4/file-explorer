@@ -1,6 +1,6 @@
-//! One panel: its tab strip, toolbar (navigation and breadcrumb/address), the active
-//! tab's file list, and a bottom bar with the filter and counts. The window shows one
-//! panel or two side by side.
+//! One panel: its tab strip, toolbar (navigation, breadcrumb/address, and filter), the
+//! active tab's file list, and a bottom bar with the view controls and counts. The
+//! window shows one panel or two side by side.
 
 use crate::actions::*;
 use crate::file_ops::{FileClipboard, FileCommand};
@@ -402,7 +402,7 @@ mod tests {
 
         let body = bounds(cx, "file-list-body");
         let mut previous: Option<Bounds<Pixels>> = None;
-        for selector in ["filter-input", "bottom-counts", "bottom-status"] {
+        for selector in ["bottom-counts", "bottom-status", "bottom-view"] {
             let Some(item) = cx.debug_bounds(selector) else {
                 continue;
             };
