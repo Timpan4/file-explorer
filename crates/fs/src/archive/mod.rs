@@ -140,8 +140,7 @@ fn resolve(path: &Path) -> Option<(Key, Format)> {
             (
                 Key {
                     path: ancestor.to_path_buf(),
-                    len: stat.len(),
-                    modified: stat.modified().ok(),
+                    stamp: Stamp::of(&stat),
                 },
                 format,
             )
@@ -160,8 +159,31 @@ pub(super) fn check_cancel(cancel: &CancelFlag) -> Result<(), FsError> {
 #[derive(Clone, PartialEq, Eq)]
 struct Key {
     path: PathBuf,
+    stamp: Stamp,
+}
+
+/// What identifies one version of an archive file. Size and modification time can
+/// both be kept across a replacement, so Unix also compares the file's identity and
+/// change time, which a writer cannot set.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp {
     len: u64,
     modified: Option<SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl Stamp {
+    fn of(stat: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            len: stat.len(),
+            modified: stat.modified().ok(),
+            #[cfg(unix)]
+            identity: (stat.dev(), stat.ino(), stat.ctime(), stat.ctime_nsec()),
+        }
+    }
 }
 
 impl Key {
@@ -183,7 +205,21 @@ impl Cache {
         if let Some(index) = self.take_cached(key) {
             return Ok(index);
         }
-        let result = readers::read(&key.path, format, cancel);
+        // Key the index by the file actually read, so a replacement between the
+        // lookup and the open is cached under its own stamp.
+        let file = fs::File::open(&key.path).map_err(|error| key.error(error))?;
+        let stamp = file
+            .metadata()
+            .map(|stat| Stamp::of(&stat))
+            .map_err(|error| key.error(error))?;
+        let key = &Key {
+            path: key.path.clone(),
+            stamp,
+        };
+        if let Some(index) = self.take_cached(key) {
+            return Ok(index);
+        }
+        let result = readers::read(file, &key.path, format, cancel);
         check_cancel(cancel)?;
         let index = Arc::new(result.map_err(|error| key.error(error))?);
         if let Ok(mut cache) = self.0.lock() {

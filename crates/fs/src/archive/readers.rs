@@ -1,3 +1,4 @@
+use super::index::Separators;
 use super::{Format, Index};
 use crate::CancelFlag;
 use file_explorer_core::{EntryKind, Metadata};
@@ -10,9 +11,14 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, UNIX_EPOCH};
 
-pub(super) fn read(path: &Path, format: Format, cancel: &CancelFlag) -> io::Result<Index> {
+pub(super) fn read(
+    file: File,
+    path: &Path,
+    format: Format,
+    cancel: &CancelFlag,
+) -> io::Result<Index> {
     let file = CancelReader {
-        inner: BufReader::new(File::open(path)?),
+        inner: BufReader::new(file),
         cancel,
     };
     match format {
@@ -56,6 +62,7 @@ fn read_zip<R: Read + Seek>(file: CancelReader<'_, R>, path: &Path) -> io::Resul
         let name = member.name()?;
         index.add(
             name.as_bytes(),
+            Separators::SlashOrBackslash,
             kind,
             Metadata {
                 size: member.size(),
@@ -94,6 +101,7 @@ fn read_tar(reader: impl Read, path: &Path, cancel: &CancelFlag) -> io::Result<I
             .and_then(|seconds| UNIX_EPOCH.checked_add(Duration::from_secs(seconds)));
         index.add(
             &member.path_bytes(),
+            Separators::Slash,
             kind,
             Metadata {
                 size: member.size(),

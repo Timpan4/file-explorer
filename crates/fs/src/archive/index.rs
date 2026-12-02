@@ -29,13 +29,20 @@ impl Index {
         }
     }
 
-    pub(super) fn add(&mut self, path: &[u8], kind: EntryKind, metadata: Metadata, archive: &Path) {
+    pub(super) fn add(
+        &mut self,
+        path: &[u8],
+        separators: Separators,
+        kind: EntryKind,
+        metadata: Metadata,
+        archive: &Path,
+    ) {
         if !safe_member_path(path, archive) {
             return;
         }
 
         let mut parent = 0;
-        for part in member_parts(path) {
+        for part in member_parts(path, separators) {
             let next = self.nodes.len();
             let child = self.nodes[parent]
                 .children
@@ -100,7 +107,7 @@ pub(super) fn safe_member_path(path: &[u8], archive: &Path) -> bool {
     let safe = !path.starts_with(b"/")
         && !path.starts_with(b"\\")
         && !path.contains(&0)
-        && member_parts(path).all(|part| {
+        && member_parts(path, Separators::SlashOrBackslash).all(|part| {
             part != b".." && !(part.get(1) == Some(&b':') && part[0].is_ascii_alphabetic())
         });
     if !safe {
@@ -114,9 +121,20 @@ pub(super) fn safe_member_path(path: &[u8], archive: &Path) -> bool {
     safe
 }
 
-fn member_parts(path: &[u8]) -> impl Iterator<Item = &[u8]> {
-    path.split(|&byte| byte == b'/' || byte == b'\\')
-        .filter(|&part| !part.is_empty() && part != b".")
+/// How member names split into folders. ZIP tools on Windows sometimes write `\`,
+/// while a TAR name may hold a literal backslash, which is valid in a Unix name.
+/// Safety checks split on both, so neither form can climb out of the archive.
+#[derive(Clone, Copy)]
+pub(super) enum Separators {
+    Slash,
+    SlashOrBackslash,
+}
+
+fn member_parts(path: &[u8], separators: Separators) -> impl Iterator<Item = &[u8]> {
+    path.split(move |&byte| {
+        byte == b'/' || matches!(separators, Separators::SlashOrBackslash) && byte == b'\\'
+    })
+    .filter(|&part| !part.is_empty() && part != b".")
 }
 
 #[cfg(unix)]

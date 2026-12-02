@@ -180,7 +180,7 @@ fn reports_corrupt_archives_and_respects_cancellation() {
         source.read_metadata(&entries, &cancel),
         Err(FsError::Cancelled)
     ));
-    assert!(readers::read(&path, Format::Tar, &cancel).is_err());
+    assert!(readers::read(fs::File::open(&path).unwrap(), &path, Format::Tar, &cancel).is_err());
 }
 
 #[test]
@@ -250,4 +250,85 @@ fn caches_across_folders_invalidates_changed_files_and_evicts_lru() {
     assert!(cache.take_cached(&keys[0]).is_some());
     assert!(cache.take_cached(&keys[1]).is_none());
     assert!(cache.take_cached(&keys[4]).is_some());
+}
+
+fn tar_with(names: &[&str]) -> Vec<u8> {
+    let mut tar = tar::Builder::new(Vec::new());
+    for name in names {
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(BODY.len() as u64);
+        header.set_mtime(DATE);
+        header.set_entry_type(tar::EntryType::Regular);
+        tar.append_data(&mut header, name, BODY).unwrap();
+    }
+    tar.into_inner().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn tar_names_keep_literal_backslashes() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("names.tar");
+    fs::write(&path, tar_with(&["literal\\name.txt", "dir/file.txt"])).unwrap();
+    let cancel = AtomicBool::new(false);
+    let (entries, _) = list_location(&path, &cancel).unwrap();
+    let mut names: Vec<_> = entries
+        .iter()
+        .map(|entry| (entry.name.clone(), entry.kind))
+        .collect();
+    names.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        names,
+        [
+            ("dir".to_string(), EntryKind::Directory),
+            ("literal\\name.txt".to_string(), EntryKind::File),
+        ]
+    );
+}
+
+#[test]
+fn zip_names_split_on_backslashes() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("windows.zip");
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file("docs\\readme.txt", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(BODY).unwrap();
+    fs::write(&path, zip.finish().unwrap().into_inner()).unwrap();
+    let cancel = AtomicBool::new(false);
+    let (entries, _) = list_location(&path, &cancel).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, "docs");
+    assert_eq!(entries[0].kind, EntryKind::Directory);
+}
+
+#[cfg(unix)]
+#[test]
+fn replacement_with_the_same_size_and_time_is_read_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("swap.tar");
+    let cancel = AtomicBool::new(false);
+    let first = tar_with(&["first.txt"]);
+    let other = tar_with(&["other.txt"]);
+    assert_eq!(first.len(), other.len());
+    fs::write(&path, &first).unwrap();
+    let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+    let names = |path: &Path| -> Vec<String> {
+        let (entries, _) = list_location(path, &cancel).unwrap();
+        entries.into_iter().map(|entry| entry.name).collect()
+    };
+    assert_eq!(names(&path), ["first.txt"]);
+
+    let staged = temp.path().join("staged.tar");
+    fs::write(&staged, &other).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&staged)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    fs::rename(&staged, &path).unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+    assert_eq!(names(&path), ["other.txt"]);
 }
