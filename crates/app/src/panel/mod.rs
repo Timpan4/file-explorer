@@ -8,7 +8,7 @@ use crate::glass::Glass;
 use crate::pane::{Pane, PaneEvent};
 use crate::thumbnails::Thumbnails;
 use context_menu::ContextMenu;
-use file_explorer_core::{GridDensity, TransferRequest, ViewMode};
+use file_explorer_core::{GridDensity, TransferRequest, ViewMode, menu::PinnedActions};
 use gpui_kit::component::input::InputState;
 use gpui_kit::{
     AppContext as _, Context, Corners, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
@@ -70,6 +70,7 @@ pub struct Panel {
     /// Last failed action, shown in the bottom bar until the next navigation.
     error: Option<String>,
     context_menu: Option<ContextMenu>,
+    menu_pins: Entity<PinnedActions>,
     clipboard: Entity<FileClipboard>,
     /// Details or grid, shared by the panel's tabs.
     view_mode: ViewMode,
@@ -127,6 +128,7 @@ impl Panel {
             filter,
             error: None,
             context_menu: None,
+            menu_pins: cx.new(|_| PinnedActions::default()),
             clipboard,
             view_mode: ViewMode::default(),
             density: GridDensity::default(),
@@ -344,7 +346,7 @@ impl Render for Panel {
                     .child(self.render_list(cx))
                     .child(self.render_bottom_bar(cx)),
             )
-            .children(self.context_menu.as_ref().map(|menu| menu.render(window)))
+            .children(self.context_menu.as_ref().map(ContextMenu::render))
     }
 }
 

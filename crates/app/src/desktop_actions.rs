@@ -36,7 +36,10 @@ impl Global for DesktopLauncher {}
 
 /// Launches captured by [`DesktopLauncher::Recording`].
 #[derive(Clone, Default)]
-pub struct LaunchRecorder(Arc<Mutex<Vec<DesktopLaunch>>>);
+pub struct LaunchRecorder {
+    launches: Arc<Mutex<Vec<DesktopLaunch>>>,
+    open_with: Option<Vec<OpenWithApp>>,
+}
 
 impl LaunchRecorder {
     /// Installs a recording launcher and returns its log.
@@ -46,13 +49,31 @@ impl LaunchRecorder {
         recorder
     }
 
+    /// Installs a recorder with a deterministic list of Open with handlers.
+    pub fn install_with_apps(cx: &mut App, apps: &[(&str, &str)]) -> Self {
+        let recorder = Self {
+            open_with: Some(
+                apps.iter()
+                    .map(|(id, name)| OpenWithApp {
+                        id: (*id).into(),
+                        name: (*name).into(),
+                        content_type: "application/octet-stream".into(),
+                    })
+                    .collect(),
+            ),
+            ..Self::default()
+        };
+        cx.set_global(DesktopLauncher::Recording(recorder.clone()));
+        recorder
+    }
+
     /// Returns and clears the launches recorded so far.
     pub fn take(&self) -> Vec<DesktopLaunch> {
-        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+        std::mem::take(&mut *self.launches.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     fn record(&self, launch: DesktopLaunch) {
-        self.0
+        self.launches
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(launch);
@@ -162,13 +183,26 @@ pub struct OpenWithApp {
 }
 
 impl OpenWithApp {
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
     /// The handler's display name, as the menu shows it.
     pub fn name(&self) -> &str {
         &self.name
     }
 }
 
-pub(super) fn list_open_with_apps(path: &Path) -> Result<Vec<OpenWithApp>, String> {
+pub(crate) fn open_with_apps(path: PathBuf, cx: &App) -> Task<Result<Vec<OpenWithApp>, String>> {
+    if let Some(DesktopLauncher::Recording(recorder)) = cx.try_global::<DesktopLauncher>()
+        && let Some(apps) = &recorder.open_with
+    {
+        return Task::ready(Ok(apps.clone()));
+    }
+    cx.background_spawn(async move { list_open_with_apps(&path) })
+}
+
+fn list_open_with_apps(path: &Path) -> Result<Vec<OpenWithApp>, String> {
     let file = gio::File::for_path(path);
     let info = file
         .query_info(
