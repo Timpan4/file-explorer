@@ -18,6 +18,8 @@
 //!   --grid           show the active panel as a grid, waiting for thumbnails to load
 //!   --folder-sizes   show computed folder sizes in Details
 //!   --folder-sizes-pending show Details before the folder size pass runs
+//!   --column-widths M,T,S  set Details widths for Modified, Type, and Size
+//!   --hover-at X,Y    move the offscreen pointer to logical pixel coordinates
 //!   --search TEXT    open the recursive folder search and type TEXT into it, waiting
 //!                    for the walk and ranking to settle
 //!   --lock           lock the active tab, as Ctrl+Shift+L does
@@ -31,12 +33,13 @@
 use file_explorer::Workspace;
 use file_explorer::glass::{self, Backdrop};
 use file_explorer::workspace::titlebar::SimulatedDecorations;
+use file_explorer_core::state::ColumnWidths;
 use file_explorer_core::{GridDensity, ViewMode};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{
     AnyView, App, AppContext as _, Context, Decorations, Entity, HeadlessAppContext, IntoElement,
     Keystroke, Modifiers, ParentElement as _, Render, Styled as _, Tiling, Window, base::Root,
-    black, div, px, size, white,
+    black, div, point, px, size, white,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -59,6 +62,8 @@ struct Options {
     search: Option<String>,
     grid: bool,
     folder_sizes: Option<FolderSizes>,
+    column_widths: Option<ColumnWidths>,
+    hover_at: Option<(f32, f32)>,
     lock: bool,
     glass: bool,
     context_menu: Option<String>,
@@ -104,7 +109,7 @@ impl Render for Desktop {
 
 fn parse_options() -> Options {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: screenshot <dir> <out.png> [--size WxH] [--scale F] [--light] [--select N] [--filter TEXT] [--split] [--rename] [--visit DIR]... [--palette] [--query TEXT] [--goto TEXT] [--inspector] [--search TEXT] [--grid] [--folder-sizes|--folder-sizes-pending] [--lock] [--glass] [--context-menu] [--menu-query TEXT] [--menu-pin ID]";
+    let usage = "usage: screenshot <dir> <out.png> [--size WxH] [--scale F] [--light] [--select N] [--filter TEXT] [--split] [--rename] [--visit DIR]... [--palette] [--query TEXT] [--goto TEXT] [--inspector] [--search TEXT] [--grid] [--folder-sizes|--folder-sizes-pending] [--lock] [--glass] [--context-menu] [--menu-query TEXT] [--menu-pin ID] [--column-widths M,T,S] [--hover-at X,Y]";
     let dir = PathBuf::from(args.next().expect(usage));
     let out = PathBuf::from(args.next().expect(usage));
     let mut options = Options {
@@ -125,6 +130,8 @@ fn parse_options() -> Options {
         search: None,
         grid: false,
         folder_sizes: None,
+        column_widths: None,
+        hover_at: None,
         lock: false,
         glass: false,
         context_menu: None,
@@ -154,6 +161,23 @@ fn parse_options() -> Options {
             "--grid" => options.grid = true,
             "--folder-sizes" => options.folder_sizes = Some(FolderSizes::Computed),
             "--folder-sizes-pending" => options.folder_sizes = Some(FolderSizes::Pending),
+            "--column-widths" => {
+                let columns = value();
+                let parts: Vec<_> = columns.split(',').collect();
+                let [modified, kind, size] = parts.as_slice() else {
+                    panic!("{usage}");
+                };
+                options.column_widths = Some(ColumnWidths::new(
+                    modified.parse().expect(usage),
+                    kind.parse().expect(usage),
+                    size.parse().expect(usage),
+                ));
+            }
+            "--hover-at" => {
+                let coordinates = value();
+                let (x, y) = coordinates.split_once(',').expect(usage);
+                options.hover_at = Some((x.parse().expect(usage), y.parse().expect(usage)));
+            }
             "--lock" => options.lock = true,
             "--glass" => options.glass = true,
             "--context-menu" => {
@@ -243,6 +267,9 @@ fn main() -> anyhow::Result<()> {
     }
 
     cx.update_window(window.into(), |_, window, cx| {
+        if let Some(widths) = options.column_widths {
+            workspace.update(cx, |workspace, cx| workspace.set_column_widths(widths, cx));
+        }
         let panel = workspace.read(cx).active_panel().clone();
         if options.grid {
             panel.update(cx, |panel, cx| {
@@ -373,6 +400,13 @@ fn main() -> anyhow::Result<()> {
                 cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))?;
             }
         }
+    }
+
+    if let Some((x, y)) = options.hover_at {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.simulate_mouse_move(point(px(x), px(y)), cx);
+        })?;
+        cx.run_until_parked();
     }
 
     let image = cx.capture_screenshot(window.into())?;

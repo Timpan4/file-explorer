@@ -2,6 +2,8 @@ use super::atomic::{load, save, save_error};
 use super::stored_path::StoredPath;
 use super::{LoadOutcome, Locations};
 use crate::FsError;
+use file_explorer_core::menu::PinnedActions;
+use file_explorer_core::state::{ColumnWidths, DetailColumn};
 use file_explorer_core::{PanelSnapshot, SavedViewMode, SessionSnapshot, TabSnapshot};
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -32,6 +34,30 @@ struct StoredSession {
     active_panel: usize,
     sidebar_collapsed: bool,
     inspector_open: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    column_widths: Option<StoredColumnWidths>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder_sizes: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pinned_menu_actions: Option<Vec<String>>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct StoredColumnWidths {
+    modified: i64,
+    #[serde(rename = "type")]
+    kind: i64,
+    size: i64,
+}
+
+impl From<ColumnWidths> for StoredColumnWidths {
+    fn from(widths: ColumnWidths) -> Self {
+        Self {
+            modified: widths.width(DetailColumn::Modified).into(),
+            kind: widths.width(DetailColumn::Type).into(),
+            size: widths.width(DetailColumn::Size).into(),
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -86,6 +112,11 @@ impl StoredSession {
             active_panel: session.active_panel,
             sidebar_collapsed: session.sidebar_collapsed,
             inspector_open: session.inspector_open,
+            column_widths: (session.column_widths != ColumnWidths::default())
+                .then(|| session.column_widths.into()),
+            folder_sizes: session.folder_sizes.then_some(true),
+            pinned_menu_actions: (!session.pinned_menu_actions.ids().is_empty())
+                .then(|| session.pinned_menu_actions.ids().to_vec()),
         })
     }
 }
@@ -117,8 +148,47 @@ fn decode_session(stored: StoredSession) -> io::Result<(Option<SessionSnapshot>,
         active_panel,
         sidebar_collapsed: stored.sidebar_collapsed,
         inspector_open: stored.inspector_open,
+        column_widths: stored
+            .column_widths
+            .map_or_else(ColumnWidths::default, |widths| {
+                ColumnWidths::new(widths.modified, widths.kind, widths.size)
+            }),
+        folder_sizes: stored.folder_sizes.unwrap_or_default(),
+        pinned_menu_actions: PinnedActions::from_ids(
+            stored
+                .pinned_menu_actions
+                .into_iter()
+                .flatten()
+                .filter(|id| is_pinnable_action_id(id)),
+        ),
     });
     Ok((session, dropped))
+}
+
+// Built-in menu IDs are part of the session format. Open With adds IDs in a
+// separate namespace, whose available applications depend on the target file.
+fn is_pinnable_action_id(id: &str) -> bool {
+    matches!(
+        id,
+        "open"
+            | "open-new-tab"
+            | "open-other-panel"
+            | "open-with"
+            | "cut"
+            | "copy"
+            | "paste"
+            | "duplicate"
+            | "copy-path"
+            | "rename"
+            | "trash"
+            | "new-file"
+            | "new-folder"
+            | "toggle-bookmark"
+            | "properties"
+            | "open-terminal"
+    ) || id
+        .strip_prefix("open-with:")
+        .is_some_and(|app| !app.is_empty())
 }
 
 fn check_active(kind: &str, index: usize, len: usize) -> io::Result<()> {
@@ -183,6 +253,9 @@ mod tests {
             active_panel: 1,
             sidebar_collapsed: true,
             inspector_open: true,
+            column_widths: ColumnWidths::default(),
+            folder_sizes: false,
+            pinned_menu_actions: PinnedActions::default(),
         }
     }
 
@@ -236,8 +309,119 @@ mod tests {
                 active_panel: 0,
                 sidebar_collapsed: true,
                 inspector_open: true,
+                ..snapshot
             }
         );
+    }
+
+    #[test]
+    fn old_version_one_session_loads_defaults_and_can_be_replaced() {
+        const OLD_SESSION: &str = r#"{
+  "schema_version": 1,
+  "panels": [
+    {
+      "tabs": [
+        {
+          "dir": {
+            "bytes": "2f6f6e65",
+            "display": "/one"
+          }
+        }
+      ],
+      "active_tab": 0,
+      "view_mode": "details"
+    },
+    {
+      "tabs": [
+        {
+          "dir": {
+            "bytes": "2f74776f",
+            "display": "/two"
+          }
+        },
+        {
+          "dir": {
+            "bytes": "2f666f6c6465722ffe",
+            "display": "/folder/�"
+          }
+        }
+      ],
+      "active_tab": 1,
+      "view_mode": {
+        "grid": {
+          "tile_px": 96
+        }
+      }
+    }
+  ],
+  "active_panel": 1,
+  "sidebar_collapsed": true,
+  "inspector_open": true
+}"#;
+        let root = tempdir().unwrap();
+        let locations = locations(root.path());
+        fs::create_dir(&locations.state_dir).unwrap();
+        let path = locations.state_dir.join(SESSION_FILE);
+        fs::write(&path, OLD_SESSION).unwrap();
+
+        let loaded = load_session(&locations);
+        assert_eq!(loaded.warning, None);
+        let expected = session(PathBuf::from(OsString::from_vec(b"/folder/\xfe".to_vec())));
+        assert_eq!(loaded.value, Some(expected.clone()));
+        save_session(&locations, &expected).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), OLD_SESSION);
+        assert_eq!(fs::read_dir(&locations.state_dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn preferences_round_trip_and_restore_normalizes_stored_widths_and_pins() {
+        let root = tempdir().unwrap();
+        let locations = locations(root.path());
+        let mut snapshot = session("/selected".into());
+        snapshot.column_widths = ColumnWidths::new(280, 100, 58);
+        snapshot.folder_sizes = true;
+        snapshot.pinned_menu_actions = PinnedActions::from_ids(
+            ["copy-path", "open-with:editor.desktop", "rename"].map(str::to_owned),
+        );
+        save_session(&locations, &snapshot).unwrap();
+        assert_eq!(load_session(&locations).value, Some(snapshot.clone()));
+
+        let path = locations.state_dir.join(SESSION_FILE);
+        let mut stored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored["schema_version"], 1);
+        assert_eq!(
+            stored["column_widths"],
+            json!({ "modified": 280, "type": 100, "size": 58 })
+        );
+        assert_eq!(stored["folder_sizes"], true);
+        assert_eq!(
+            stored["pinned_menu_actions"],
+            json!(snapshot.pinned_menu_actions.ids())
+        );
+        stored["column_widths"] = json!({ "modified": 600, "type": -10, "size": 0 });
+        stored["pinned_menu_actions"] = json!([
+            "copy-path",
+            "retired-action",
+            "open-with:editor.desktop",
+            "open-with:",
+            "rename",
+            "rename"
+        ]);
+        fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
+
+        let loaded = load_session(&locations);
+        assert_eq!(loaded.warning, None);
+        let loaded = loaded.value.unwrap();
+        assert_eq!(
+            [
+                DetailColumn::Modified,
+                DetailColumn::Type,
+                DetailColumn::Size
+            ]
+            .map(|column| loaded.column_widths.width(column)),
+            [480, 60, 56]
+        );
+        assert_eq!(loaded.pinned_menu_actions, snapshot.pinned_menu_actions);
     }
 
     #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "redox"))]

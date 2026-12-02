@@ -79,6 +79,7 @@ actions!(
         ZoomIn,
         ZoomOut,
         ZoomReset,
+        ResetColumnWidths,
     ]
 );
 
@@ -143,6 +144,7 @@ commands! {
     "Larger grid tiles" => ZoomIn [PANEL: "ctrl-="],
     "Smaller grid tiles" => ZoomOut [PANEL: "ctrl--"],
     "Reset grid tile size" => ZoomReset [PANEL: "ctrl-0"],
+    "Reset column widths" => ResetColumnWidths [],
     "New tab" => NewTab [WORKSPACE: "ctrl-t"],
     "Close tab" => CloseTab [WORKSPACE: "ctrl-w"],
     "Lock or unlock tab" => ToggleTabLock [PANEL: "ctrl-shift-l"],

@@ -19,6 +19,7 @@ impl Workspace {
                 self.sync_folder_sizes(&pane, cx);
             }
         }
+        self.remember_session(cx);
         cx.notify();
     }
 

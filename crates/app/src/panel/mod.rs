@@ -3,11 +3,13 @@
 //! window shows one panel or two side by side.
 
 use crate::actions::*;
+use crate::file_list::HeaderResize;
 use crate::file_ops::{FileClipboard, FileCommand};
 use crate::glass::Glass;
 use crate::pane::{Pane, PaneEvent};
 use crate::thumbnails::Thumbnails;
 use context_menu::ContextMenu;
+use file_explorer_core::state::ColumnWidths;
 use file_explorer_core::{GridDensity, TransferRequest, ViewMode, menu::PinnedActions};
 use gpui_kit::component::input::InputState;
 use gpui_kit::{
@@ -71,6 +73,8 @@ pub struct Panel {
     error: Option<String>,
     context_menu: Option<ContextMenu>,
     menu_pins: Entity<PinnedActions>,
+    header_resize: HeaderResize,
+    _column_widths_subscription: Subscription,
     clipboard: Entity<FileClipboard>,
     /// Details or grid, shared by the panel's tabs.
     view_mode: ViewMode,
@@ -114,6 +118,8 @@ impl Panel {
         let address = cx.new(|cx| InputState::new(window, cx));
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
         let thumbnails = cx.new(Thumbnails::new);
+        let column_widths = cx.new(|_| ColumnWidths::default());
+        let column_widths_subscription = cx.observe(&column_widths, |_, _, cx| cx.notify());
         let subscriptions = vec![
             cx.subscribe_in(&address, window, Self::on_address_event),
             cx.subscribe_in(&filter, window, Self::on_filter_event),
@@ -129,6 +135,8 @@ impl Panel {
             error: None,
             context_menu: None,
             menu_pins: cx.new(|_| PinnedActions::default()),
+            header_resize: HeaderResize::new(column_widths, cx.entity_id()),
+            _column_widths_subscription: column_widths_subscription,
             clipboard,
             view_mode: ViewMode::default(),
             density: GridDensity::default(),
@@ -142,6 +150,15 @@ impl Panel {
 
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus
+    }
+
+    pub(crate) fn attach_column_widths(
+        &mut self,
+        widths: Entity<ColumnWidths>,
+        cx: &mut Context<Self>,
+    ) {
+        self._column_widths_subscription = cx.observe(&widths, |_, _, cx| cx.notify());
+        self.header_resize = HeaderResize::new(widths, cx.entity_id());
     }
 
     pub(crate) fn set_frame_edge(&mut self, frame: FrameEdge, cx: &mut Context<Self>) {

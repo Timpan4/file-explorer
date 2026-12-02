@@ -2,7 +2,7 @@ use file_explorer::Workspace;
 use file_explorer::pane::LiveRefresh;
 use file_explorer::persistence::{AppLocations, SESSION_SAVE_DELAY, StartupState};
 use file_explorer_core::state::{
-    Bookmark, PanelSnapshot, SavedViewMode, SessionSnapshot, TabSnapshot,
+    Bookmark, ColumnWidths, PanelSnapshot, SavedViewMode, SessionSnapshot, TabSnapshot,
 };
 use file_explorer_core::{GridDensity, ViewMode};
 use file_explorer_fs::state_store::{
@@ -164,13 +164,16 @@ fn restore_lists_only_the_focused_tab_and_applies_the_cli_path(cx: &mut TestAppC
         active_panel: 1,
         sidebar_collapsed: true,
         inspector_open: true,
+        column_widths: ColumnWidths::default(),
+        folder_sizes: false,
+        pinned_menu_actions: Default::default(),
     };
     save_session(&locations, &saved).unwrap();
     let (workspace, window) = open(cx, &home, Some(cli.clone()));
     assert_eq!(dir(&workspace, window), cli);
     assert!(window.debug_bounds("inspector-dock").is_some());
     assert!(window.debug_bounds("bookmarks-toggle").is_none());
-    assert_eq!(load_session(&locations).value, Some(saved));
+    assert_eq!(load_session(&locations).value.as_ref(), Some(&saved));
 
     // With watching disabled, an eagerly loaded tab would have cached the empty folder.
     for path in [&left, &left_selected, &right] {
@@ -207,6 +210,7 @@ fn restore_lists_only_the_focused_tab_and_applies_the_cli_path(cx: &mut TestAppC
             active_panel: 0,
             sidebar_collapsed: false,
             inspector_open: false,
+            ..saved
         })
     );
 }
@@ -260,8 +264,50 @@ fn latest_session_is_saved_on_quit_without_waiting_for_the_debounce(cx: &mut Tes
             active_panel: 1,
             sidebar_collapsed: false,
             inspector_open: true,
+            column_widths: ColumnWidths::default(),
+            folder_sizes: false,
+            pinned_menu_actions: Default::default(),
         })
     );
+}
+
+#[gpui_kit::test]
+fn details_preferences_are_saved_and_restored_together(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let locations = setup(cx, root.path());
+    let home = folder(root.path(), "home");
+    let alpha = folder(&home, "alpha");
+    fs::write(alpha.join("child"), b"abc").unwrap();
+    let (workspace, window) = open(cx, &home, None);
+    let widths = ColumnWidths::new(280, 100, 58);
+    window.update(|_, cx| {
+        workspace.update(cx, |workspace, cx| workspace.set_column_widths(widths, cx));
+    });
+    press(window, "ctrl-shift-s down menu r e n alt-p escape escape");
+    press(window, "menu");
+    window.simulate_input("copy path");
+    press(window, "alt-p escape escape");
+    assert!(load_session(&locations).value.is_none());
+    let executor = window.update(|_, cx| cx.background_executor().clone());
+    executor.advance_clock(SESSION_SAVE_DELAY);
+    window.run_until_parked();
+
+    let saved = load_session(&locations).value.expect("saved session");
+    assert_eq!(saved.column_widths, widths);
+    assert!(saved.folder_sizes);
+    assert_eq!(saved.pinned_menu_actions.ids(), ["rename", "copy-path"]);
+
+    let (workspace, window) = open(cx, &home, None);
+    workspace.read_with(window, |workspace, cx| {
+        assert_eq!(workspace.column_widths(cx), widths);
+        assert!(workspace.show_folder_sizes());
+        assert_eq!(workspace.pinned_actions(cx), &saved.pinned_menu_actions);
+    });
+    assert_eq!(
+        window.debug_bounds("col-size").unwrap().size.width,
+        px(58.0)
+    );
+    assert!(window.debug_bounds("size-cell-alpha=3 B").is_some());
 }
 
 #[gpui_kit::test]

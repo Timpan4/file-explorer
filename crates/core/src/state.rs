@@ -1,3 +1,4 @@
+use crate::menu::PinnedActions;
 use crate::view_mode::{GridDensity, ViewMode};
 use std::path::{Path, PathBuf};
 
@@ -46,12 +47,88 @@ pub struct PanelSnapshot {
     pub view_mode: SavedViewMode,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetailColumn {
+    Modified,
+    Type,
+    Size,
+}
+
+impl DetailColumn {
+    pub const fn default_width(self) -> u16 {
+        match self {
+            Self::Modified => 140,
+            Self::Type => 120,
+            Self::Size => 90,
+        }
+    }
+
+    fn clamp_width(self, width: i64) -> u16 {
+        let minimum = match self {
+            Self::Modified => 80,
+            Self::Type => 60,
+            Self::Size => 56,
+        };
+        // The bounds fit u16 and leave room for the header label and sort arrow.
+        width.clamp(minimum, 480) as u16
+    }
+}
+
+/// Workspace-wide Details widths in whole logical pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColumnWidths {
+    modified: u16,
+    kind: u16,
+    size: u16,
+}
+
+impl Default for ColumnWidths {
+    fn default() -> Self {
+        Self {
+            modified: DetailColumn::Modified.default_width(),
+            kind: DetailColumn::Type.default_width(),
+            size: DetailColumn::Size.default_width(),
+        }
+    }
+}
+
+impl ColumnWidths {
+    pub fn new(modified: i64, kind: i64, size: i64) -> Self {
+        Self {
+            modified: DetailColumn::Modified.clamp_width(modified),
+            kind: DetailColumn::Type.clamp_width(kind),
+            size: DetailColumn::Size.clamp_width(size),
+        }
+    }
+
+    pub fn width(self, column: DetailColumn) -> u16 {
+        match column {
+            DetailColumn::Modified => self.modified,
+            DetailColumn::Type => self.kind,
+            DetailColumn::Size => self.size,
+        }
+    }
+
+    pub fn with_width(mut self, column: DetailColumn, width: i64) -> Self {
+        let slot = match column {
+            DetailColumn::Modified => &mut self.modified,
+            DetailColumn::Type => &mut self.kind,
+            DetailColumn::Size => &mut self.size,
+        };
+        *slot = column.clamp_width(width);
+        self
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionSnapshot {
     pub panels: Vec<PanelSnapshot>,
     pub active_panel: usize,
     pub sidebar_collapsed: bool,
     pub inspector_open: bool,
+    pub column_widths: ColumnWidths,
+    pub folder_sizes: bool,
+    pub pinned_menu_actions: PinnedActions,
 }
 
 /// Appends a bookmark unless its exact path is already present.
@@ -95,6 +172,21 @@ pub fn move_bookmark(bookmarks: &mut [Bookmark], from: usize, to: usize) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn details_widths_clamp_at_construction_and_when_resized() {
+        use DetailColumn::{Modified, Size, Type};
+        let columns = ColumnWidths::new(i64::MAX, -1, 0);
+        assert_eq!(
+            [Modified, Type, Size].map(|column| columns.width(column)),
+            [480, 60, 56]
+        );
+        let columns = columns.with_width(Modified, 79).with_width(Size, 481);
+        assert_eq!(
+            [Modified, Type, Size].map(|column| columns.width(column)),
+            [80, 60, 480]
+        );
+    }
 
     fn bookmark(path: &str, label: &str) -> Bookmark {
         Bookmark {

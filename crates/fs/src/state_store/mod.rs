@@ -57,9 +57,13 @@ pub fn resolve_existing_ancestor(path: &Path, fallback: &Path) -> PathBuf {
 }
 
 #[cfg(test)]
+fn test_locations(root: &Path) -> Locations {
+    Locations::new(root.join("config"), root.join("state"))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{Value, json};
     use std::fs;
     use std::process::Command;
     use tempfile::tempdir;
@@ -183,9 +187,4 @@ mod tests {
             fallback
         );
     }
-}
-
-#[cfg(test)]
-fn test_locations(root: &Path) -> Locations {
-    Locations::new(root.join("config"), root.join("state"))
 }
