@@ -380,6 +380,7 @@ fn decode_image(
     for pixel in bgra_pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
+    check(cancel)?;
     Ok(PreviewContent::Image {
         width,
         height,
