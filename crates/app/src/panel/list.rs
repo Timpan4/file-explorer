@@ -150,6 +150,7 @@ impl Panel {
         let panel = cx.weak_entity();
         let clipboard = self.clipboard.clone();
         let view_mode = self.view_mode;
+        let header_resize = self.header_resize.clone();
         let grid = self.grid.clone();
         let thumbnails = self.thumbnails.clone();
         div()
@@ -281,11 +282,12 @@ impl Panel {
                 let list = div().flex().flex_col().size_full();
                 match view_mode {
                     ViewMode::Details => {
-                        let columns = Columns::fit(size.width);
-                        list.child(file_list::header(&pane, columns, cx)).child(
-                            body.child(file_list::body(&pane, columns, interactions, cx))
-                                .vertical_scrollbar(&scroll),
-                        )
+                        let columns = Columns::fit(size.width, *header_resize.widths.read(cx));
+                        list.child(file_list::header(&pane, columns, &header_resize, cx))
+                            .child(
+                                body.child(file_list::body(&pane, columns, interactions, cx))
+                                    .vertical_scrollbar(&scroll),
+                            )
                     }
                     ViewMode::Grid(density) => {
                         let layout = GridLayout::fit(size.width, density);

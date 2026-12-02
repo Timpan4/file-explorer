@@ -79,3 +79,13 @@ Session saves are debounced on navigation, tab, and split changes. The implement
 - Bookmarks and session survive only on Unix. The Windows port defines its own encoding.
 - The no-global default means a new entry point that forgets to install `Locations` runs without persistence and does not fail. Startup tests should assert that the installed state is present.
 - Corrupt files are preserved, not deleted, which can leave `.corrupt-<unix-seconds>` files behind. The user can remove them.
+
+## Amendment
+
+Session schema version 1 also accepts three optional fields:
+
+- `column_widths` stores the workspace-wide Modified, Type, and Size widths in logical pixels. Restore clamps each width to its supported range.
+- `folder_sizes` stores whether Details shows folder sizes.
+- `pinned_menu_actions` stores context-menu action IDs in pin order. Restore drops unknown IDs.
+
+Missing fields use the application defaults. Older binaries ignore these fields when reading the session. Changes to all three preferences use the existing debounced session writer.

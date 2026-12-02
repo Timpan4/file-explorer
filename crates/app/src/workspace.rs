@@ -4,6 +4,7 @@
 
 #[path = "batch_rename/mod.rs"]
 mod batch_rename;
+mod details;
 mod folder_sizes;
 mod overlays;
 pub mod titlebar;
@@ -19,8 +20,8 @@ use crate::panel::{BAR_HEIGHT, FrameEdge, Panel, PanelEvent};
 use crate::persistence::{self, Persistence, StartupState};
 use file_explorer_core::menu::PinnedActions;
 use file_explorer_core::state::{
-    Bookmark, PanelSnapshot, SessionSnapshot, TabSnapshot, add_bookmark, move_bookmark,
-    remove_bookmark,
+    Bookmark, ColumnWidths, PanelSnapshot, SessionSnapshot, TabSnapshot, add_bookmark,
+    move_bookmark, remove_bookmark,
 };
 use file_explorer_core::{RecentFolders, TransferRequest};
 use file_explorer_fs::{Place, PlaceKind, Usage, places, usage};
@@ -70,6 +71,7 @@ pub struct Workspace {
     usage: HashMap<PathBuf, Usage>,
     sidebar_open: bool,
     show_folder_sizes: bool,
+    column_widths: Entity<ColumnWidths>,
     /// Narrows every sidebar section to the rows whose label contains its text.
     sidebar_filter: Entity<InputState>,
     recents_open: bool,
@@ -94,7 +96,7 @@ pub struct Workspace {
     clipboard: Entity<FileClipboard>,
     menu_pins: Entity<PinnedActions>,
     file_ops: Entity<FileOpsQueue>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 4],
 }
 
 fn is_device(place: &Place) -> bool {
@@ -147,9 +149,23 @@ impl Workspace {
         let clipboard = cx.new(|_| FileClipboard::default());
         let file_ops = cx.new(|cx| FileOpsQueue::new(clipboard.clone(), cx));
         let sidebar_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter..."));
+        let column_widths = cx.new(|_| {
+            session
+                .as_ref()
+                .map(|session| session.column_widths)
+                .unwrap_or_default()
+        });
+        let menu_pins = cx.new(|_| {
+            session
+                .as_ref()
+                .map(|session| session.pinned_menu_actions.clone())
+                .unwrap_or_default()
+        });
         let subscriptions = [
             cx.subscribe(&file_ops, Self::on_file_ops_finished),
             cx.subscribe_in(&sidebar_filter, window, Self::on_sidebar_filter_event),
+            cx.observe(&column_widths, |this, _, cx| this.remember_session(cx)),
+            cx.observe(&menu_pins, |this, _, cx| this.remember_session(cx)),
         ];
         let persistence = locations.map(|locations| Persistence::attach(locations, cx));
         let persistence_subscription = persistence
@@ -165,7 +181,8 @@ impl Workspace {
             places: places(),
             usage: HashMap::new(),
             sidebar_open: true,
-            show_folder_sizes: false,
+            show_folder_sizes: session.as_ref().is_some_and(|session| session.folder_sizes),
+            column_widths,
             sidebar_filter,
             recents_open: true,
             bookmarks_open: true,
@@ -185,7 +202,7 @@ impl Workspace {
             batch_rename: batch_rename::BatchRename::default(),
             inspector: None,
             clipboard,
-            menu_pins: cx.new(|_| PinnedActions::default()),
+            menu_pins,
             file_ops,
             _subscriptions: subscriptions,
         };
@@ -267,6 +284,9 @@ impl Workspace {
             active_panel: self.active,
             sidebar_collapsed: !self.sidebar_open,
             inspector_open: self.inspector.is_some(),
+            column_widths: self.column_widths(cx),
+            folder_sizes: self.show_folder_sizes(),
+            pinned_menu_actions: self.pinned_actions(cx).clone(),
         }
     }
 
@@ -402,8 +422,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        panel.update(cx, |panel, _| {
-            panel.attach_menu_pins(self.menu_pins.clone())
+        panel.update(cx, |panel, cx| {
+            panel.attach_menu_pins(self.menu_pins.clone());
+            panel.attach_column_widths(self.column_widths.clone(), cx);
         });
         let pane = panel.read(cx).active_pane().clone();
         self.sync_folder_sizes(&pane, cx);
@@ -1387,6 +1408,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::undo_batch_rename))
             .on_action(cx.listener(Self::toggle_split))
             .on_action(cx.listener(Self::toggle_folder_sizes))
+            .on_action(cx.listener(Self::reset_column_widths))
             .on_action(cx.listener(Self::focus_other_panel))
             .on_action(cx.listener(Self::toggle_inspector))
             .on_action(cx.listener(Self::show_inspector))
