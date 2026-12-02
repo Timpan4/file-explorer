@@ -11,7 +11,7 @@ Copy, Cut, and Paste work inside the app through the in-app clipboard from ADR 0
 - `text/uri-list` (RFC 2483): one `file://` URI per line, CRLF-separated.
 - `x-special/gnome-copied-files`: a first line of `copy` or `cut`, then one URI per line. Only this format carries cut.
 
-COSMIC Files 1.12 offers and reads both, plus `text/plain`.
+COSMIC Files 1.12 offers and reads both, plus `text/plain`. KDE (Dolphin, through KIO) does not read the GNOME format. It offers `text/uri-list` and marks a cut with `application/x-kde-cutselection`, whose payload is `1`.
 
 The pinned GPUI cannot carry either format. In `gpui-pre-linux 0.3.15` (`src/linux/wayland/clipboard.rs` and `client.rs`), `write_to_clipboard` offers only `TEXT_MIME_TYPES` and the app's private type, and `Clipboard::send` ignores the requested MIME type and writes the item's text. Reading returns only text or an image. `ClipboardEntry::ExternalPaths` exists in the API, but the Linux backend drops it on write and never produces it on read. The X11 backend is the same.
 
@@ -49,6 +49,7 @@ Use option C, the in-process data-control client. It has the least code, adds no
 - Copy and Cut offer, in one source:
   - `x-special/gnome-copied-files`: `copy` or `cut`, then `\n`-separated URIs, with no trailing newline.
   - `text/uri-list`: CRLF-separated URIs.
+  - `application/x-kde-cutselection`: `1`, offered only for Cut, so Dolphin pastes a cut from here as a move.
   - `text/plain;charset=utf-8`, `text/plain`, and `UTF8_STRING`: `\n`-separated absolute paths, so text fields in other apps paste paths.
 - Paste accepts only `file://` URIs whose host is empty or `localhost`. Other URIs are skipped and reported. `#` comment lines in `text/uri-list` are ignored. A list with no usable path does nothing and reports that the clipboard held no local files.
 
@@ -56,7 +57,7 @@ Use option C, the in-process data-control client. It has the least code, adds no
 
 - The in-app clipboard from ADR 0003 stays the source of truth while this app owns the selection.
 - Each Copy or Cut takes the selection with a new source tagged with the clipboard generation. When another client takes the selection, that source is cancelled and the client thread reports the generation. If it is still current, the in-app clipboard is cleared. A paste after the user copied in another app therefore never moves the old paths.
-- Paste checks the in-app clipboard first, while this app owns the selection. Otherwise it reads the native selection on a background thread: `x-special/gnome-copied-files` first, then `text/uri-list`. `cut` becomes a queued move, and `copy` or a URI list becomes a queued copy. All conflict, staging, and Trash rules from ADR 0003 apply unchanged.
+- Paste checks the in-app clipboard first, while this app owns the selection. Otherwise it reads the native selection on a background thread: `x-special/gnome-copied-files` first, then `text/uri-list`. `cut` in the GNOME format, or a URI list offered together with `application/x-kde-cutselection` whose payload is `1`, becomes a queued move. Anything else becomes a queued copy. All conflict, staging, and Trash rules from ADR 0003 apply unchanged.
 - A read gives up after a short timeout. Its result carries a request generation, and a stale result is dropped.
 
 ### Routing and isolation
