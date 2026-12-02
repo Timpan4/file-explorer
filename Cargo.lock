@@ -1832,7 +1832,11 @@ dependencies = [
  "gio",
  "gpui-kit",
  "image",
+ "rustix",
  "tempfile",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
 ]
 
 [[package]]
