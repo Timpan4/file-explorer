@@ -179,15 +179,20 @@ pub(super) fn breadcrumb_segments(dir: &Path) -> Vec<(SharedString, PathBuf)> {
     segments
 }
 
-/// Whether the segments `breadcrumb_start` picks for `width` show without truncation.
-pub(super) fn breadcrumb_fits(widths: &[Pixels], width: Pixels) -> bool {
+/// Width the segments `breadcrumb_start` picks for `width` take untruncated, with
+/// their chevrons and the overflow menu.
+pub(super) fn breadcrumb_width(widths: &[Pixels], width: Pixels) -> Pixels {
     let (start, menu) = breadcrumb_start(widths, width);
     let shown = &widths[start..];
     let chevrons = shown.len() - 1 + usize::from(menu);
-    let total = shown.iter().copied().sum::<Pixels>()
+    shown.iter().copied().sum::<Pixels>()
         + CRUMB_CHEVRON * chevrons as f32
-        + if menu { CRUMB_MENU } else { px(0.0) };
-    total <= width
+        + if menu { CRUMB_MENU } else { px(0.0) }
+}
+
+/// Whether the segments `breadcrumb_start` picks for `width` show without truncation.
+pub(super) fn breadcrumb_fits(widths: &[Pixels], width: Pixels) -> bool {
+    breadcrumb_width(widths, width) <= width
 }
 
 /// The first visible segment, and whether a menu lists the hidden ones. The current
