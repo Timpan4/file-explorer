@@ -233,3 +233,17 @@ fn pins_are_shared_between_panels(cx: &mut TestAppContext) {
     highlight(cx, "context-menu-item-rename");
     assert!(cx.debug_bounds("context-menu-pinned").is_some());
 }
+
+#[gpui_kit::test]
+fn batch_rename_is_offered_only_for_several_rows_and_opens_the_dialog(cx: &mut TestAppContext) {
+    let (dir, _alpha, _beta) = files();
+    let (_workspace, cx, _) = open(cx, dir.path(), &[]);
+
+    keys(cx, "down shift-f10 b a t c h");
+    assert!(cx.debug_bounds("context-menu-item-batch-rename").is_none());
+    keys(cx, "escape escape shift-down shift-f10 b a t c h");
+    highlight(cx, "context-menu-item-batch-rename");
+    keys(cx, "enter");
+    assert!(cx.debug_bounds("context-menu").is_none());
+    assert!(cx.debug_bounds("batch-rename-panel").is_some());
+}

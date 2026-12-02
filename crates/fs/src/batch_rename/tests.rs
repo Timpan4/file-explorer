@@ -1,0 +1,234 @@
+use super::*;
+use file_explorer_core::batch_rename::{Row, Status};
+
+fn setup(pairs: &[(&str, &str)]) -> (tempfile::TempDir, Snapshot, Plan) {
+    let dir = tempfile::tempdir().unwrap();
+    let rows: Vec<_> = pairs
+        .iter()
+        .map(|&(old, new)| {
+            fs::write(dir.path().join(old), old).unwrap();
+            Row {
+                old: old.into(),
+                new: Some(new.into()),
+                status: Status::Renamed,
+            }
+        })
+        .collect();
+    let snapshot = Snapshot::capture(
+        dir.path(),
+        &rows.iter().map(|row| row.old.clone()).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    (dir, snapshot, Plan::from_preview(&rows).unwrap())
+}
+
+fn assert_names(dir: &Path, expected: &[(&str, &str)]) {
+    let actual: HashMap<_, _> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (entry.file_name(), fs::read_to_string(entry.path()).unwrap())
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        expected
+            .iter()
+            .map(|&(name, contents)| (OsString::from(name), contents.to_string()))
+            .collect()
+    );
+}
+
+#[test]
+fn swap_three_cycle_and_chain_undo_without_residue() {
+    for pairs in [
+        &[("a", "b"), ("b", "a")][..],
+        &[("a", "b"), ("b", "c"), ("c", "a")],
+        &[("a", "b"), ("b", "c")],
+    ] {
+        let (dir, snapshot, plan) = setup(pairs);
+        let undo = snapshot.apply(&plan, &CancelFlag::default()).unwrap();
+        assert_names(
+            dir.path(),
+            &pairs
+                .iter()
+                .map(|&(old, new)| (new, old))
+                .collect::<Vec<_>>(),
+        );
+        undo.execute(&CancelFlag::default()).unwrap();
+        assert_names(
+            dir.path(),
+            &pairs.iter().map(|&(old, _)| (old, old)).collect::<Vec<_>>(),
+        );
+    }
+}
+
+#[test]
+fn a_changed_source_or_new_sibling_refuses_the_whole_plan() {
+    let (dir, snapshot, plan) = setup(&[("a", "x"), ("b", "y")]);
+    fs::rename(dir.path().join("b"), dir.path().join("aside")).unwrap();
+    fs::write(dir.path().join("b"), "replacement").unwrap();
+    fs::write(dir.path().join("y"), "outside").unwrap();
+    let error = snapshot
+        .apply(&plan, &CancelFlag::default())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("/b changed"));
+    assert!(error.contains("/y already exists"));
+    assert!(
+        snapshot
+            .observe()
+            .unwrap()
+            .changed
+            .contains(OsStr::new("b"))
+    );
+    assert_names(
+        dir.path(),
+        &[
+            ("a", "a"),
+            ("b", "replacement"),
+            ("aside", "b"),
+            ("y", "outside"),
+        ],
+    );
+}
+
+#[test]
+fn a_mid_batch_collision_restores_successful_steps_without_overwriting() {
+    let (dir, snapshot, plan) = setup(&[("a", "x"), ("b", "y")]);
+    let error = execute(
+        &snapshot.root,
+        &snapshot.identities,
+        &plan,
+        &CancelFlag::default(),
+        &mut |_, to| {
+            if to.ends_with("y") {
+                fs::write(to, "outside").unwrap();
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("/y"));
+    assert!(error.rollback.is_empty());
+    assert_names(dir.path(), &[("a", "a"), ("b", "b"), ("y", "outside")]);
+}
+
+#[test]
+fn cancellation_rolls_back_a_temporary_step() {
+    let (dir, snapshot, plan) = setup(&[("a", "b"), ("b", "a")]);
+    let cancel = CancelFlag::default();
+    let error = execute(
+        &snapshot.root,
+        &snapshot.identities,
+        &plan,
+        &cancel,
+        &mut |_, _| cancel.store(true, Relaxed),
+    )
+    .unwrap_err();
+    assert!(error.cancelled);
+    assert!(error.rollback.is_empty());
+    assert_names(dir.path(), &[("a", "a"), ("b", "b")]);
+}
+
+#[test]
+fn undo_refuses_if_a_renamed_entry_has_changed() {
+    let (dir, snapshot, plan) = setup(&[("a", "x"), ("b", "y")]);
+    let undo = snapshot.apply(&plan, &CancelFlag::default()).unwrap();
+    fs::rename(dir.path().join("y"), dir.path().join("aside")).unwrap();
+    fs::write(dir.path().join("y"), "replacement").unwrap();
+    assert!(
+        undo.execute(&CancelFlag::default())
+            .unwrap_err()
+            .to_string()
+            .contains("/y changed")
+    );
+    assert_names(
+        dir.path(),
+        &[("x", "a"), ("y", "replacement"), ("aside", "b")],
+    );
+}
+
+#[test]
+fn a_source_swapped_between_check_and_rename_is_put_back_immediately() {
+    let (dir, snapshot, plan) = setup(&[("a", "x"), ("b", "y")]);
+    let error = execute(
+        &snapshot.root,
+        &snapshot.identities,
+        &plan,
+        &CancelFlag::default(),
+        &mut |from, _| {
+            if from.ends_with("b") {
+                fs::rename(from, from.with_file_name("aside")).unwrap();
+                fs::write(from, "replacement").unwrap();
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("entry changed during rename"));
+    assert!(error.rollback.is_empty());
+    assert_names(
+        dir.path(),
+        &[("a", "a"), ("b", "replacement"), ("aside", "b")],
+    );
+}
+
+#[test]
+fn renames_symlinks_without_following_them() {
+    let dir = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink("missing", dir.path().join("link")).unwrap();
+    let snapshot = Snapshot::capture(dir.path(), &["link".into()]).unwrap();
+    let plan = Plan::from_preview(&[Row {
+        old: "link".into(),
+        new: Some("new".into()),
+        status: Status::Renamed,
+    }])
+    .unwrap();
+    snapshot.apply(&plan, &CancelFlag::default()).unwrap();
+    assert_eq!(
+        fs::read_link(dir.path().join("new")).unwrap(),
+        Path::new("missing")
+    );
+}
+
+#[test]
+fn rollback_reports_both_names_if_an_outside_file_blocks_restoration() {
+    let (dir, snapshot, plan) = setup(&[("a", "x"), ("b", "y")]);
+    let error = execute(
+        &snapshot.root,
+        &snapshot.identities,
+        &plan,
+        &CancelFlag::default(),
+        &mut |_, to| {
+            if to.ends_with("y") {
+                fs::write(to, "outside target").unwrap();
+                fs::write(to.with_file_name("a"), "outside source").unwrap();
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.rollback.len(), 1);
+    assert!(error.rollback[0].contains("/x → "));
+    assert!(error.rollback[0].contains("/a:"));
+    assert_names(
+        dir.path(),
+        &[
+            ("a", "outside source"),
+            ("b", "b"),
+            ("x", "a"),
+            ("y", "outside target"),
+        ],
+    );
+}
+
+#[test]
+fn undo_refuses_if_an_outside_file_claimed_an_old_name() {
+    let (dir, snapshot, plan) = setup(&[("a", "x"), ("b", "y")]);
+    let undo = snapshot.apply(&plan, &CancelFlag::default()).unwrap();
+    fs::write(dir.path().join("b"), "outside").unwrap();
+    let error = undo
+        .execute(&CancelFlag::default())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("/b already exists"));
+    assert_names(dir.path(), &[("b", "outside"), ("x", "a"), ("y", "b")]);
+}

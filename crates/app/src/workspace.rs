@@ -2,6 +2,8 @@
 //! actions (split, switch panel) live here; everything about a folder view lives in
 //! `Panel` and `Pane`.
 
+#[path = "batch_rename/mod.rs"]
+mod batch_rename;
 mod folder_sizes;
 mod overlays;
 pub mod titlebar;
@@ -86,6 +88,7 @@ pub struct Workspace {
     /// Folders visited this session in any panel.
     recent: RecentFolders,
     overlay: Option<overlays::Overlay>,
+    batch_rename: batch_rename::BatchRename,
     /// The right-hand dock, following the active pane. `None` while hidden.
     inspector: Option<Entity<Inspector>>,
     clipboard: Entity<FileClipboard>,
@@ -179,6 +182,7 @@ impl Workspace {
             _persistence_subscription: persistence_subscription,
             recent: RecentFolders::default(),
             overlay: None,
+            batch_rename: batch_rename::BatchRename::default(),
             inspector: None,
             clipboard,
             menu_pins: cx.new(|_| PinnedActions::default()),
@@ -1371,11 +1375,16 @@ impl Render for Workspace {
         let content = self.render_content(window, cx).into_any_element();
         div()
             .id("workspace")
-            .key_context(WORKSPACE)
+            .when(!self.batch_dialog_open(), |root| {
+                root.key_context(WORKSPACE)
+            })
             .flex()
             .relative()
             .size_full()
             .text_color(cx.theme().foreground)
+            .capture_action(cx.listener(Self::batch_rename_on_f2))
+            .on_action(cx.listener(Self::batch_rename_command))
+            .on_action(cx.listener(Self::undo_batch_rename))
             .on_action(cx.listener(Self::toggle_split))
             .on_action(cx.listener(Self::toggle_folder_sizes))
             .on_action(cx.listener(Self::focus_other_panel))

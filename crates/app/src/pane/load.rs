@@ -252,8 +252,12 @@ impl Pane {
     ) {
         self.cancel_reprojection();
         let same_folder = self.listing.dir == dir;
+        let batch_selection = self.batch_selection.take();
         self.selection = if same_folder {
-            self.selection.remap(&self.listing.entries, &entries)
+            batch_selection.as_ref().map_or_else(
+                || self.selection.remap(&self.listing.entries, &entries),
+                |batch| batch.remap(&entries),
+            )
         } else {
             Selection::default()
         };
@@ -281,7 +285,7 @@ impl Pane {
             self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
         // A background refresh must not yank the view back to the cursor.
-        if !same_folder || selected_by_name {
+        if !same_folder || selected_by_name || batch_selection.is_some() {
             self.scroll_to_cursor();
         }
         self.load = LoadState::Ready {

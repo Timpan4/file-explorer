@@ -9,6 +9,10 @@
 //!   --filter TEXT    type TEXT into the filter
 //!   --split          open a second panel
 //!   --rename         start renaming the cursor row (the second row when nothing is selected)
+//!   --batch-rename TEMPLATE  preview a batch rename (selects three rows by default)
+//!   --batch-find TEXT        set the batch find value
+//!   --batch-replace TEXT     set the batch replacement
+//!   --batch-regex            interpret the batch find value as a regular expression
 //!   --visit DIR      navigate to DIR before the shot, so it lands in recent
 //!                    folders (repeatable; the last visit stays open)
 //!   --palette        open the command palette
@@ -31,7 +35,7 @@
 use file_explorer::Workspace;
 use file_explorer::glass::{self, Backdrop};
 use file_explorer::workspace::titlebar::SimulatedDecorations;
-use file_explorer_core::{GridDensity, ViewMode};
+use file_explorer_core::{GridDensity, ViewMode, batch_rename::Rule};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{
     AnyView, App, AppContext as _, Context, Decorations, Entity, HeadlessAppContext, IntoElement,
@@ -52,6 +56,7 @@ struct Options {
     filter: Option<String>,
     split: bool,
     rename: bool,
+    batch_rename: Option<Rule>,
     visit: Vec<PathBuf>,
     palette: Option<String>,
     goto: Option<String>,
@@ -104,7 +109,7 @@ impl Render for Desktop {
 
 fn parse_options() -> Options {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: screenshot <dir> <out.png> [--size WxH] [--scale F] [--light] [--select N] [--filter TEXT] [--split] [--rename] [--visit DIR]... [--palette] [--query TEXT] [--goto TEXT] [--inspector] [--search TEXT] [--grid] [--folder-sizes|--folder-sizes-pending] [--lock] [--glass] [--context-menu] [--menu-query TEXT] [--menu-pin ID]";
+    let usage = "usage: screenshot <dir> <out.png> [--size WxH] [--scale F] [--light] [--select N] [--filter TEXT] [--split] [--rename] [--batch-rename TEMPLATE [--batch-find TEXT] [--batch-replace TEXT] [--batch-regex]] [--visit DIR]... [--palette] [--query TEXT] [--goto TEXT] [--inspector] [--search TEXT] [--grid] [--folder-sizes|--folder-sizes-pending] [--lock] [--glass] [--context-menu] [--menu-query TEXT] [--menu-pin ID]";
     let dir = PathBuf::from(args.next().expect(usage));
     let out = PathBuf::from(args.next().expect(usage));
     let mut options = Options {
@@ -118,6 +123,7 @@ fn parse_options() -> Options {
         filter: None,
         split: false,
         rename: false,
+        batch_rename: None,
         visit: Vec::new(),
         palette: None,
         goto: None,
@@ -145,6 +151,20 @@ fn parse_options() -> Options {
             "--filter" => options.filter = Some(value()),
             "--split" => options.split = true,
             "--rename" => options.rename = true,
+            "--batch-rename" => {
+                options
+                    .batch_rename
+                    .get_or_insert_with(Rule::default)
+                    .template = value()
+            }
+            "--batch-find" => options.batch_rename.get_or_insert_with(Rule::default).find = value(),
+            "--batch-replace" => {
+                options
+                    .batch_rename
+                    .get_or_insert_with(Rule::default)
+                    .replace = value()
+            }
+            "--batch-regex" => options.batch_rename.get_or_insert_with(Rule::default).regex = true,
             "--visit" => options.visit.push(PathBuf::from(value())),
             "--palette" => options.palette = Some(options.palette.unwrap_or_default()),
             "--query" => options.palette = Some(value()),
@@ -254,9 +274,14 @@ fn main() -> anyhow::Result<()> {
         }
         let pane = panel.read(cx).active_pane().clone();
         pane.update(cx, |pane, cx| {
-            if options.select > 0 {
+            let select = if options.select == 0 && options.batch_rename.is_some() {
+                3
+            } else {
+                options.select
+            };
+            if select > 0 {
                 pane.move_cursor_to(1, false, cx);
-                pane.move_cursor(options.select as isize - 1, true, cx);
+                pane.move_cursor(select as isize - 1, true, cx);
             }
         });
     })?;
@@ -341,6 +366,15 @@ fn main() -> anyhow::Result<()> {
             }
         })
     })?;
+    if let Some(rule) = options.batch_rename.clone() {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.activate_window();
+            workspace.update(cx, |workspace, cx| {
+                workspace.open_batch_rename(rule, window, cx)
+            });
+        })?;
+        cx.run_until_parked();
+    }
     if options.grid {
         // Tiles request their thumbnails while they render, so draw until a frame
         // starts no decode, letting each round of decodes finish in between.

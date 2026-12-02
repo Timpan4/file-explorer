@@ -19,6 +19,7 @@ pub(super) enum MenuAction {
     Duplicate,
     CopyPath,
     Rename,
+    BatchRename,
     Trash,
     NewFile,
     NewFolder,
@@ -112,9 +113,21 @@ pub(super) fn menu_items(target: &Target, apps: Vec<OpenWithApp>) -> Vec<Item> {
             item("paste", "Paste", 1, Run::Paste).hint(PasteSelection),
             item("duplicate", "Duplicate", 1, Run::Duplicate).hint(DuplicateSelection),
             item("copy-path", "Copy path", 2, Run::CopyPath).hint(CopyPath),
-            item("rename", "Rename", 2, Run::Rename).hint(Rename),
-            item("trash", "Move to trash", 2, Run::Trash).hint(TrashSelected),
         ]);
+        // F2 opens batch rename once two or more rows are selected, so the hint follows it.
+        if target
+            .row
+            .as_ref()
+            .is_some_and(|row| row.selection.len() >= 2)
+        {
+            items.extend([
+                item("rename", "Rename", 2, Run::Rename),
+                item("batch-rename", "Batch rename", 2, Run::BatchRename).hint(Rename),
+            ]);
+        } else {
+            items.push(item("rename", "Rename", 2, Run::Rename).hint(Rename));
+        }
+        items.push(item("trash", "Move to trash", 2, Run::Trash).hint(TrashSelected));
     }
     items.extend([
         item("new-file", "New file", 3, Run::NewFile).hint(NewFile),

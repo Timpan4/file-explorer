@@ -29,4 +29,5 @@ pub fn init(cx: &mut gpui_kit::App) {
     gpui_kit::init(cx);
     actions::bind_keys(cx);
     actions::bind_search_keys(cx);
+    actions::bind_batch_keys(cx);
 }

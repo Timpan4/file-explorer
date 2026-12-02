@@ -8,6 +8,7 @@ use crate::glass::{Glass, GlassStyled as _};
 use crate::pane::{Counts, LoadState};
 use file_explorer_core::ViewMode;
 use gpui_kit::assets::IconName as AssetIcon;
+use gpui_kit::component::label::Label;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::{
@@ -69,7 +70,9 @@ impl Panel {
             .min_w_0()
             .truncate()
             .text_color(theme.danger)
-            .when_some(self.error.clone(), |el, error| el.child(error));
+            .when_some(self.error.clone(), |el, error| {
+                el.child(Label::new(error).text_color(theme.danger).truncate())
+            });
 
         div()
             .flex_none()
