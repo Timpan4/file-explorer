@@ -295,7 +295,7 @@ fn collapsing_the_sidebar_hands_its_width_to_the_panel_at_once(cx: &mut TestAppC
     init(cx);
     let (_dir, cx) = open(cx);
     let open_sidebar = bounds(cx, "sidebar");
-    let open_filter = bounds(cx, "filter-input");
+    let open_nav = bounds(cx, "nav-buttons");
     assert_eq!(bounds(cx, "sidebar-items").left(), open_sidebar.left());
 
     toggle_sidebar(cx);
@@ -305,14 +305,14 @@ fn collapsing_the_sidebar_hands_its_width_to_the_panel_at_once(cx: &mut TestAppC
     assert!(cx.debug_bounds("sidebar-toggle").is_some());
     assert!(collapsed.size.width < open_sidebar.size.width);
     assert_eq!(
-        open_filter.left() - bounds(cx, "filter-input").left(),
+        open_nav.left() - bounds(cx, "nav-buttons").left(),
         open_sidebar.size.width - collapsed.size.width,
         "the panel takes exactly the width the sidebar gave up"
     );
 
     toggle_sidebar(cx);
     assert_eq!(bounds(cx, "sidebar"), open_sidebar);
-    assert_eq!(bounds(cx, "filter-input"), open_filter);
+    assert_eq!(bounds(cx, "nav-buttons"), open_nav);
     assert_eq!(bounds(cx, "sidebar-items").left(), open_sidebar.left());
 }
 
@@ -323,7 +323,7 @@ fn a_reopened_sidebar_slides_its_items_in_without_moving_the_panel(cx: &mut Test
     let (_dir, cx) = open(cx);
     let settle = cx.update(|_, cx| cx.theme().motion.duration_fast);
     let open_sidebar = bounds(cx, "sidebar");
-    let open_filter = bounds(cx, "filter-input");
+    let open_nav = bounds(cx, "nav-buttons");
     assert_eq!(
         bounds(cx, "sidebar-items").left(),
         open_sidebar.left(),
@@ -339,7 +339,7 @@ fn a_reopened_sidebar_slides_its_items_in_without_moving_the_panel(cx: &mut Test
 
     toggle_sidebar(cx);
     assert_eq!(bounds(cx, "sidebar"), open_sidebar, "the width snaps back");
-    assert_eq!(bounds(cx, "filter-input"), open_filter);
+    assert_eq!(bounds(cx, "nav-buttons"), open_nav);
     assert!(
         bounds(cx, "sidebar-items").left() < open_sidebar.left(),
         "the items start left of their place"
@@ -347,7 +347,7 @@ fn a_reopened_sidebar_slides_its_items_in_without_moving_the_panel(cx: &mut Test
 
     next_frame_after(cx, settle);
     assert_eq!(bounds(cx, "sidebar-items").left(), open_sidebar.left());
-    assert_eq!(bounds(cx, "filter-input"), open_filter);
+    assert_eq!(bounds(cx, "nav-buttons"), open_nav);
 }
 
 #[gpui_kit::test]

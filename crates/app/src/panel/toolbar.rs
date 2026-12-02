@@ -1,9 +1,10 @@
 //! The toolbar: navigation buttons, the tab lock and bookmark buttons, the breadcrumb
-//! or typed address, and the search and inspector toggles.
+//! or typed address, the filter box beside it, and the search and inspector toggles.
+//! Also owns type-to-filter from the list.
 
 use super::breadcrumb::{
-    CRUMB_INSET, breadcrumb_fits, breadcrumb_segments, breadcrumb_start, crumb_widths,
-    render_breadcrumb,
+    CRUMB_INSET, breadcrumb_fits, breadcrumb_segments, breadcrumb_start, breadcrumb_width,
+    crumb_widths, render_breadcrumb,
 };
 use super::{BAR_HEIGHT, CHROME_TEXT, Panel, PanelEvent};
 use crate::actions::*;
@@ -16,13 +17,17 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
-    AnyElement, Context, Div, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Pixels, Stateful, StatefulInteractiveElement as _, Styled as _, Window, container_query, div,
-    prelude::FluentBuilder as _, px,
+    AnyElement, Context, Div, Entity, Focusable as _, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ParentElement as _, Pixels, Stateful, StatefulInteractiveElement as _,
+    Styled as _, Window, container_query, div, prelude::FluentBuilder as _, px,
 };
 use std::path::{Path, PathBuf};
 
 const TOOL_BUTTON: Pixels = px(24.0);
+/// The filter box while the breadcrumb keeps every segment beside it.
+const FILTER_WIDE: Pixels = px(200.0);
+/// The filter box while the breadcrumb keeps only its current folder whole beside it.
+const FILTER_NARROW: Pixels = px(120.0);
 /// `gap_1` between toolbar items.
 pub(super) const TOOL_GAP: Pixels = px(4.0);
 /// `gap_0p5` inside a button cluster, which leaves the breadcrumb more room.
@@ -45,6 +50,83 @@ fn divider(glass: &Glass) -> Div {
 }
 
 impl Panel {
+    pub(super) fn sync_filter(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let filter = self.active_pane().read(cx).filter().to_string();
+        self.filter
+            .update(cx, |input, cx| input.set_value(filter, window, cx));
+    }
+
+    pub fn set_filter(&self, filter: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_pane(cx, |pane, cx| pane.set_filter(filter, cx));
+        self.sync_filter(window, cx);
+    }
+
+    pub(super) fn on_filter_event(
+        &mut self,
+        input: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Change => {
+                let filter = input.read(cx).value().to_string();
+                self.with_pane(cx, |pane, cx| pane.set_filter(&filter, cx));
+            }
+            InputEvent::PressEnter { .. } => {
+                self.with_pane(cx, |pane, cx| pane.move_cursor_to(0, false, cx));
+                self.focus_list(window, cx);
+            }
+            // A narrow toolbar shows the filter only while it is in use.
+            InputEvent::Focus | InputEvent::Blur => cx.notify(),
+        }
+    }
+
+    /// Typing a printable character in the list starts filtering, as in File Pilot:
+    /// the character goes to the filter and focus follows it.
+    pub(super) fn type_to_filter(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Only the list itself; an editor inside it (inline rename) keeps its keys.
+        if !self.active_pane().read(cx).focus.is_focused(window) {
+            return;
+        }
+        let keystroke = &event.keystroke;
+        let modifiers = keystroke.modifiers;
+        if modifiers.control || modifiers.alt || modifiers.platform {
+            return;
+        }
+        let Some(typed) = keystroke.key_char.as_deref() else {
+            return;
+        };
+        if typed.trim().is_empty() || typed.chars().any(char::is_control) {
+            return;
+        }
+        let filter = format!("{}{typed}", self.filter.read(cx).value());
+        self.set_filter(&filter, window, cx);
+        self.filter.update(cx, |input, cx| input.focus(window, cx));
+        cx.stop_propagation();
+    }
+
+    fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_filter("", window, cx);
+        self.focus_list(window, cx);
+    }
+
+    /// The filter's slot, which clears the filter on Escape. Its width and the field
+    /// itself are set where the toolbar lays it out and knows the field's focus.
+    fn filter_slot(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .debug_selector(|| "filter-input".into())
+            .flex()
+            .items_center()
+            .min_w_0()
+            .on_action(cx.listener(|this, _: &Escape, window, cx| this.clear_filter(window, cx)))
+    }
+
     pub(super) fn edit_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dir = self.active_pane().read(cx).dir().display().to_string();
         self.editing_address = true;
@@ -193,6 +275,8 @@ impl Panel {
                 }),
             )
             .into_any_element();
+        let filter = self.filter_slot(cx);
+        let filter_state = self.filter.clone();
 
         div()
             .debug_selector(|| "toolbar".into())
@@ -248,24 +332,75 @@ impl Panel {
                 move |size, window, cx| {
                     let widths = crumb_widths(&segments, window);
                     let full = size.width - CRUMB_INSET * 2.0;
-                    // Buttons beside the breadcrumb show only when it keeps every
-                    // segment, at full width, that it would show without them. The
-                    // search and inspector toggles come first, then the pins.
-                    let keeps = |taken: Pixels| {
+                    let (_, full_menu) = breadcrumb_start(&widths, full);
+                    // Whether the breadcrumb keeps its current folder whole, and the
+                    // parent-folder menu if it has one, with `taken` given away.
+                    let whole = |taken: Pixels| {
                         let narrowed = full - taken;
-                        breadcrumb_start(&widths, narrowed) == breadcrumb_start(&widths, full)
-                            && breadcrumb_fits(&widths, narrowed)
+                        breadcrumb_fits(&widths, narrowed)
+                            && (!full_menu || breadcrumb_start(&widths, narrowed).1)
                     };
+                    // Whether it also keeps every segment it shows at full width.
+                    let keeps = |taken: Pixels| {
+                        whole(taken)
+                            && breadcrumb_start(&widths, full - taken)
+                                == breadcrumb_start(&widths, full)
+                    };
+                    // The narrow filter comes first, while the breadcrumb keeps its
+                    // current folder. Then the search and inspector toggles, then the
+                    // pins, each only while the breadcrumb keeps every segment. The
+                    // filter then grows into what the breadcrumb leaves, up to wide.
+                    let narrow = FILTER_NARROW + TOOL_GAP;
+                    let show_filter = whole(narrow);
                     let toggles_width = (TOOL_BUTTON + TOOL_GAP) * 2.0;
                     let pins_width = pins_width() + TOOL_GAP;
-                    let show_toggles = keeps(toggles_width);
-                    let show_pins = show_toggles && keeps(toggles_width + pins_width);
-                    let taken = if show_toggles { toggles_width } else { px(0.0) }
+                    let show_toggles = show_filter && keeps(narrow + toggles_width);
+                    let show_pins = show_toggles && keeps(narrow + toggles_width + pins_width);
+                    let buttons = if show_toggles { toggles_width } else { px(0.0) }
                         + if show_pins { pins_width } else { px(0.0) };
-                    let location = match address {
-                        Some(address) => address,
-                        None => render_breadcrumb(segments, &widths, full - taken, panel, edit, cx)
-                            .into_any_element(),
+                    let filter_width = show_filter.then(|| {
+                        let slack = full
+                            - buttons
+                            - TOOL_GAP
+                            - breadcrumb_width(&widths, full - buttons - narrow);
+                        slack.clamp(FILTER_NARROW, FILTER_WIDE).floor()
+                    });
+                    let taken = buttons + filter_width.map_or(px(0.0), |width| width + TOOL_GAP);
+                    // With no room beside the breadcrumb, a filter in use takes its
+                    // place, as the typed address does; keys must reach a focused
+                    // filter, and a filtered list must say so.
+                    let (focused, filtering) = {
+                        let state = filter_state.read(cx);
+                        let focused = state.focus_handle(cx).is_focused(window);
+                        (focused, focused || !state.value().is_empty())
+                    };
+                    // A recessed field with a search glyph and an accent edge while
+                    // it has focus. The kit's own focus ring is a neutral grey.
+                    let filter = filter.child(
+                        Input::new(&filter_state)
+                            .small()
+                            .cleanable(true)
+                            .focus_bordered(false)
+                            .rounded(px(6.0))
+                            .bg(glass.hover)
+                            .border_color(if focused {
+                                glass.accent
+                            } else {
+                                glass.hairline
+                            })
+                            .text_size(CHROME_TEXT)
+                            .prefix(Icon::new(IconName::Search).xsmall().text_color(muted)),
+                    );
+                    let (location, beside) = match (address, filter_width) {
+                        (Some(address), width) => {
+                            (address, width.map(|width| filter.flex_none().w(width)))
+                        }
+                        (None, None) if filtering => (filter.flex_1().into_any_element(), None),
+                        (None, width) => (
+                            render_breadcrumb(segments, &widths, full - taken, panel, edit, cx)
+                                .into_any_element(),
+                            width.map(|width| filter.flex_none().w(width)),
+                        ),
                     };
                     div()
                         .flex()
@@ -274,6 +409,7 @@ impl Panel {
                         .gap_1()
                         .when(show_pins, |row| row.child(pins))
                         .child(location)
+                        .children(beside)
                         .when(show_toggles, |row| row.child(toggles))
                 },
             )))
@@ -402,7 +538,144 @@ fn expand_home(typed: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::px;
+    use super::{FILTER_NARROW, FILTER_WIDE};
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext, px, size};
+
+    fn open_workspace(
+        cx: &mut TestAppContext,
+        dir: std::path::PathBuf,
+        panel_width: f32,
+    ) -> (Entity<crate::Workspace>, &mut VisualTestContext) {
+        use crate::workspace::SIDEBAR_WIDTH;
+
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.set_global(crate::pane::LiveRefresh(false));
+        });
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| crate::Workspace::new(dir, window, cx));
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_resize(size(px(SIDEBAR_WIDTH + panel_width), px(640.0)));
+        cx.run_until_parked();
+        (workspace, cx)
+    }
+
+    /// The filter sits right of the breadcrumb, wide on a wide panel, narrowing with
+    /// the panel to its narrow width, then leaving, with the current folder whole
+    /// beside it at every width.
+    #[gpui_kit::test]
+    fn filter_sits_beside_the_breadcrumb_and_narrows_with_the_panel(cx: &mut TestAppContext) {
+        let root = tempfile::tempdir().expect("temp dir");
+        let current = root.path().join("quarterly-reports");
+        std::fs::create_dir(&current).expect("create folder");
+        let (_, cx) = open_workspace(cx, current, 1200.0);
+        let bounds = |cx: &mut VisualTestContext, selector| {
+            cx.debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} is not rendered"))
+        };
+
+        let whole = bounds(cx, "breadcrumb-current").size.width;
+        let mut widths = Vec::new();
+        for panel in (300..=1200).rev().step_by(10) {
+            cx.simulate_resize(size(
+                px(crate::workspace::SIDEBAR_WIDTH + panel as f32),
+                px(640.0),
+            ));
+            cx.run_until_parked();
+            let Some(filter) = cx.debug_bounds("filter-input") else {
+                widths.push(px(0.0));
+                continue;
+            };
+            let breadcrumb = bounds(cx, "breadcrumb");
+            let label = bounds(cx, "breadcrumb-current");
+            assert_eq!(label.size.width, whole, "folder truncated at {panel}px");
+            let toolbar = bounds(cx, "toolbar");
+            assert!(breadcrumb.right() <= filter.left(), "overlap at {panel}px");
+            assert!(filter.right() <= toolbar.right(), "overflow at {panel}px");
+            assert_eq!(filter.size.height, px(24.0));
+            if let Some(search) = cx.debug_bounds("toggle-search") {
+                assert!(
+                    filter.right() <= search.left(),
+                    "toggle overlap at {panel}px"
+                );
+            }
+            widths.push(filter.size.width);
+        }
+        // The filter grows back a little where a toggle or a pin gives way, so the
+        // widths are not monotonic; it only ever leaves at its narrow width.
+        assert_eq!(widths.first(), Some(&FILTER_WIDE));
+        assert_eq!(widths.last(), Some(&px(0.0)));
+        let gone = widths.iter().position(|&width| width == px(0.0));
+        let gone = gone.expect("the filter leaves a narrow panel");
+        assert!(widths[gone..].iter().all(|&width| width == px(0.0)));
+        // Within one 10px step of its narrow width before it leaves.
+        assert!(widths[gone - 1] < FILTER_NARROW + px(10.0), "{widths:?}");
+        assert!(
+            widths[..gone]
+                .iter()
+                .all(|&width| (FILTER_NARROW..=FILTER_WIDE).contains(&width)),
+            "{widths:?}"
+        );
+    }
+
+    /// On a panel too narrow for the filter beside the breadcrumb, Ctrl+F and
+    /// type-to-filter still bring it up in the breadcrumb's place, and Escape
+    /// clears it, hands focus back to the list, and brings the breadcrumb back.
+    #[gpui_kit::test]
+    fn narrow_panel_shows_the_filter_while_it_is_in_use(cx: &mut TestAppContext) {
+        let root = tempfile::tempdir().expect("temp dir");
+        let current = root.path().join("quarterly-reports-archive-2026");
+        std::fs::create_dir(&current).expect("create folder");
+        for name in ["notes.txt", "budget.ods"] {
+            std::fs::write(current.join(name), "data").expect("write file");
+        }
+        let (workspace, cx) = open_workspace(cx, current, 240.0);
+        let filter = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .active_pane(cx)
+                    .read(cx)
+                    .filter()
+                    .to_string()
+            })
+        };
+        let list_focused = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                workspace
+                    .read(cx)
+                    .active_pane(cx)
+                    .read(cx)
+                    .focus
+                    .is_focused(window)
+            })
+        };
+        assert!(cx.debug_bounds("filter-input").is_none());
+        assert!(cx.debug_bounds("breadcrumb").is_some());
+
+        cx.simulate_keystrokes("ctrl-f");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("filter-input").is_some());
+        assert!(cx.debug_bounds("breadcrumb").is_none());
+        cx.simulate_input("note");
+        cx.run_until_parked();
+        assert_eq!(filter(cx), "note");
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(filter(cx), "");
+        assert!(list_focused(cx));
+        assert!(cx.debug_bounds("filter-input").is_none());
+        assert!(cx.debug_bounds("breadcrumb").is_some());
+
+        // Typing in the list starts the filter; Enter returns to the list and the
+        // filter stays up while it hides rows.
+        cx.simulate_keystrokes("b u enter");
+        cx.run_until_parked();
+        assert_eq!(filter(cx), "bu");
+        assert!(list_focused(cx));
+        assert!(cx.debug_bounds("filter-input").is_some());
+    }
 
     #[gpui_kit::test]
     fn typed_address_navigates(cx: &mut gpui_kit::TestAppContext) {
