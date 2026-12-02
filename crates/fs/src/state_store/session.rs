@@ -34,12 +34,51 @@ struct StoredSession {
     active_panel: usize,
     sidebar_collapsed: bool,
     inspector_open: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Preferences decode on their own, so a bad value resets only that preference
+    // and never the panels and tabs.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
     column_widths: Option<StoredColumnWidths>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
     folder_sizes: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "lenient_pins",
+        skip_serializing_if = "Option::is_none"
+    )]
     pinned_menu_actions: Option<Vec<String>>,
+}
+
+fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
+/// Keeps the string pins of a list and skips any other value in it.
+fn lenient_pins<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    let serde_json::Value::Array(values) = serde_json::Value::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        values
+            .into_iter()
+            .filter_map(|value| match value {
+                serde_json::Value::String(id) => Some(id),
+                _ => None,
+            })
+            .collect(),
+    ))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -257,6 +296,30 @@ mod tests {
         assert_eq!(
             actual.panels[1].tabs[1].dir.as_os_str(),
             raw_path.as_os_str()
+        );
+    }
+
+    #[test]
+    fn malformed_preferences_reset_only_themselves() {
+        let root = tempdir().unwrap();
+        let locations = locations(root.path());
+        let snapshot = session("/selected".into());
+        save_session(&locations, &snapshot).unwrap();
+        let path = locations.state_dir.join(SESSION_FILE);
+        let mut stored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        stored["column_widths"] = json!({ "modified": 200 });
+        stored["folder_sizes"] = json!("yes");
+        stored["pinned_menu_actions"] = json!(["copy", 7, null, "rename"]);
+        fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
+        let loaded = load_session(&locations);
+        assert_eq!(loaded.warning, None);
+        let restored = loaded.value.unwrap();
+        assert_eq!(restored.panels, snapshot.panels);
+        assert_eq!(restored.column_widths, ColumnWidths::default());
+        assert!(!restored.folder_sizes);
+        assert_eq!(
+            restored.pinned_menu_actions,
+            PinnedActions::from_ids(["copy", "rename"].map(String::from))
         );
     }
 
