@@ -273,6 +273,7 @@ impl Panel {
                 this.open_tab(dir, window, cx);
             }));
         let frame = self.frame;
+        let close_window = cx.weak_entity();
         let tabs = div()
             .id("tabs")
             .flex()
@@ -435,7 +436,11 @@ impl Panel {
                         .h_full()
                         .rounded_tr(frame.corners.top_right)
                         .bg(glass.sheet)
-                        .child(WindowControls),
+                        .child(WindowControls::new(move |_, cx| {
+                            close_window
+                                .update(cx, |_, cx| cx.emit(PanelEvent::CloseWindow))
+                                .ok();
+                        })),
                 )
             })
     }

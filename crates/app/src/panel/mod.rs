@@ -34,6 +34,8 @@ mod toolbar;
 pub(crate) enum PanelEvent {
     /// The panel's last tab was closed.
     Closed,
+    /// The title bar's close control was pressed.
+    CloseWindow,
     /// One of the panel's tabs arrived at a folder.
     Visited(PathBuf),
     FileOperation(FileCommand),

@@ -387,6 +387,7 @@ impl Workspace {
                 window,
                 |this, panel, event, window, cx| match event {
                     PanelEvent::Closed => this.close_panel(panel, window, cx),
+                    PanelEvent::CloseWindow => this.close_window(window, cx),
                     PanelEvent::Visited(dir) => {
                         this.recent.visit(dir);
                         this.bookmark_navigation = None;
@@ -464,11 +465,17 @@ impl Workspace {
         self.inspector = Some(cx.new(|cx| Inspector::new(&pane, cx)));
     }
 
+    /// Closes the window unless file operations are running, the check the
+    /// platform's own close request also makes.
+    fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_ops.update(cx, FileOpsQueue::can_close) {
+            window.remove_window();
+        }
+    }
+
     fn close_panel(&mut self, panel: &Entity<Panel>, window: &mut Window, cx: &mut Context<Self>) {
         if self.panels.len() == 1 {
-            if self.file_ops.update(cx, FileOpsQueue::can_close) {
-                window.remove_window();
-            }
+            self.close_window(window, cx);
             return;
         }
         self.panels.retain(|slot| &slot.panel != panel);
@@ -1487,6 +1494,7 @@ impl Workspace {
                     })
             }))
             .children(self.inspector.clone().map(|inspector| {
+                let workspace = cx.weak_entity();
                 div()
                     .flex()
                     .flex_col()
@@ -1502,7 +1510,11 @@ impl Workspace {
                                 .flex_none()
                                 .h(px(BAR_HEIGHT))
                                 .child(DragRegion::new("dock-drag"))
-                                .child(WindowControls),
+                                .child(WindowControls::new(move |window, cx| {
+                                    workspace
+                                        .update(cx, |this, cx| this.close_window(window, cx))
+                                        .ok();
+                                })),
                         )
                     })
                     .child(div().flex().flex_1().min_h_0().child(inspector))
@@ -1605,6 +1617,75 @@ mod tests {
         assert!(cx.debug_bounds("file-ops-outcome").is_some());
         click(cx, "file-ops-dismiss");
         idle(cx);
+    }
+
+    #[gpui_kit::test]
+    async fn the_title_bar_close_control_waits_for_running_file_operations(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.set_global(crate::pane::LiveRefresh(false));
+        });
+        cx.executor().allow_parking();
+        let root = tempfile::tempdir().expect("temp dir");
+        let source = root.path().join("notes.txt");
+        let destination = root.path().join("destination");
+        std::fs::write(&source, "new").expect("write source");
+        std::fs::create_dir(&destination).expect("create destination");
+        std::fs::write(destination.join("notes.txt"), "old").expect("write existing");
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::new(root.path().to_path_buf(), window, cx));
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_resize(size(px(960.0), px(640.0)));
+        let handle = cx.update(|window, _| window.window_handle());
+        cx.cx.simulate_window_decorations_change(
+            handle,
+            gpui_kit::Decorations::Client {
+                tiling: gpui_kit::Tiling::default(),
+            },
+        );
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.enqueue(
+                TransferRequest {
+                    id: 0,
+                    kind: TransferKind::Copy,
+                    sources: vec![source],
+                    destination: Some(destination),
+                },
+                cx,
+            )
+        });
+        let queue = cx.update(|_, cx| workspace.read(cx).file_operations().clone());
+        cx.condition(&queue, |queue, _| queue.conflict().is_some())
+            .await;
+        cx.run_until_parked();
+
+        // The tab strip's controls, then the inspector dock's.
+        for docked in [false, true] {
+            if docked {
+                cx.dispatch_action(ShowInspector);
+                cx.run_until_parked();
+            }
+            let close = cx.debug_bounds("window-close").expect("close control");
+            cx.simulate_click(close.center(), Modifiers::none());
+            cx.run_until_parked();
+            assert!(
+                !cx.cx.update(|cx| cx.windows().is_empty()),
+                "docked: {docked}"
+            );
+        }
+        assert!(cx.debug_bounds("file-ops-bar").is_some());
+
+        let skip = cx.debug_bounds("file-ops-skip").expect("skip");
+        cx.simulate_click(skip.center(), Modifiers::none());
+        cx.condition(&queue, |queue, _| !queue.is_busy()).await;
+        let close = cx.debug_bounds("window-close").expect("close control");
+        cx.simulate_click(close.center(), Modifiers::none());
+        assert!(cx.cx.update(|cx| cx.windows().is_empty()));
     }
 
     #[gpui_kit::test]
