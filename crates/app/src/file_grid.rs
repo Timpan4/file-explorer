@@ -159,16 +159,14 @@ pub(crate) fn body(
             let visible = range.len() * layout.cols;
             let pictures: Vec<Thumbnail> = thumbnails.update(cx, |thumbnails, cx| {
                 thumbnails.enter(&dir, max_edge, visible);
-                let pictures = tiles
+                tiles
                     .iter()
                     .map(|(_, _, key)| match key {
                         Some(key) if decode => thumbnails.request(key.clone(), cx),
                         Some(key) => thumbnails.cached(key).unwrap_or(Thumbnail::Pending),
                         None => Thumbnail::Unavailable,
                     })
-                    .collect();
-                thumbnails.trim(cx);
-                pictures
+                    .collect()
             });
             let mut tiles = tiles.into_iter().zip(pictures).peekable();
             range

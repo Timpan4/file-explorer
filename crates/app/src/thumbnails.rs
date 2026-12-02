@@ -101,9 +101,9 @@ impl Thumbnails {
     }
 
     /// Evicts the least recently used results beyond what the visible tiles need.
-    /// The grid calls it after touching the keys of its current frame, so a smaller
-    /// viewport than before gives back what it no longer shows.
-    pub(crate) fn trim(&mut self, cx: &mut App) {
+    /// Not called while the grid renders: `uniform_list` also renders a single row
+    /// to measure it, which would report far fewer visible tiles than are shown.
+    fn trim(&mut self, cx: &mut App) {
         while self.entries.len() > CAPACITY.max(self.visible) {
             if let Some((_, Some(image))) = self.entries.pop_front() {
                 release_image(image, cx);
@@ -225,11 +225,12 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn the_cache_shrinks_when_fewer_tiles_show(cx: &mut TestAppContext) {
+    fn closing_the_grid_shrinks_the_cache_to_capacity(cx: &mut TestAppContext) {
         let thumbnails = cx.new(Thumbnails::new);
         let wide = CAPACITY + 40;
         cx.update(|cx| {
             thumbnails.update(cx, |thumbnails, cx| {
+                // A viewport with more tiles than the capacity keeps them all.
                 thumbnails.enter(Path::new("/pictures"), 64, wide);
                 thumbnails
                     .entries
@@ -237,17 +238,10 @@ mod tests {
                 thumbnails.trim(cx);
                 assert_eq!(thumbnails.entries.len(), wide);
 
-                // A smaller viewport: the visible keys are touched, then trimmed.
-                thumbnails.enter(Path::new("/pictures"), 64, 10);
-                for index in wide - 10..wide {
-                    thumbnails.cached(&key(index));
-                }
-                thumbnails.trim(cx);
-                assert_eq!(thumbnails.entries.len(), CAPACITY);
-                assert!(thumbnails.cached(&key(wide - 1)).is_some());
-
                 thumbnails.cancel(cx);
                 assert_eq!(thumbnails.entries.len(), CAPACITY);
+                assert!(thumbnails.cached(&key(wide - 1)).is_some());
+                assert!(thumbnails.cached(&key(0)).is_none());
             })
         });
     }
