@@ -1,0 +1,159 @@
+use super::LoadOutcome;
+use crate::FsError;
+use crate::transfer::publish::rename_noreplace;
+use serde::{Deserialize, Serialize, de, de::DeserializeOwned};
+use std::fs::{self, File, OpenOptions};
+use std::hash::{BuildHasher, RandomState};
+use std::io::{self, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const SCHEMA_VERSION: u32 = 1;
+
+#[derive(Deserialize, Serialize)]
+struct Versioned<T> {
+    #[serde(deserialize_with = "check_version")]
+    schema_version: u32,
+    #[serde(flatten)]
+    data: T,
+}
+
+fn check_version<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    let version = u32::deserialize(deserializer)?;
+    if version != SCHEMA_VERSION {
+        return Err(de::Error::custom(format_args!(
+            "unsupported schema_version {version}"
+        )));
+    }
+    Ok(version)
+}
+
+fn read_state<D: DeserializeOwned, T>(
+    path: &Path,
+    decode: fn(D) -> io::Result<(T, usize)>,
+) -> io::Result<Option<(T, usize)>> {
+    let bytes = match path.symlink_metadata() {
+        Ok(metadata) if metadata.is_file() => fs::read(path)?,
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected a regular file",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let stored: Versioned<D> = serde_json::from_slice(&bytes)?;
+    decode(stored.data).map(Some)
+}
+
+pub(super) fn load<D: DeserializeOwned, T: Default>(
+    path: &Path,
+    decode: fn(D) -> io::Result<(T, usize)>,
+) -> LoadOutcome<T> {
+    match read_state(path, decode) {
+        Ok(Some((value, dropped))) => LoadOutcome {
+            value,
+            warning: (dropped > 0).then(|| {
+                format!(
+                    "Some paths in {} could not be restored ({dropped} invalid entries)",
+                    path.display(),
+                )
+            }),
+        },
+        Ok(None) => LoadOutcome {
+            value: T::default(),
+            warning: None,
+        },
+        Err(error) => LoadOutcome {
+            value: T::default(),
+            warning: Some(format!("Could not load {}: {error}", path.display())),
+        },
+    }
+}
+
+pub(super) fn save<D: DeserializeOwned + Serialize, T>(
+    path: &Path,
+    data: D,
+    decode: fn(D) -> io::Result<(T, usize)>,
+) -> io::Result<()> {
+    let json = serde_json::to_vec_pretty(&Versioned {
+        schema_version: SCHEMA_VERSION,
+        data,
+    })?;
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing store directory"))?;
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    fs::create_dir_all(dir)?;
+    let parent = File::open(dir)?;
+    let (temporary, mut file) = open_temporary(dir)?;
+    let publish = (|| {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(&json)?;
+        file.sync_all()?;
+        if read_state(path, decode).is_err() {
+            preserve_corrupt(path)?;
+            parent.sync_all()?;
+        }
+        fs::rename(&temporary, path)
+    })();
+    if publish.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    publish?;
+    parent.sync_all()
+}
+
+fn open_temporary(dir: &Path) -> io::Result<(PathBuf, File)> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
+    loop {
+        let nonce = RandomState::new().hash_one(());
+        let path = dir.join(format!(
+            ".file-explorer-state-{}-{nonce:x}",
+            std::process::id()
+        ));
+        match options.open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn preserve_corrupt(path: &Path) -> io::Result<()> {
+    let metadata = path.symlink_metadata()?;
+    if !(metadata.is_file() || metadata.is_symlink()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a regular file",
+        ));
+    }
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_secs();
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".corrupt-{seconds}"));
+    let backup = PathBuf::from(name);
+    rename_noreplace(path, &backup).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("could not preserve it as {}: {error}", backup.display()),
+        )
+    })
+}
+
+pub(super) fn save_error(path: &Path, error: io::Error) -> FsError {
+    io::Error::new(
+        error.kind(),
+        format!("Could not save {}: {error}", path.display()),
+    )
+    .into()
+}
