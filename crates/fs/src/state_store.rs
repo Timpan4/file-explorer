@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize, de, de::DeserializeOwned};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, RandomState};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -73,7 +73,7 @@ pub fn save_bookmarks(locations: &Locations, bookmarks: &[Bookmark]) -> Result<(
             .iter()
             .map(|bookmark| {
                 Ok(StoredBookmark {
-                    path: StoredPath::encode(&bookmark.path)?,
+                    path: Some(StoredPath::encode(&bookmark.path)?),
                 })
             })
             .collect::<io::Result<_>>()?;
@@ -186,7 +186,17 @@ struct StoredBookmarks {
 
 #[derive(Deserialize, Serialize)]
 struct StoredBookmark {
-    path: StoredPath,
+    #[serde(default, deserialize_with = "lenient_path")]
+    path: Option<StoredPath>,
+}
+
+/// Reads a path container that may be missing, null or the wrong shape as `None`,
+/// so only the entry holding it is dropped.
+fn lenient_path<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<StoredPath>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 fn decode_bookmarks(stored: StoredBookmarks) -> io::Result<(Vec<Bookmark>, usize)> {
@@ -195,7 +205,7 @@ fn decode_bookmarks(stored: StoredBookmarks) -> io::Result<(Vec<Bookmark>, usize
         .bookmarks
         .into_iter()
         .filter_map(|bookmark| {
-            let path = bookmark.path.decode()?;
+            let path = bookmark.path?.decode()?;
             let label = path
                 .file_name()
                 .unwrap_or(path.as_os_str())
@@ -225,7 +235,8 @@ struct StoredPanel {
 
 #[derive(Deserialize, Serialize)]
 struct StoredTab {
-    dir: StoredPath,
+    #[serde(default, deserialize_with = "lenient_path")]
+    dir: Option<StoredPath>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -248,7 +259,7 @@ impl StoredSession {
                     .iter()
                     .map(|tab| {
                         Ok(StoredTab {
-                            dir: StoredPath::encode(&tab.dir)?,
+                            dir: Some(StoredPath::encode(&tab.dir)?),
                         })
                     })
                     .collect::<io::Result<_>>()?;
@@ -281,7 +292,9 @@ fn decode_session(stored: StoredSession) -> io::Result<(Option<SessionSnapshot>,
     let (panels, active_panel) = retain_selection(stored.panels, stored.active_panel, |panel| {
         let count = panel.tabs.len();
         let (tabs, active_tab) = retain_selection(panel.tabs, panel.active_tab, |tab| {
-            tab.dir.decode().map(|dir| TabSnapshot { dir })
+            tab.dir
+                .and_then(StoredPath::decode)
+                .map(|dir| TabSnapshot { dir })
         });
         dropped += count - tabs.len();
         let view_mode = match panel.view_mode {
@@ -337,19 +350,32 @@ fn read_state<D: DeserializeOwned, T>(
     path: &Path,
     decode: fn(D) -> io::Result<(T, usize)>,
 ) -> io::Result<Option<(T, usize)>> {
-    let bytes = match path.symlink_metadata() {
-        Ok(metadata) if metadata.is_file() => fs::read(path)?,
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "expected a regular file",
-            ));
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+    let Some(mut file) = open_store(path)? else {
+        return Ok(None);
     };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
     let stored: Versioned<D> = serde_json::from_slice(&bytes)?;
     decode(stored.data).map(Some)
+}
+
+/// Opens the store without following a symlink or blocking on a FIFO, and checks
+/// the open descriptor, so a swap after any earlier check cannot redirect the read.
+fn open_store(path: &Path) -> io::Result<Option<File>> {
+    use rustix::fs::{Mode, OFlags};
+    use rustix::io::Errno;
+    let not_regular = || io::Error::new(io::ErrorKind::InvalidData, "expected a regular file");
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = match rustix::fs::open(path, flags, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(Errno::NOENT) => return Ok(None),
+        Err(Errno::LOOP) => return Err(not_regular()),
+        Err(error) => return Err(error.into()),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(not_regular());
+    }
+    Ok(Some(file))
 }
 
 fn load<D: DeserializeOwned, T: Default>(
@@ -594,6 +620,48 @@ mod tests {
     }
 
     #[test]
+    fn malformed_path_containers_drop_only_their_entries() {
+        let root = tempdir().unwrap();
+        let locations = locations(root.path());
+        fs::create_dir(&locations.config_dir).unwrap();
+        let stored = json!({ "schema_version": 1, "bookmarks": [
+            {"path": null},
+            {},
+            {"path": "2f61"},
+            {"path": {"bytes": "2f61"}},
+        ]});
+        fs::write(
+            locations.config_dir.join(BOOKMARKS_FILE),
+            serde_json::to_vec(&stored).unwrap(),
+        )
+        .unwrap();
+        let loaded = load_bookmarks(&locations);
+        assert_eq!(loaded.value, [bookmark("/a", "a")]);
+        assert!(loaded.warning.unwrap().contains("3 invalid entries"));
+
+        let snapshot = session("/selected".into());
+        save_session(&locations, &snapshot).unwrap();
+        let path = locations.state_dir.join(SESSION_FILE);
+        let mut stored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        stored["panels"][0]["tabs"][0]["dir"] = Value::Null;
+        stored["panels"][1]["tabs"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("dir");
+        fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
+        let loaded = load_session(&locations);
+        assert!(loaded.warning.unwrap().contains("2 invalid entries"));
+        let restored = loaded.value.unwrap();
+        assert_eq!(restored.panels.len(), 1);
+        assert_eq!(
+            restored.panels[0].tabs,
+            [TabSnapshot {
+                dir: "/selected".into()
+            }]
+        );
+    }
+
+    #[test]
     fn malformed_tab_paths_drop_empty_panels_and_remap_active_indices() {
         let root = tempdir().unwrap();
         let locations = locations(root.path());
@@ -694,6 +762,26 @@ mod tests {
                 assert_eq!(load_session(&locations).value, Some(snapshot.clone()));
             }
         }
+    }
+
+    #[test]
+    fn special_or_linked_stores_are_refused_without_blocking() {
+        use rustix::fs::{CWD, FileType, Mode, mknodat};
+        let root = tempdir().unwrap();
+        let locations = locations(root.path());
+        fs::create_dir(&locations.config_dir).unwrap();
+        let path = locations.config_dir.join(BOOKMARKS_FILE);
+        // No writer exists, so a blocking open would hang this test.
+        mknodat(CWD, &path, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).unwrap();
+        let warning = load_bookmarks(&locations).warning.unwrap();
+        assert!(warning.contains("expected a regular file"), "{warning}");
+
+        fs::remove_file(&path).unwrap();
+        let real = root.path().join("real.json");
+        fs::write(&real, br#"{"schema_version": 1, "bookmarks": []}"#).unwrap();
+        std::os::unix::fs::symlink(&real, &path).unwrap();
+        let warning = load_bookmarks(&locations).warning.unwrap();
+        assert!(warning.contains("expected a regular file"), "{warning}");
     }
 
     #[test]

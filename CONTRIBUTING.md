@@ -31,7 +31,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Pull requests and pushes to `main` run `.github/workflows/ci.yml`. The Ubuntu job runs the three checks above. The Windows job runs `cargo test -p file-explorer-core -p file-explorer-fs`, because the GPUI app is Linux-first.
+Pull requests and pushes to `main` run `.github/workflows/ci.yml`. The Ubuntu job runs the three checks above, with `--locked` on Clippy and the tests. The Windows job runs `cargo test -p file-explorer-core -p file-explorer-fs --locked`, because the GPUI app is Linux-first.
 
 ## Rules
 

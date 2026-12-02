@@ -6,12 +6,14 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 const NEW_FOLDER_NAME: &str = "New folder";
+/// How many numbered names "New folder" and "New file" try before giving up.
+pub(crate) const MAX_NAME_ATTEMPTS: u32 = 10_000;
 
 /// Creates "New folder", or "New folder 2", "New folder 3", ... when taken.
 /// Returns the created name. `create_dir` fails atomically on an existing name, so a
 /// concurrent creator just pushes us to the next number.
 pub fn create_folder(parent: &Path) -> Result<String, FsError> {
-    for attempt in 1.. {
+    for attempt in 1..=MAX_NAME_ATTEMPTS {
         let name = if attempt == 1 {
             NEW_FOLDER_NAME.to_string()
         } else {
@@ -23,13 +25,21 @@ pub fn create_folder(parent: &Path) -> Result<String, FsError> {
             Err(error) => return Err(error.into()),
         }
     }
-    unreachable!("the attempt counter is unbounded")
+    Err(FsError::AlreadyExists(format!(
+        "{NEW_FOLDER_NAME} {MAX_NAME_ATTEMPTS}"
+    )))
 }
 
 /// Renames `old_name`, the raw name on disk, to `new_name` inside `dir`. Refuses names
 /// that would move the entry elsewhere and never overwrites an existing entry.
 pub fn rename(dir: &Path, old_name: impl AsRef<OsStr>, new_name: &str) -> Result<PathBuf, FsError> {
     let old_name = old_name.as_ref();
+    // A single raw name; `file_name` rejects `..`, `/a`, `a/` and `x/a` alike.
+    if Path::new(old_name).file_name() != Some(old_name) {
+        return Err(FsError::InvalidName(
+            "source must be a name inside the folder",
+        ));
+    }
     let new_name = validate_name(new_name)?;
     let target = dir.join(new_name);
     if old_name == new_name {
@@ -100,6 +110,22 @@ mod tests {
             Err(FsError::AlreadyExists(_))
         ));
         assert_eq!(fs::read(dir.path().join("b")).unwrap(), b"b");
+
+        for source in ["../a", "/a", "a/", ".", "..", "", "x/a"] {
+            assert!(
+                matches!(
+                    rename(dir.path(), source, "moved"),
+                    Err(FsError::InvalidName(_))
+                ),
+                "{source:?} must be rejected"
+            );
+        }
+        let raw = <OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"caf\xe9");
+        fs::write(dir.path().join(raw), b"raw").unwrap();
+        assert_eq!(
+            rename(dir.path(), raw, "raw").unwrap(),
+            dir.path().join("raw")
+        );
 
         let target = rename(dir.path(), "a", " c ").unwrap();
         assert_eq!(target, dir.path().join("c"));

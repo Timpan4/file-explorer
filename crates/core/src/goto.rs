@@ -18,20 +18,27 @@ pub struct PathQuery {
 /// caller can treat it as a search instead. `~` alone means the home folder.
 pub fn parse_path_query(typed: &str, home: &Path) -> Option<PathQuery> {
     let typed = typed.trim();
-    let expanded = if typed == "~" {
-        format!("{}/", home.display())
+    // `~` paths join onto `home` as a `Path`, so a non-UTF-8 home stays exact.
+    let (base, rest) = if typed == "~" {
+        (home, "")
     } else if let Some(rest) = typed.strip_prefix("~/") {
-        format!("{}/{rest}", home.display())
+        (home, rest)
     } else if typed.starts_with('/') {
-        typed.to_string()
+        (Path::new("/"), typed)
     } else {
         return None;
     };
-    let split = expanded.rfind('/')?;
+    let (folder, partial) = match rest.rfind('/') {
+        Some(split) => (&rest[..=split], &rest[split + 1..]),
+        None => ("", rest),
+    };
     Some(PathQuery {
         // Collecting components drops the trailing separator for display.
-        parent: Path::new(&expanded[..=split]).components().collect(),
-        partial: expanded[split + 1..].to_string(),
+        parent: base
+            .join(folder.trim_start_matches('/'))
+            .components()
+            .collect(),
+        partial: partial.to_string(),
     })
 }
 
@@ -124,6 +131,33 @@ mod tests {
         );
         assert_eq!(parse_path_query("~", &home()), query("/home/me/", ""));
         assert_eq!(parse_path_query("  /tmp ", &home()), query("/", "tmp"));
+        assert_eq!(
+            parse_path_query("~//etc", &home()),
+            query("/home/me/", "etc")
+        );
+        assert_eq!(parse_path_query("//usr/li", &home()), query("/usr/", "li"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_home_is_joined_exactly() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let home = Path::new(OsStr::from_bytes(b"/home/m\xe9"));
+        assert_eq!(
+            parse_path_query("~/dev/ru", home),
+            Some(PathQuery {
+                parent: home.join("dev"),
+                partial: "ru".into(),
+            })
+        );
+        assert_eq!(
+            parse_path_query("~", home),
+            Some(PathQuery {
+                parent: home.to_path_buf(),
+                partial: String::new(),
+            })
+        );
     }
 
     #[test]

@@ -133,14 +133,18 @@ pub(super) mod linux {
             Ok(true)
         }
 
+        /// Renames `source` into the first free name. `still_source` runs before every
+        /// attempt, including after a conflict prompt returns.
         pub(crate) fn claim(
             &mut self,
             source: &Path,
             cancel: &CancelFlag,
             prompt: &mut impl FnMut(&Path) -> ConflictChoice,
+            mut still_source: impl FnMut() -> io::Result<()>,
         ) -> Result<Option<PathBuf>, FsError> {
             loop {
                 check_cancel(cancel)?;
+                still_source()?;
                 let result = rename_to(source, &self.directory.dir, &self.name);
                 match result {
                     Ok(()) => return Ok(Some(self.path())),

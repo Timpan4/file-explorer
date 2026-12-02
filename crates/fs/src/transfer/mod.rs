@@ -161,7 +161,18 @@ mod linux {
         let mut target = Target::new(&destination, name, metadata.is_dir());
         let cross_device = kind == TransferKind::Move;
         if cross_device {
-            match target.claim(&anchored, cancel, conflict) {
+            // The parent fd pins the folder, not the entry: a prompt can wait while
+            // another process replaces `name`. The check narrows that window; no
+            // syscall closes it between the check and the rename.
+            let selected = identity(&metadata);
+            let still_source = || match anchored.symlink_metadata() {
+                Ok(current) if identity(&current) == selected => Ok(()),
+                Ok(_) => Err(io::Error::other(
+                    "source changed while waiting; it was not moved",
+                )),
+                Err(error) => Err(error),
+            };
+            match target.claim(&anchored, cancel, conflict, still_source) {
                 Err(FsError::Io(error)) if error.kind() == io::ErrorKind::CrossesDevices => {}
                 result => {
                     return result
@@ -193,7 +204,7 @@ mod linux {
             staging.sync().map_err(|error| at_target(&target, error))?;
         }
         let Some(dest) = target
-            .claim(&staged, cancel, conflict)
+            .claim(&staged, cancel, conflict, || Ok(()))
             .map_err(|error| at_target(&target, error))?
         else {
             return Ok(ItemOutcome::Skipped);
@@ -669,6 +680,34 @@ mod tests {
         );
         assert_eq!(dest.metadata().unwrap().ino(), before.ino());
         assert!(!source.exists());
+    }
+
+    #[test]
+    fn same_mount_move_refuses_a_source_replaced_during_the_prompt() {
+        let from = tempfile::tempdir().unwrap();
+        let to = tempfile::tempdir().unwrap();
+        let source = from.path().join("a");
+        fs::write(&source, "original").unwrap();
+        fs::write(to.path().join("a"), "existing").unwrap();
+        let reports = execute_transfer(
+            &request(TransferKind::Move, vec![source.clone()], Some(to.path())),
+            &CancelFlag::default(),
+            |_| {},
+            |_, _| {
+                // Create first, then swap in, so the new file cannot reuse the inode.
+                let replacement = from.path().join("a.new");
+                fs::write(&replacement, "replacement").unwrap();
+                fs::rename(&replacement, &source).unwrap();
+                ConflictChoice::KeepBoth
+            },
+        );
+        assert!(
+            matches!(&reports[0].outcome, ItemOutcome::Failed { message } if message.contains("source changed")),
+            "{:?}",
+            reports[0].outcome
+        );
+        assert_eq!(fs::read(&source).unwrap(), b"replacement");
+        assert_only_entries(to.path(), &["a"]);
     }
 
     #[test]

@@ -10,16 +10,14 @@ pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i64> {
     let query: Vec<char> = query
         .chars()
         .filter(|c| !c.is_whitespace())
-        .flat_map(char::to_lowercase)
+        .map(fold)
         .collect();
     if query.is_empty() {
         return Some(0);
     }
     let original: Vec<char> = candidate.chars().collect();
-    let lower: Vec<char> = original
-        .iter()
-        .map(|c| c.to_lowercase().next().unwrap_or(*c))
-        .collect();
+    // Folding one char to one char keeps `lower[j]` aligned with `original[j]`.
+    let lower: Vec<char> = original.iter().copied().map(fold).collect();
     if lower.len() < query.len() {
         return None;
     }
@@ -83,6 +81,12 @@ const GAP: i64 = 1;
 const LEADING_GAP: i64 = 1;
 const TRAILING: i64 = 1;
 
+/// Both sides fold the same way, so a char whose lowercase form expands (`İ`)
+/// still matches itself.
+fn fold(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
+}
+
 fn position_bonus(chars: &[char], j: usize) -> i64 {
     let Some(previous) = j.checked_sub(1).map(|k| chars[k]) else {
         return START;
@@ -107,6 +111,13 @@ mod tests {
         assert!(fuzzy_score("NEW", "new tab").is_some());
         assert!(fuzzy_score("xyz", "new tab").is_none());
         assert!(fuzzy_score("tabs", "tab").is_none());
+    }
+
+    #[test]
+    fn expanding_lowercase_matches_itself() {
+        assert!(fuzzy_score("İ", "İ").is_some());
+        assert!(fuzzy_score("İst", "İstanbul").is_some());
+        assert!(fuzzy_score("ist", "İstanbul").is_some());
     }
 
     #[test]
