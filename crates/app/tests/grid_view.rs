@@ -129,7 +129,7 @@ fn arrows_move_across_rows_and_clamp_into_the_last_row(cx: &mut TestAppContext) 
     for _ in 0..column {
         cx.simulate_keystrokes("right");
     }
-    while cursor(cx, &workspace).0 < Some(last_row_start - cols) {
+    for _ in 0..last_row_start / cols - 1 {
         cx.simulate_keystrokes("down");
     }
     assert_eq!(
