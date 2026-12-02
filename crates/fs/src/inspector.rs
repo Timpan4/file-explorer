@@ -254,7 +254,7 @@ fn preview_file(
                 size: buffer.len() as u64,
             });
         }
-        return Ok(decode_image(buffer, format, limits.max_image_pixels));
+        return decode_image(buffer, format, limits.max_image_pixels, cancel);
     }
 
     let text_cap = limits.max_text_bytes.saturating_add(1);
@@ -338,9 +338,20 @@ fn image_format(prefix: &[u8]) -> Option<image::ImageFormat> {
     .then_some(format)
 }
 
-fn decode_image(bytes: Vec<u8>, format: image::ImageFormat, max_pixels: u64) -> PreviewContent {
+/// Checks `cancel` between stages; the decode call itself cannot be interrupted.
+fn decode_image(
+    bytes: Vec<u8>,
+    format: image::ImageFormat,
+    max_pixels: u64,
+    cancel: &CancelFlag,
+) -> Result<PreviewContent, FsError> {
     use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
-    let failure = || PreviewContent::Error(format!("could not decode {format:?} image"));
+    let failure = || {
+        Ok(PreviewContent::Error(format!(
+            "could not decode {format:?} image"
+        )))
+    };
+    check(cancel)?;
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     // max_alloc is non-strict in `image`; the dimension check below is the real bound.
     reader.limits(Limits::default());
@@ -349,28 +360,31 @@ fn decode_image(bytes: Vec<u8>, format: image::ImageFormat, max_pixels: u64) -> 
     };
     let (width, height) = decoder.dimensions();
     if u64::from(width) * u64::from(height) > max_pixels {
-        return PreviewContent::Unsupported(format!(
+        return Ok(PreviewContent::Unsupported(format!(
             "image is {width}x{height}, over the {max_pixels} pixel limit"
-        ));
+        )));
     }
     let orientation = decoder.orientation().ok();
+    check(cancel)?;
     let Ok(mut image) = DynamicImage::from_decoder(decoder) else {
         return failure();
     };
+    check(cancel)?;
     if let Some(orientation) = orientation {
         image.apply_orientation(orientation);
     }
+    check(cancel)?;
     let rgba = image.into_rgba8();
     let (width, height) = rgba.dimensions();
     let mut bgra_pixels = rgba.into_raw();
     for pixel in bgra_pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
-    PreviewContent::Image {
+    Ok(PreviewContent::Image {
         width,
         height,
         bgra_pixels,
-    }
+    })
 }
 
 fn check(cancel: &CancelFlag) -> Result<(), FsError> {
@@ -646,6 +660,17 @@ mod tests {
             run(&path, &LIMITS).preview,
             PreviewContent::Error("could not decode Png image".into())
         );
+    }
+
+    #[test]
+    fn cancel_before_decoding_skips_the_decode() {
+        let result = decode_image(
+            png_bytes(2, 1),
+            image::ImageFormat::Png,
+            1024,
+            &AtomicBool::new(true),
+        );
+        assert!(matches!(result, Err(FsError::Cancelled)));
     }
 
     #[test]
