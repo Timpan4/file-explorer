@@ -11,7 +11,7 @@ use context_menu::ContextMenu;
 use file_explorer_core::{GridDensity, TransferRequest, ViewMode};
 use gpui_kit::component::input::InputState;
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
+    AppContext as _, Context, Corners, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
     IntoElement, ParentElement as _, Pixels, Rems, Render, SharedString, Styled as _, Subscription,
     Window, div,
 };
@@ -50,6 +50,16 @@ struct Tab {
     _subscription: Subscription,
 }
 
+/// Where a panel meets the window frame. The workspace sets it as it lays the
+/// panels out.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct FrameEdge {
+    /// The tab strip ends in the window controls.
+    pub window_controls: bool,
+    /// The panel's corners that are window corners; its fills round them.
+    pub corners: Corners<Pixels>,
+}
+
 pub struct Panel {
     tabs: Vec<Tab>,
     active: usize,
@@ -67,6 +77,7 @@ pub struct Panel {
     density: GridDensity,
     grid: GridState,
     thumbnails: Entity<Thumbnails>,
+    frame: FrameEdge,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -121,6 +132,7 @@ impl Panel {
             density: GridDensity::default(),
             grid: GridState::default(),
             thumbnails,
+            frame: FrameEdge::default(),
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         }
@@ -128,6 +140,13 @@ impl Panel {
 
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus
+    }
+
+    pub(crate) fn set_frame_edge(&mut self, frame: FrameEdge, cx: &mut Context<Self>) {
+        if self.frame != frame {
+            self.frame = frame;
+            cx.notify();
+        }
     }
 
     pub fn active_pane(&self) -> &Entity<Pane> {
@@ -311,13 +330,15 @@ impl Render for Panel {
             .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.zoom(None, cx)))
             .child(self.render_tabs(window, cx))
             .child(
-                // The content well. The tab strip above it sits on the window
-                // sheet, and the active tab is part of the well.
+                // The content well. The tab strip above it paints the window
+                // sheet around the active tab, which is part of the well.
                 div()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_h_0()
+                    .rounded_bl(self.frame.corners.bottom_left)
+                    .rounded_br(self.frame.corners.bottom_right)
                     .bg(Glass::of(cx).content)
                     .child(self.render_toolbar(cx))
                     .child(self.render_list(cx))

@@ -6,14 +6,15 @@ use crate::actions::{CloseOtherTabs, CloseTab, DuplicateTab, ToggleTabLock};
 use crate::glass::Glass;
 use crate::motion::{self, Speed};
 use crate::pane::Pane;
+use crate::workspace::titlebar::{DragRegion, WindowControls};
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
-    AppContext as _, ClickEvent, Context, EntityId, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Pixels, StatefulInteractiveElement as _, Styled as _,
-    WeakEntity, Window, div, prelude::FluentBuilder as _, px,
+    AppContext as _, ClickEvent, Context, Div, EntityId, Hsla, InteractiveElement as _,
+    IntoElement, MouseButton, ParentElement as _, Pixels, StatefulInteractiveElement as _,
+    Styled as _, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 use std::path::PathBuf;
 
@@ -25,6 +26,8 @@ const TAB_MIN_WIDTH: Pixels = px(112.0);
 const TAB_MAX_WIDTH: Pixels = px(200.0);
 const TAB_RADIUS: Pixels = px(6.0);
 const TAB_GAP: Pixels = px(2.0);
+/// Sheet before the first tab and after the `+` button.
+const TAB_INSET: Pixels = px(6.0);
 const NEW_TAB_BUTTON: Pixels = px(22.0);
 
 /// What the tab context menu does to the tab it was opened on.
@@ -248,21 +251,38 @@ impl Panel {
                 )
             })
             .collect();
-        div()
-            .id("tabs")
+        // The strip paints the window sheet itself, everywhere but under the
+        // active tab: the tab's content fill alone matches the toolbar below it,
+        // where a sheet underneath would darken it over a translucent backdrop.
+        let sheet = |width: Pixels| div().flex_none().w(width).h_full().bg(glass.sheet);
+        let new_tab = div()
+            .id("new-tab")
             .flex()
             .flex_none()
-            // Tabs stand on the strip's bottom edge, so the active one runs into
-            // the toolbar below it.
-            .items_end()
-            .h(px(BAR_HEIGHT))
-            .px_1p5()
-            .gap(TAB_GAP)
-            .text_size(CHROME_TEXT)
+            .items_center()
+            .justify_center()
+            .size(NEW_TAB_BUTTON)
+            .mb((TAB_HEIGHT - NEW_TAB_BUTTON) / 2.0)
+            .rounded(px(5.0))
+            .cursor_pointer()
+            .text_color(theme.muted_foreground)
+            .hover(|style| style.bg(glass.hover).text_color(theme.foreground))
+            .child(Icon::new(IconName::Plus).small())
+            .on_click(cx.listener(|this, _, window, cx| {
+                let dir = this.active_pane().read(cx).dir().to_path_buf();
+                this.open_tab(dir, window, cx);
+            }));
+        let frame = self.frame;
+        let tabs = div()
+            .id("tabs")
+            .flex()
+            .min_w_0()
+            .h_full()
             .overflow_x_scroll()
+            .child(sheet(TAB_INSET))
             .children(
                 tabs.into_iter()
-                    .map(|(index, id, title, locked, others_closable)| {
+                    .flat_map(|(index, id, title, locked, others_closable)| {
                         let active = index == self.active;
                         let lit = lit[index];
                         let trailing = if locked {
@@ -298,16 +318,15 @@ impl Panel {
                             closable: !locked && !sole,
                             others_closable,
                         };
-                        div()
+                        let tab = div()
                             .id(("tab", id))
                             .debug_selector(move || format!("tab-{index}"))
                             .flex()
-                            .flex_none()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
                             .items_center()
                             .gap_1p5()
-                            .h(TAB_HEIGHT)
-                            .min_w(TAB_MIN_WIDTH)
-                            .max_w(TAB_MAX_WIDTH)
                             .pl_2p5()
                             .pr_1()
                             .rounded_t(TAB_RADIUS)
@@ -347,30 +366,103 @@ impl Panel {
                                     }
                                 },
                             ))
-                            .context_menu(move |popup, _, _| menu.build(popup))
+                            .context_menu(move |popup, _, _| menu.build(popup));
+                        // Tabs stand on the strip's bottom edge, so the active one
+                        // runs into the toolbar below it. The sheet fades out from
+                        // under a tab as it lights, and into the corners its
+                        // rounded top leaves bare.
+                        let body = div()
+                            .relative()
+                            .flex()
+                            .flex_none()
+                            .h(TAB_HEIGHT)
+                            .min_w(TAB_MIN_WIDTH)
+                            .max_w(TAB_MAX_WIDTH)
+                            .bg(glass.sheet.opacity(1.0 - lit))
+                            .when(lit > 0.0, |el| {
+                                el.children(corner_notches(glass.sheet.opacity(lit)))
+                            })
+                            .child(tab);
+                        let cell = div()
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .h_full()
+                            .child(div().h(px(BAR_HEIGHT) - TAB_HEIGHT).bg(glass.sheet))
+                            .child(body);
+                        (index > 0)
+                            .then(|| sheet(TAB_GAP).into_any_element())
+                            .into_iter()
+                            .chain(std::iter::once(cell.into_any_element()))
                     }),
             )
             .child(
                 div()
-                    .id("new-tab")
                     .flex()
                     .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .size(NEW_TAB_BUTTON)
-                    .mb((TAB_HEIGHT - NEW_TAB_BUTTON) / 2.0)
-                    .rounded(px(5.0))
-                    .cursor_pointer()
-                    .text_color(theme.muted_foreground)
-                    .hover(|style| style.bg(glass.hover).text_color(theme.foreground))
-                    .child(Icon::new(IconName::Plus).small())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let dir = this.active_pane().read(cx).dir().to_path_buf();
-                        this.open_tab(dir, window, cx);
-                    })),
+                    .items_end()
+                    .h_full()
+                    .pl(TAB_GAP)
+                    .pr(TAB_INSET)
+                    .bg(glass.sheet)
+                    .child(new_tab),
+            );
+        div()
+            .flex()
+            .flex_none()
+            .h(px(BAR_HEIGHT))
+            .text_size(CHROME_TEXT)
+            .child(tabs)
+            .child(
+                // The strip's spare width. Tabs that overflow scroll instead of
+                // taking it, or the window controls' place.
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .when(!frame.window_controls, |el| {
+                        el.rounded_tr(frame.corners.top_right)
+                    })
+                    .bg(glass.sheet)
+                    .child(DragRegion::new("tab-strip-drag")),
             )
+            .when(frame.window_controls, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .h_full()
+                        .rounded_tr(frame.corners.top_right)
+                        .bg(glass.sheet)
+                        .child(WindowControls),
+                )
+            })
     }
+}
 
+/// The two corners above a tab's rounded top, outside its fill: each a ring
+/// around the corner's arc, clipped to the corner square. The ring reaches half
+/// a pixel under the tab's antialiased edge, which it would otherwise meet
+/// edge to edge, letting the backdrop through along the arc.
+fn corner_notches(fill: Hsla) -> [Div; 2] {
+    let notch = || div().absolute().top_0().size(TAB_RADIUS).overflow_hidden();
+    let ring = || {
+        div()
+            .absolute()
+            .top(-TAB_RADIUS)
+            .size(TAB_RADIUS * 4.0)
+            .rounded(TAB_RADIUS * 2.0)
+            .border(TAB_RADIUS + px(0.5))
+            .border_color(fill)
+    };
+    [
+        notch().left_0().child(ring().left(-TAB_RADIUS)),
+        notch().right_0().child(ring().left(TAB_RADIUS * -2.0)),
+    ]
+}
+
+impl Panel {
     pub(crate) fn restore_tabs(
         &mut self,
         dirs: impl IntoIterator<Item = PathBuf>,

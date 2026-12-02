@@ -4,10 +4,15 @@ use file_explorer::Workspace;
 use file_explorer::glass::{self, Backdrop, Glass};
 use file_explorer::pane::LiveRefresh;
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
-use gpui_kit::{Bounds, Modifiers, Pixels, TestAppContext, VisualTestContext, px, size};
+use gpui_kit::{
+    Bounds, Decorations, Modifiers, MouseButton, Pixels, TestAppContext, Tiling, VisualTestContext,
+    px, size,
+};
 use std::time::Duration;
 
 const MODES: [ThemeMode; 2] = [ThemeMode::Light, ThemeMode::Dark];
+/// The panel's `BAR_HEIGHT`: the tab strips, and so the title bar row.
+const BAR_HEIGHT: f32 = 32.0;
 
 fn init(cx: &mut TestAppContext) {
     cx.update(|cx| {
@@ -141,6 +146,138 @@ fn next_frame_after(cx: &mut VisualTestContext, elapsed: Duration) {
     cx.executor().advance_clock(elapsed);
     cx.update(|window, cx| window.simulate_next_frame(cx));
     cx.run_until_parked();
+}
+
+/// Has the test window report client-side decorations, as the compositor does
+/// once it grants the live window's request.
+fn decorate_client_side(cx: &mut VisualTestContext) {
+    let window = cx.update(|window, _| window.window_handle());
+    cx.cx.simulate_window_decorations_change(
+        window,
+        Decorations::Client {
+            tiling: Tiling::default(),
+        },
+    );
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn window_controls_end_the_top_row_of_a_client_decorated_window(cx: &mut TestAppContext) {
+    init(cx);
+    let (_dir, cx) = open(cx);
+    assert!(
+        cx.debug_bounds("window-controls").is_none(),
+        "a server-decorated window leaves the controls to its frame"
+    );
+
+    decorate_client_side(cx);
+    let controls = bounds(cx, "window-controls");
+    assert_eq!(controls.top(), px(0.0));
+    assert_eq!(controls.right(), px(960.0));
+    assert_eq!(controls.size.height, px(BAR_HEIGHT));
+    for control in ["window-minimize", "window-maximize", "window-close"] {
+        assert!(
+            controls.contains(&bounds(cx, control).center()),
+            "{control}"
+        );
+    }
+    let tab = bounds(cx, "tab-0");
+    assert_eq!(tab.bottom(), px(BAR_HEIGHT), "the tabs share the row");
+    assert!(tab.right() < controls.left());
+
+    // The inspector becomes the rightmost column; the controls stay at the
+    // window's corner, on a row of their own above it.
+    cx.simulate_keystrokes("down ctrl-i");
+    cx.run_until_parked();
+    let docked = bounds(cx, "window-controls");
+    assert_eq!(docked, controls);
+    assert!(bounds(cx, "inspector-close").top() >= docked.bottom());
+    assert_eq!(bounds(cx, "tab-0").bottom(), px(BAR_HEIGHT));
+
+    let close = bounds(cx, "window-close").center();
+    cx.simulate_click(close, Modifiers::none());
+    assert!(
+        cx.cx.update(|cx| cx.windows().is_empty()),
+        "close removes the window"
+    );
+}
+
+#[gpui_kit::test]
+fn overflowing_tabs_scroll_under_neither_the_window_edge_nor_its_controls(cx: &mut TestAppContext) {
+    init(cx);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let long = dir
+        .path()
+        .join("a-folder-name-far-longer-than-any-tab-is-allowed-to-grow");
+    std::fs::create_dir(&long).expect("create folder");
+    let start = dir.path().to_path_buf();
+    let (workspace, cx) = cx.add_window_view(|window, cx| Workspace::new(start, window, cx));
+    cx.update(|window, _| window.activate_window());
+    cx.simulate_resize(size(px(960.0), px(640.0)));
+    decorate_client_side(cx);
+    let panel = cx.update(|_, cx| workspace.read(cx).active_panel().clone());
+    for _ in 0..8 {
+        panel.update_in(cx, |panel, window, cx| {
+            panel.open_tab(long.clone(), window, cx)
+        });
+    }
+    cx.run_until_parked();
+
+    let controls = bounds(cx, "window-controls");
+    assert_eq!(controls.right(), px(960.0));
+    let close = bounds(cx, "window-close");
+    assert!(close.left() >= controls.left() && close.right() <= px(960.0));
+    let tab = bounds(cx, "tab-1");
+    assert!(
+        tab.size.width <= px(200.0),
+        "a long name truncates inside the tab's width cap"
+    );
+}
+
+#[gpui_kit::test]
+fn the_window_corner_radius_survives_a_light_dark_switch(cx: &mut TestAppContext) {
+    init(cx);
+    cx.update(|cx| {
+        file_explorer::workspace::titlebar::round_window_corners(cx);
+        for mode in MODES {
+            Theme::change(mode, None, cx);
+            let theme = cx.theme();
+            assert!(theme.window_radius > px(0.0), "{mode:?}");
+            assert_eq!(theme.window_radius, theme.radius_lg, "{mode:?}");
+        }
+    });
+}
+
+/// Presses at `at` and moves a pixel with the button held.
+fn press_and_drift(cx: &mut VisualTestContext, at: gpui_kit::Point<Pixels>) {
+    cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(
+        at + gpui_kit::point(px(1.0), px(0.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+}
+
+#[gpui_kit::test]
+fn a_tab_pressed_with_a_slight_drift_does_not_move_the_window(cx: &mut TestAppContext) {
+    init(cx);
+    let (_dir, cx) = open(cx);
+    decorate_client_side(cx);
+    let tab = bounds(cx, "tab-0").center();
+    press_and_drift(cx, tab);
+}
+
+/// The test window's `start_window_move` is `unimplemented!()`, so a drag that
+/// reaches it shows up as this panic.
+#[gpui_kit::test]
+#[should_panic(expected = "not implemented")]
+fn dragging_the_empty_strip_beside_the_tabs_moves_the_window(cx: &mut TestAppContext) {
+    init(cx);
+    let (_dir, cx) = open(cx);
+    decorate_client_side(cx);
+    let controls = bounds(cx, "window-controls");
+    press_and_drift(cx, controls.origin - gpui_kit::point(px(24.0), px(-4.0)));
 }
 
 #[gpui_kit::test]
