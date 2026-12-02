@@ -41,8 +41,10 @@ Single rename (`crates/fs/src/ops.rs`, `rename`) validates the name and publishe
 Linux has no rename that runs only if the source is still a given inode. Between any identity check and its `renameat2`, another process can replace a selected name with a different entry, and the rename then moves that entry. The existing single rename has the same window, as do other file managers. This ADR narrows the window and detects the race. It does not claim to close it.
 
 - Immediately before each step, the source name is checked again against the recorded device and inode. A mismatch fails the step before any rename.
-- Immediately after each step, the new name is checked. If it holds a different inode than expected, the step renamed an entry that replaced the source after the check. That step is reversed at once with `NOREPLACE`, the batch aborts, and the rollback rules below apply. The report names the entry and says it changed during the rename.
-- The same per-step checks apply to temporary-name steps, rollback, and undo.
+- Immediately after each step, the new name is checked. If it holds a different identity than expected, the outcome is ambiguous: either the source was replaced after the check, so the step moved that replacement, or another process replaced the new name after the step. The app cannot tell which, so it does not move the entry it found there. The batch aborts, the steps before it roll back under the usual rules, and the report names both names and says the entry changed during the rename. Leaving an entry renamed is recoverable. Moving an entry the app did not rename is not.
+- The same per-step checks apply to temporary-name steps, rollback, and undo. A rollback or undo step that finds a different identity stops at that step in the same way.
+- An identity is the device, the inode, and the birth time when the filesystem reports one (`statx` with `STATX_BTIME`). An inode number can be reused after its file is deleted. The birth time tells a reused inode apart, so an undo never renames a new file that took over an old inode. On filesystems without a birth time, the identity is the device and inode, and this reuse case stays open.
+- Identities are recorded when the dialog opens, not when the folder was listed. The first listing pass does not `stat` entries (two-pass listing). Between the listing and the dialog opening, the selected names mean what they mean to any other action on a selection.
 - `NOREPLACE` still guarantees that no step ever overwrites an existing name, whatever another process does.
 
 ### Undo

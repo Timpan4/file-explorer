@@ -50,15 +50,17 @@ Use option C, the in-process data-control client. It has the least code, adds no
   - `x-special/gnome-copied-files`: `copy` or `cut`, then `\n`-separated URIs, with no trailing newline.
   - `text/uri-list`: CRLF-separated URIs.
   - `application/x-kde-cutselection`: `1`, offered only for Cut, so Dolphin pastes a cut from here as a move.
-  - `text/plain;charset=utf-8`, `text/plain`, and `UTF8_STRING`: `\n`-separated absolute paths, so text fields in other apps paste paths.
+  - `text/plain;charset=utf-8`, `text/plain`, and `UTF8_STRING`: `\n`-separated absolute paths, so text fields in other apps paste paths. These are text formats, so names that are not valid UTF-8 are converted lossily here. The two URI formats stay byte-exact.
 - Paste accepts only `file://` URIs whose host is empty or `localhost`. Other URIs are skipped and reported. `#` comment lines in `text/uri-list` are ignored. A list with no usable path does nothing and reports that the clipboard held no local files.
 
 ### Ownership and the in-app clipboard
 
 - The in-app clipboard from ADR 0003 stays the source of truth while this app owns the selection.
 - Each Copy or Cut takes the selection with a new source tagged with the clipboard generation. When another client takes the selection, that source is cancelled and the client thread reports the generation. If it is still current, the in-app clipboard is cleared. A paste after the user copied in another app therefore never moves the old paths.
+- When a paste of a cut finishes, the paths that moved leave the in-app clipboard. If this app still owns the selection, it then republishes what remains: a new source with a new generation carrying only the remaining paths, or, when none remain, it gives up the selection. The old source's `cancelled` event then carries a stale generation, so it is not treated as losing ownership. If another app took the selection before the paste finished, nothing is republished. Another app therefore never receives a cut path that this app already moved.
 - Paste checks the in-app clipboard first, while this app owns the selection. Otherwise it reads the native selection on a background thread: `x-special/gnome-copied-files` first, then `text/uri-list`. `cut` in the GNOME format, or a URI list offered together with `application/x-kde-cutselection` whose payload is `1`, becomes a queued move. Anything else becomes a queued copy. All conflict, staging, and Trash rules from ADR 0003 apply unchanged.
-- A read gives up after a short timeout. Its result carries a request generation, and a stale result is dropped.
+- A read gives up after a short timeout. Its result carries a request generation, and a stale result is dropped. Reads and writes to other clients run on dedicated threads, never on the shared background executor, and the number of writes served at once is bounded. A request over the bound is closed at once.
+- Each Paste of foreign files either queues its transfer or reports why it could not. A second Paste while a read is outstanding does not silently drop the first.
 
 ### Routing and isolation
 
