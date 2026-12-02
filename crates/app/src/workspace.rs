@@ -3,6 +3,7 @@
 //! `Panel` and `Pane`.
 
 mod overlays;
+pub mod titlebar;
 
 use crate::actions::*;
 use crate::file_ops::{FileClipboard, FileCommand, FileOpsQueue, Finished};
@@ -11,7 +12,7 @@ use crate::glass::{Glass, GlassStyled as _};
 use crate::inspector::Inspector;
 use crate::motion::{self, Speed};
 use crate::pane::Pane;
-use crate::panel::{BAR_HEIGHT, Panel, PanelEvent};
+use crate::panel::{BAR_HEIGHT, FrameEdge, Panel, PanelEvent};
 use crate::persistence::{self, Persistence, StartupState};
 use file_explorer_core::state::{
     Bookmark, PanelSnapshot, SessionSnapshot, TabSnapshot, add_bookmark, move_bookmark,
@@ -24,7 +25,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, Theme};
 use gpui_kit::{
-    Action, AppContext as _, Context, ElementId, Entity, Hsla, InteractiveElement as _,
+    Action, AppContext as _, Context, Corners, ElementId, Entity, Hsla, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
     Styled as _, Subscription, Task, Window, div, prelude::FluentBuilder as _, px, relative, rems,
 };
@@ -32,7 +33,10 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use titlebar::{DragRegion, WindowControls};
 
+/// The window title, also shown at the head of the sidebar.
+pub const APP_TITLE: &str = "File Explorer";
 pub(crate) const SIDEBAR_WIDTH: f32 = 210.0;
 /// Height of a sidebar row and of a section heading.
 const SIDEBAR_ROW: f32 = 24.0;
@@ -992,14 +996,29 @@ impl Workspace {
                         cx.notify();
                     })),
             )
-            .when(sidebar_open, |el| {
+            .child(DragRegion::new("sidebar-drag").when(sidebar_open, |el| {
                 el.child(
                     div()
-                        .text_size(px(SIDEBAR_LABEL))
-                        .text_color(theme.muted_foreground)
-                        .child("Folders"),
+                        .flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            Icon::new(AssetIcon::FolderOpen)
+                                .small()
+                                .flex_none()
+                                .text_color(glass.accent),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(SIDEBAR_LABEL))
+                                .text_color(theme.muted_foreground)
+                                .child(APP_TITLE),
+                        ),
                 )
-            });
+            }));
+        let corners = titlebar::workspace_corners(window, cx);
         // The sidebar paints the window sheet itself. Nothing paints it under the
         // content well, whose own fill is translucent over a translucent backdrop.
         let shell = div()
@@ -1016,6 +1035,8 @@ impl Workspace {
             .h_full()
             .border_r_1()
             .border_color(glass.hairline)
+            .rounded_tl(corners.top_left)
+            .rounded_bl(corners.bottom_left)
             .bg(glass.sheet)
             .text_xs()
             .child(header);
@@ -1385,18 +1406,47 @@ impl Workspace {
     /// The panels and the inspector. The file-operations bar sits below them only
     /// while it has something to show.
     ///
-    /// A panel and the inspector paint no fill behind their chrome, so the sheet
-    /// goes under each here: a band the height of the tab strip above a panel's
-    /// content well, and the whole inspector dock.
+    /// The inspector paints no fill behind its chrome, so the sheet goes under the
+    /// whole dock here. A panel's tab strip paints its own.
+    ///
+    /// The rightmost column meets the window's right-hand corners, and its top
+    /// row ends in the window controls on a client-decorated window. When the
+    /// inspector is open it is that column, and the controls get a row above it.
     fn render_content(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let glass = Glass::of(cx);
         let split = self.panels.len() > 1;
         let active = self.active;
+        let corners = titlebar::workspace_corners(window, cx);
+        let right = Corners {
+            top_right: corners.top_right,
+            bottom_right: corners.bottom_right,
+            ..Corners::default()
+        };
+        let controls = titlebar::client_decorated(window, cx);
+        let last = self.panels.len() - 1;
+        let docked = self.inspector.is_some();
+        for (index, slot) in self.panels.iter().enumerate() {
+            let frame = if index == last && !docked {
+                FrameEdge {
+                    window_controls: controls,
+                    corners: right,
+                }
+            } else {
+                FrameEdge::default()
+            };
+            slot.panel
+                .update(cx, |panel, cx| panel.set_frame_edge(frame, cx));
+        }
         div()
             .flex()
             .flex_1()
             .min_h_0()
             .children(self.panels.iter().enumerate().map(|(index, slot)| {
+                let corners = if index == last && !docked {
+                    right
+                } else {
+                    Corners::default()
+                };
                 // 1 on the active panel, 0 on the other.
                 let on = motion::value(
                     (("panel", index), "active"),
@@ -1412,15 +1462,6 @@ impl Workspace {
                     .min_w_0()
                     .h_full()
                     .when(index > 0, |el| el.border_l_1().border_color(glass.hairline))
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .right_0()
-                            .h(px(BAR_HEIGHT))
-                            .bg(glass.sheet),
-                    )
                     .child(slot.panel.clone())
                     .when(split && on > 0.0, |el| {
                         el.child(
@@ -1430,6 +1471,7 @@ impl Workspace {
                                 .left_0()
                                 .right_0()
                                 .h(px(2.0))
+                                .rounded_tr(corners.top_right)
                                 .bg(glass.accent.opacity(on)),
                         )
                     })
@@ -1438,6 +1480,8 @@ impl Workspace {
                             div()
                                 .absolute()
                                 .inset_0()
+                                .rounded_tr(corners.top_right)
+                                .rounded_br(corners.bottom_right)
                                 .bg(glass.content.opacity(INACTIVE_PANEL_DIM * (1.0 - on))),
                         )
                     })
@@ -1445,10 +1489,23 @@ impl Workspace {
             .children(self.inspector.clone().map(|inspector| {
                 div()
                     .flex()
+                    .flex_col()
                     .flex_none()
                     .h_full()
+                    .rounded_tr(right.top_right)
+                    .rounded_br(right.bottom_right)
                     .bg(glass.sheet)
-                    .child(inspector)
+                    .when(controls, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .h(px(BAR_HEIGHT))
+                                .child(DragRegion::new("dock-drag"))
+                                .child(WindowControls),
+                        )
+                    })
+                    .child(div().flex().flex_1().min_h_0().child(inspector))
             }))
     }
 }

@@ -1,12 +1,13 @@
 use file_explorer::Workspace;
 use file_explorer::glass::Backdrop;
 use file_explorer::persistence::{AppLocations, StartupState};
+use file_explorer::workspace::APP_TITLE;
 use file_explorer_fs::state_store::Locations;
 use gpui_kit::base::Root;
 use gpui_kit::component::Theme;
 use gpui_kit::{
-    App, AppContext as _, Bounds, Styled as _, WindowBackgroundAppearance, WindowBounds,
-    WindowOptions, px, size, transparent_black,
+    App, AppContext as _, Bounds, Styled as _, TitlebarOptions, WindowBackgroundAppearance,
+    WindowBounds, WindowDecorations, WindowOptions, px, size, transparent_black,
 };
 use std::path::PathBuf;
 
@@ -21,6 +22,10 @@ fn main() {
         .run(move |cx| {
             file_explorer::init(cx);
             file_explorer::motion::enable(cx);
+            // The theme's window radius is 0, which leaves a client-decorated
+            // frame square, so round it with the theme's large radius. No theme
+            // file sets `window.radius`, so a light/dark switch keeps it.
+            Theme::update(cx, |theme| theme.window_radius = theme.radius_lg);
             // Must match `window_background` in `open_window`.
             file_explorer::glass::set_backdrop(Backdrop::Translucent, cx);
             cx.set_global(file_explorer::DesktopLauncher::System);
@@ -40,12 +45,21 @@ fn open_window(startup: StartupState, cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(1200.0), px(760.0)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some(APP_TITLE.into()),
+            appears_transparent: true,
+            ..Default::default()
+        }),
+        // The workspace's top row is the title bar; see `workspace::titlebar`.
+        // `Root` draws the frame, its corners and the resize edges.
+        window_decorations: Some(WindowDecorations::Client),
         app_id: Some("dev.file-explorer".into()),
         window_background: WindowBackgroundAppearance::Blurred,
         ..Default::default()
     };
     cx.open_window(options, |window, cx| {
-        window.set_window_title("Files");
+        // Wayland reads the title from here, not from `TitlebarOptions`.
+        window.set_window_title(APP_TITLE);
         // Wayland reports appearance per window, so sync from the window and
         // keep following it when the system switches light/dark.
         Theme::sync_system_appearance(Some(window), cx);

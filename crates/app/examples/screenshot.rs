@@ -24,12 +24,13 @@
 
 use file_explorer::Workspace;
 use file_explorer::glass::{self, Backdrop};
+use file_explorer::workspace::titlebar::SimulatedDecorations;
 use file_explorer_core::{GridDensity, ViewMode};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{
-    AnyView, App, AppContext as _, Context, Entity, HeadlessAppContext, IntoElement, Keystroke,
-    Modifiers, ParentElement as _, Render, Styled as _, Window, base::Root, black, div, px, size,
-    white,
+    AnyView, App, AppContext as _, Context, Decorations, Entity, HeadlessAppContext, IntoElement,
+    Keystroke, Modifiers, ParentElement as _, Render, Styled as _, Tiling, Window, base::Root,
+    black, div, px, size, white,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -169,6 +170,11 @@ fn main() -> anyhow::Result<()> {
 
     cx.update(|cx| {
         file_explorer::init(cx);
+        // The live window is client-decorated, so its title bar carries the
+        // window controls. The headless window cannot negotiate that itself.
+        cx.set_global(SimulatedDecorations(Decorations::Client {
+            tiling: Tiling::default(),
+        }));
         Theme::change(options.mode, None, cx);
         if options.glass {
             glass::set_backdrop(Backdrop::Translucent, cx);
