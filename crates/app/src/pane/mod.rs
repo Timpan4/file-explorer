@@ -39,6 +39,7 @@ struct Listing {
 
 mod create_file;
 mod file_ops;
+mod folder_sizes;
 mod load;
 mod rename;
 mod reveal;
@@ -56,11 +57,13 @@ pub struct Pane {
     generation: u64,
     /// Also invalidates projections when the view changes within one load.
     reproject_generation: u64,
+    metadata_revision: u64,
     reproject_task: Option<Task<()>>,
     reproject_worker: Arc<Mutex<()>>,
     /// Bumped on every observable change; see `revision`.
     revision: u64,
     cancel: Arc<AtomicBool>,
+    size_pass: Option<folder_sizes::SizePass>,
     /// Name to select once the next listing arrives (the folder we came up from, a
     /// newly created entry).
     select_after_load: Option<OsString>,
@@ -129,10 +132,12 @@ impl Pane {
             },
             generation: 0,
             reproject_generation: 0,
+            metadata_revision: 0,
             reproject_task: None,
             reproject_worker: Arc::default(),
             revision: 0,
             cancel: Arc::default(),
+            size_pass: None,
             select_after_load: None,
             counts: Counts::default(),
             in_flight: false,
@@ -291,6 +296,7 @@ impl Pane {
     }
 
     fn after_navigation(&mut self, cx: &mut Context<Self>) {
+        self.cancel_folder_sizes();
         self.leave_rename(cx);
         self.view.filter.clear();
         self.select_after_load = None;

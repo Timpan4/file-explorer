@@ -2,6 +2,7 @@
 //! actions (split, switch panel) live here; everything about a folder view lives in
 //! `Panel` and `Pane`.
 
+mod folder_sizes;
 mod overlays;
 pub mod titlebar;
 
@@ -65,6 +66,7 @@ pub struct Workspace {
     /// Capacity of each device place, filled in by a background read.
     usage: HashMap<PathBuf, Usage>,
     sidebar_open: bool,
+    show_folder_sizes: bool,
     /// Narrows every sidebar section to the rows whose label contains its text.
     sidebar_filter: Entity<InputState>,
     recents_open: bool,
@@ -158,6 +160,7 @@ impl Workspace {
             places: places(),
             usage: HashMap::new(),
             sidebar_open: true,
+            show_folder_sizes: false,
             sidebar_filter,
             recents_open: true,
             bookmarks_open: true,
@@ -380,6 +383,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let pane = panel.read(cx).active_pane().clone();
+        self.sync_folder_sizes(&pane, cx);
         let focus = panel.read(cx).focus_handle().clone();
         let panel_events =
             cx.subscribe_in(
@@ -418,7 +423,9 @@ impl Workspace {
                 }
             }
         });
-        let changed = cx.observe(&panel, |this, _, cx| {
+        let changed = cx.observe(&panel, |this, panel, cx| {
+            let pane = panel.read(cx).active_pane().clone();
+            this.sync_folder_sizes(&pane, cx);
             this.sync_inspector(cx);
             this.remember_session(cx);
             cx.notify();
@@ -1352,6 +1359,7 @@ impl Render for Workspace {
             .size_full()
             .text_color(cx.theme().foreground)
             .on_action(cx.listener(Self::toggle_split))
+            .on_action(cx.listener(Self::toggle_folder_sizes))
             .on_action(cx.listener(Self::focus_other_panel))
             .on_action(cx.listener(Self::toggle_inspector))
             .on_action(cx.listener(Self::show_inspector))

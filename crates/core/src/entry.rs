@@ -28,6 +28,13 @@ pub struct Metadata {
     pub modified: Option<SystemTime>,
 }
 
+/// Apparent size of the files below a directory. A partial size is a lower bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DirSize {
+    pub bytes: u64,
+    pub partial: bool,
+}
+
 /// One child of a listed directory.
 ///
 /// `raw_name` is the name exactly as the filesystem returned it. It is unique within
@@ -42,6 +49,8 @@ pub struct Entry {
     pub hidden: bool,
     /// `None` until the metadata pass for this listing completes.
     pub metadata: Option<Metadata>,
+    /// Filled by the optional recursive directory size pass.
+    pub dir_size: Option<DirSize>,
 }
 
 impl Entry {
@@ -65,6 +74,7 @@ impl Entry {
             kind,
             hidden,
             metadata: None,
+            dir_size: None,
         }
     }
 
@@ -82,6 +92,20 @@ impl Entry {
             .collect();
         for entry in next.iter_mut().filter(|entry| entry.metadata.is_none()) {
             entry.metadata = by_name.get(entry.raw_name.as_os_str()).copied();
+        }
+    }
+
+    /// Keeps computed directory sizes visible while refreshing the same folder.
+    pub fn carry_dir_sizes(previous: &[Entry], next: &mut [Entry]) {
+        let by_name: HashMap<_, _> = previous
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::Directory)
+            .filter_map(|entry| Some((entry.raw_name.as_os_str(), entry.dir_size?)))
+            .collect();
+        for entry in next {
+            if entry.kind == EntryKind::Directory && entry.dir_size.is_none() {
+                entry.dir_size = by_name.get(entry.raw_name.as_os_str()).copied();
+            }
         }
     }
 
@@ -135,6 +159,25 @@ mod tests {
         Entry::carry_metadata(&previous, &mut next);
         assert_eq!(next[0].metadata, Some(metadata));
         assert_eq!(next[1].metadata, None);
+    }
+
+    #[test]
+    fn carry_dir_sizes_requires_the_same_raw_name_and_a_real_directory() {
+        let mut old = Entry::new("dir", EntryKind::Directory);
+        old.dir_size = Some(DirSize {
+            bytes: 42,
+            partial: true,
+        });
+        let mut replaced = Entry::new("replaced", EntryKind::Directory);
+        replaced.dir_size = old.dir_size;
+        let mut next = [
+            Entry::new("dir", EntryKind::Directory),
+            Entry::new("replaced", EntryKind::SymlinkToDirectory),
+            Entry::new("new", EntryKind::Directory),
+        ];
+        let size = old.dir_size;
+        Entry::carry_dir_sizes(&[old, replaced], &mut next);
+        assert_eq!(next.map(|entry| entry.dir_size), [size, None, None]);
     }
 
     #[test]
