@@ -122,10 +122,13 @@ pub fn inspect(
     };
     inspection.preview = match kind {
         InspectKind::Directory => PreviewContent::Directory,
-        InspectKind::Symlink => {
-            inspection.symlink_target = fs::read_link(path).ok().map(PathBuf::into_os_string);
-            PreviewContent::Symlink
-        }
+        InspectKind::Symlink => match fs::read_link(path) {
+            Ok(target) => {
+                inspection.symlink_target = Some(target.into_os_string());
+                PreviewContent::Symlink
+            }
+            Err(error) => PreviewContent::Error(format!("could not read link: {error}")),
+        },
         InspectKind::File => preview_file(path, limits, cancel)?,
         special => PreviewContent::Unsupported(special_label(special).to_owned()),
     };
