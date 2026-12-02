@@ -6,6 +6,9 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
+const NAME_MAX: usize = 255;
+const NAME_TOO_LONG: &str = "Name exceeds 255 bytes";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Case {
     #[default]
@@ -110,6 +113,9 @@ pub fn preview(sources: &[Entry], siblings: &HashSet<OsString>, rule: &Rule) -> 
 }
 
 fn invalid_name(name: &OsStr) -> Option<&'static str> {
+    if name.as_encoded_bytes().len() > NAME_MAX {
+        return Some(NAME_TOO_LONG);
+    }
     let name = name.to_str()?;
     if name.trim().is_empty() {
         Some("Name cannot be empty")
@@ -199,12 +205,19 @@ impl<'a> CompiledRule<'a> {
         } else {
             stem
         };
-        if name != original {
-            name = name.trim().into();
+        let trimmed = if name == original { &name } else { name.trim() };
+        let suffix = if self.rule.include_extension {
+            ""
+        } else {
+            suffix
+        };
+        if trimmed.len() + suffix.len() > NAME_MAX {
+            return Err(NAME_TOO_LONG.into());
         }
-        if !self.rule.include_extension {
-            name.push_str(suffix);
+        if trimmed.len() != name.len() {
+            name = trimmed.into();
         }
+        name.push_str(suffix);
         Ok(name.into())
     }
 }
@@ -410,3 +423,31 @@ fn append_chain<'a>(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn generated_name_limit_counts_utf8_bytes_and_the_preserved_extension() {
+    let sources = [Entry::new("a.x", crate::EntryKind::File)];
+    let siblings = HashSet::new();
+    let rule = Rule {
+        template: format!("{}x", "é".repeat(126)),
+        ..Rule::default()
+    };
+    let rows = preview(&sources, &siblings, &rule);
+    assert_eq!(
+        rows[0].new.as_ref().unwrap().as_encoded_bytes().len(),
+        NAME_MAX
+    );
+    assert!(Plan::from_preview(&rows).is_some());
+
+    let rule = Rule {
+        find: "x$".into(),
+        replace: "é".into(),
+        regex: true,
+        ..rule
+    };
+    let rows = preview(&sources, &siblings, &rule);
+    assert_eq!(rows[0].status, Status::Invalid(NAME_TOO_LONG.into()));
+    assert_eq!(rows[0].new, None);
+    assert!(Plan::from_preview(&rows).is_none());
+}

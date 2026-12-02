@@ -263,7 +263,10 @@ impl Pane {
     ) {
         self.cancel_reprojection();
         let same_folder = self.listing.dir == listing.dir;
-        let batch_selection = self.batch_selection.take();
+        let batch_selection = self
+            .batch_selection
+            .take()
+            .filter(|_| self.batch_selection_revision == self.selection_revision);
         self.selection = if same_folder {
             batch_selection.as_ref().map_or_else(
                 || {

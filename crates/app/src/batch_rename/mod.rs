@@ -38,15 +38,15 @@ enum Event {
 
 struct Refresh {
     dir: PathBuf,
-    panes: Vec<(WeakEntity<Pane>, BatchSelection)>,
+    panes: Vec<(WeakEntity<Pane>, BatchSelection, u64)>,
 }
 
 impl Refresh {
     fn applied(self, cx: &mut App) {
-        for (pane, selection) in self.panes {
+        for (pane, selection, revision) in self.panes {
             pane.update(cx, |pane, cx| {
                 if pane.dir() == self.dir && !pane.is_showing_previous_folder() {
-                    pane.refresh_batch_selection(selection, cx);
+                    pane.refresh_batch_selection_at_revision(selection, revision, cx);
                 }
             })
             .ok();
@@ -54,7 +54,7 @@ impl Refresh {
     }
 
     fn failed(self, cx: &mut App) {
-        for (pane, _) in self.panes {
+        for (pane, _, _) in self.panes {
             pane.update(cx, |pane, cx| {
                 if pane.dir() == self.dir {
                     pane.refresh(cx);
@@ -130,7 +130,7 @@ impl Workspace {
             return;
         }
         let dir = active.dir().to_owned();
-        let view = cx.new(|cx| Dialog::new(dir.clone(), sources, rule, window, cx));
+        let view = cx.new(|cx| Dialog::new(dir.clone(), sources, rule, &pane, window, cx));
         let subscription = cx.subscribe_in(
             &view,
             window,
@@ -173,8 +173,13 @@ impl Workspace {
             .flat_map(|slot| slot.panel.read(cx).panes())
             .filter_map(|pane| {
                 let active = pane.read(cx);
-                (active.dir() == dir && !active.is_showing_previous_folder())
-                    .then(|| (pane.downgrade(), active.batch_selection(plan)))
+                (active.dir() == dir && !active.is_showing_previous_folder()).then(|| {
+                    (
+                        pane.downgrade(),
+                        active.batch_selection(plan),
+                        active.selection_revision(),
+                    )
+                })
             })
             .collect();
         Refresh {

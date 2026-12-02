@@ -71,6 +71,8 @@ pub struct Pane {
     /// newly created entry).
     select_after_load: Option<OsString>,
     batch_selection: Option<rename::BatchSelection>,
+    selection_revision: u64,
+    batch_selection_revision: u64,
     /// Folder and file totals, recomputed with the rows.
     counts: Counts,
     /// A load (listing or metadata pass) is running.
@@ -152,6 +154,8 @@ impl Pane {
             size_pass: None,
             select_after_load: None,
             batch_selection: None,
+            selection_revision: 0,
+            batch_selection_revision: 0,
             counts: Counts::default(),
             in_flight: false,
             refresh_pending: false,
@@ -186,6 +190,20 @@ impl Pane {
 
     pub fn selection(&self) -> &Selection {
         &self.selection
+    }
+
+    pub(crate) fn selection_revision(&self) -> u64 {
+        self.selection_revision
+    }
+
+    pub(crate) fn refresh_batch_selection_at_revision(
+        &mut self,
+        selection: BatchSelection,
+        revision: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.batch_selection_revision = revision;
+        self.refresh_batch_selection(selection, cx);
     }
 
     pub fn counts(&self) -> Counts {
@@ -348,6 +366,7 @@ impl Pane {
     }
 
     fn after_navigation(&mut self, cx: &mut Context<Self>) {
+        self.selection_revision += 1;
         self.cancel_folder_sizes();
         self.leave_rename(cx);
         self.view.filter.clear();
@@ -413,6 +432,7 @@ impl Pane {
             return;
         }
         self.view.filter = filter.to_string();
+        self.selection_revision += 1;
         self.request_reprojection(true, cx);
         self.changed(cx);
     }
@@ -429,16 +449,22 @@ impl Pane {
 
     pub fn toggle_hidden(&mut self, cx: &mut Context<Self>) {
         self.view.show_hidden = !self.view.show_hidden;
+        self.selection_revision += 1;
         self.request_reprojection(false, cx);
         self.changed(cx);
     }
 
     // Selection
 
+    fn selection_changed(&mut self, cx: &mut Context<Self>) {
+        self.selection_revision += 1;
+        self.changed(cx);
+    }
+
     pub fn move_cursor(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
         if self.selection.move_by(&self.rows, delta, extend).is_some() {
             self.scroll_to_cursor();
-            self.changed(cx);
+            self.selection_changed(cx);
         }
     }
 
@@ -449,7 +475,7 @@ impl Pane {
             .is_some()
         {
             self.scroll_to_cursor();
-            self.changed(cx);
+            self.selection_changed(cx);
         }
     }
 
@@ -464,7 +490,7 @@ impl Pane {
             self.selection.len() == 1 && self.selection.cursor() != Some(entry);
         if !self.selection.is_selected(entry) || sole_without_cursor {
             self.selection.select_only(entry);
-            self.changed(cx);
+            self.selection_changed(cx);
         }
     }
 
@@ -476,18 +502,18 @@ impl Pane {
         cx: &mut Context<Self>,
     ) {
         self.selection.click(&self.rows, position, toggle, extend);
-        self.changed(cx);
+        self.selection_changed(cx);
     }
 
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
         self.selection.select_all(&self.rows);
-        self.changed(cx);
+        self.selection_changed(cx);
     }
 
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
         if !self.selection.is_empty() || self.selection.cursor().is_some() {
             self.selection.clear();
-            self.changed(cx);
+            self.selection_changed(cx);
         }
     }
 
