@@ -22,10 +22,8 @@ fn main() {
         .run(move |cx| {
             file_explorer::init(cx);
             file_explorer::motion::enable(cx);
-            // The theme's window radius is 0, which leaves a client-decorated
-            // frame square, so round it with the theme's large radius. No theme
-            // file sets `window.radius`, so a light/dark switch keeps it.
-            Theme::update(cx, |theme| theme.window_radius = theme.radius_lg);
+            // Must come with `WindowDecorations::Client` in `open_window`.
+            file_explorer::workspace::titlebar::round_window_corners(cx);
             // Must match `window_background` in `open_window`.
             file_explorer::glass::set_backdrop(Backdrop::Translucent, cx);
             cx.set_global(file_explorer::DesktopLauncher::System);

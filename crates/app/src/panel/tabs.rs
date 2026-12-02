@@ -414,24 +414,37 @@ impl Panel {
             .text_size(CHROME_TEXT)
             .child(tabs)
             .child(
-                // Outside the scrolling tabs, so it keeps the strip's spare width
-                // however many tabs there are.
+                // The strip's spare width. Tabs that overflow scroll instead of
+                // taking it, or the window controls' place.
                 div()
                     .flex()
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .rounded_tr(frame.corners.top_right)
+                    .when(!frame.window_controls, |el| {
+                        el.rounded_tr(frame.corners.top_right)
+                    })
                     .bg(glass.sheet)
-                    .child(DragRegion::new("tab-strip-drag"))
-                    .when(frame.window_controls, |el| el.child(WindowControls)),
+                    .child(DragRegion::new("tab-strip-drag")),
             )
+            .when(frame.window_controls, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .h_full()
+                        .rounded_tr(frame.corners.top_right)
+                        .bg(glass.sheet)
+                        .child(WindowControls),
+                )
+            })
     }
 }
 
 /// The two corners above a tab's rounded top, outside its fill: each a ring
-/// around the corner's arc, clipped to the corner square, so it paints nothing
-/// under the tab.
+/// around the corner's arc, clipped to the corner square. The ring reaches half
+/// a pixel under the tab's antialiased edge, which it would otherwise meet
+/// edge to edge, letting the backdrop through along the arc.
 fn corner_notches(fill: Hsla) -> [Div; 2] {
     let notch = || div().absolute().top_0().size(TAB_RADIUS).overflow_hidden();
     let ring = || {
@@ -440,7 +453,7 @@ fn corner_notches(fill: Hsla) -> [Div; 2] {
             .top(-TAB_RADIUS)
             .size(TAB_RADIUS * 4.0)
             .rounded(TAB_RADIUS * 2.0)
-            .border(TAB_RADIUS)
+            .border(TAB_RADIUS + px(0.5))
             .border_color(fill)
     };
     [

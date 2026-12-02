@@ -203,6 +203,52 @@ fn window_controls_end_the_top_row_of_a_client_decorated_window(cx: &mut TestApp
     );
 }
 
+#[gpui_kit::test]
+fn overflowing_tabs_scroll_under_neither_the_window_edge_nor_its_controls(cx: &mut TestAppContext) {
+    init(cx);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let long = dir
+        .path()
+        .join("a-folder-name-far-longer-than-any-tab-is-allowed-to-grow");
+    std::fs::create_dir(&long).expect("create folder");
+    let start = dir.path().to_path_buf();
+    let (workspace, cx) = cx.add_window_view(|window, cx| Workspace::new(start, window, cx));
+    cx.update(|window, _| window.activate_window());
+    cx.simulate_resize(size(px(960.0), px(640.0)));
+    decorate_client_side(cx);
+    let panel = cx.update(|_, cx| workspace.read(cx).active_panel().clone());
+    for _ in 0..8 {
+        panel.update_in(cx, |panel, window, cx| {
+            panel.open_tab(long.clone(), window, cx)
+        });
+    }
+    cx.run_until_parked();
+
+    let controls = bounds(cx, "window-controls");
+    assert_eq!(controls.right(), px(960.0));
+    let close = bounds(cx, "window-close");
+    assert!(close.left() >= controls.left() && close.right() <= px(960.0));
+    let tab = bounds(cx, "tab-1");
+    assert!(
+        tab.size.width <= px(200.0),
+        "a long name truncates inside the tab's width cap"
+    );
+}
+
+#[gpui_kit::test]
+fn the_window_corner_radius_survives_a_light_dark_switch(cx: &mut TestAppContext) {
+    init(cx);
+    cx.update(|cx| {
+        file_explorer::workspace::titlebar::round_window_corners(cx);
+        for mode in MODES {
+            Theme::change(mode, None, cx);
+            let theme = cx.theme();
+            assert!(theme.window_radius > px(0.0), "{mode:?}");
+            assert_eq!(theme.window_radius, theme.radius_lg, "{mode:?}");
+        }
+    });
+}
+
 /// Presses at `at` and moves a pixel with the button held.
 fn press_and_drift(cx: &mut VisualTestContext, at: gpui_kit::Point<Pixels>) {
     cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());

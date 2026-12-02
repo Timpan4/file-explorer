@@ -9,7 +9,9 @@
 
 use crate::glass::Glass;
 use crate::panel::BAR_HEIGHT;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, window_corner_radii};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, Sizable as _, Theme, window_corner_radii,
+};
 use gpui_kit::{
     AnyElement, App, Corners, Decorations, ElementId, Global, InteractiveElement as _, IntoElement,
     MouseButton, MouseMoveEvent, ParentElement, Pixels, RenderOnce,
@@ -33,6 +35,13 @@ fn decorations(window: &Window, cx: &App) -> Decorations {
 /// Whether the window draws its own title bar controls.
 pub(crate) fn client_decorated(window: &Window, cx: &App) -> bool {
     matches!(decorations(window, cx), Decorations::Client { .. })
+}
+
+/// Rounds the corners of a client-decorated window with the theme's large
+/// radius. The theme's window radius is 0, which leaves the frame square, and
+/// no bundled theme sets `window.radius`, so a light/dark switch keeps this.
+pub fn round_window_corners(cx: &mut App) {
+    Theme::update(cx, |theme| theme.window_radius = theme.radius_lg);
 }
 
 /// Width of the window border's frame line (`BORDER_SIZE` in the component
