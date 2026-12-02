@@ -123,7 +123,7 @@ fn a_row_selected_alone_becomes_the_properties_target_on_right_click(cx: &mut Te
     cx.simulate_click(beta_row, Modifiers::control());
     cx.simulate_click(beta_row, Modifiers::control());
     cx.run_until_parked();
-    assert_eq!(selected(&workspace, cx), [alpha.clone()]);
+    assert_eq!(selected(&workspace, cx), std::slice::from_ref(&alpha));
 
     right_click(cx, alpha_row);
     let target = workspace.read_with(cx, |workspace, cx| {
@@ -543,7 +543,7 @@ fn row_shortcuts_ignore_the_rows_of_the_folder_just_left(cx: &mut TestAppContext
     std::fs::create_dir(&new).unwrap();
     let (workspace, cx) = open(cx, &old);
     keys(cx, "down");
-    assert_eq!(selected(&workspace, cx), [inner.clone()]);
+    assert_eq!(selected(&workspace, cx), std::slice::from_ref(&inner));
 
     // The new folder's listing lands only once the keys below have run.
     cx.update(|window, cx| {
