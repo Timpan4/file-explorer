@@ -178,6 +178,43 @@ fn escape_cancels_rename_and_keeps_the_selection(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn escape_after_enter_does_not_hide_the_running_rename(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx, &["notes.txt"], &[]);
+    // Separate updates without running tasks in between, so Enter's event lands and
+    // the filesystem rename is still pending when Escape arrives.
+    let press = |cx: &mut TestAppContext, keys: &[&str]| {
+        cx.update_window(fixture.window, |_, window, cx| {
+            for key in keys {
+                window.press(key, cx);
+            }
+        })
+        .expect("test window open");
+    };
+    fixture.act(cx, |pane, window, cx| {
+        put_cursor_on(pane, "notes.txt", cx);
+        window.press("f2", cx);
+        window.input("todo", cx);
+    });
+    press(cx, &["enter"]);
+    press(cx, &["escape"]);
+    cx.update(|cx| {
+        assert_eq!(
+            fixture.pane.read(cx).renaming(),
+            Some("notes.txt"),
+            "the editor stays while the rename runs"
+        );
+    });
+    cx.run_until_parked();
+
+    assert_eq!(fixture.names_on_disk(), ["todo.txt"]);
+    fixture.act(cx, |pane, _, cx| {
+        assert_eq!(pane.read(cx).renaming(), None);
+        assert_eq!(cursor_name(pane, cx).as_deref(), Some("todo.txt"));
+    });
+    assert!(fixture.failures.borrow().is_empty());
+}
+
+#[gpui_kit::test]
 fn enter_in_a_folder_rename_does_not_open_the_folder(cx: &mut TestAppContext) {
     let fixture = Fixture::new(cx, &[], &["photos.2024"]);
     fixture.act(cx, |pane, window, cx| {
