@@ -359,12 +359,19 @@ fn read_state<D: DeserializeOwned, T>(
     decode(stored.data).map(Some)
 }
 
-/// Opens the store without following a symlink or blocking on a FIFO, and checks
-/// the open descriptor, so a swap after any earlier check cannot redirect the read.
+/// Refuses anything but a regular file before opening it, so no device driver runs.
+/// The open then neither follows a symlink nor blocks on a FIFO, and the descriptor
+/// is checked again, so a swap after the first check cannot redirect the read.
 fn open_store(path: &Path) -> io::Result<Option<File>> {
     use rustix::fs::{Mode, OFlags};
     use rustix::io::Errno;
     let not_regular = || io::Error::new(io::ErrorKind::InvalidData, "expected a regular file");
+    match path.symlink_metadata() {
+        Ok(metadata) if !metadata.is_file() => return Err(not_regular()),
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let file = match rustix::fs::open(path, flags, Mode::empty()) {
         Ok(fd) => File::from(fd),
@@ -765,14 +772,20 @@ mod tests {
     }
 
     #[test]
-    fn special_or_linked_stores_are_refused_without_blocking() {
+    fn special_or_linked_stores_are_refused_before_opening() {
         use rustix::fs::{CWD, FileType, Mode, mknodat};
         let root = tempdir().unwrap();
         let locations = locations(root.path());
         fs::create_dir(&locations.config_dir).unwrap();
         let path = locations.config_dir.join(BOOKMARKS_FILE);
-        // No writer exists, so a blocking open would hang this test.
         mknodat(CWD, &path, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).unwrap();
+        let warning = load_bookmarks(&locations).warning.unwrap();
+        assert!(warning.contains("expected a regular file"), "{warning}");
+
+        // Opening a socket fails with its own error, so this refusal comes from the
+        // type check that runs before any open.
+        fs::remove_file(&path).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(&path).unwrap();
         let warning = load_bookmarks(&locations).warning.unwrap();
         assert!(warning.contains("expected a regular file"), "{warning}");
 
