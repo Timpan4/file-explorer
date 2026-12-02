@@ -19,6 +19,10 @@
 //!   --search TEXT    open the recursive folder search and type TEXT into it, waiting
 //!                    for the walk and ranking to settle
 //!   --lock           lock the active tab, as Ctrl+Shift+L does
+//!   --context-menu   open the context menu on the cursor row
+//!   --menu-query TEXT
+//!                    open the menu and type TEXT into its search field
+//!   --menu-pin ID    pin the action with ID before opening the menu
 //!   --glass          render as the live window does over a compositor without blur:
 //!                    a translucent sheet over light and dark desktop quadrants
 
@@ -54,6 +58,8 @@ struct Options {
     grid: bool,
     lock: bool,
     glass: bool,
+    context_menu: Option<String>,
+    menu_pin: Option<String>,
 }
 
 /// Stands in for the desktop behind a translucent window. The quadrants alternate
@@ -90,7 +96,7 @@ impl Render for Desktop {
 
 fn parse_options() -> Options {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: screenshot <dir> <out.png> [--size WxH] [--scale F] [--light] [--select N] [--filter TEXT] [--split] [--rename] [--visit DIR]... [--palette] [--query TEXT] [--goto TEXT] [--inspector] [--search TEXT] [--grid] [--lock] [--glass]";
+    let usage = "usage: screenshot <dir> <out.png> [--size WxH] [--scale F] [--light] [--select N] [--filter TEXT] [--split] [--rename] [--visit DIR]... [--palette] [--query TEXT] [--goto TEXT] [--inspector] [--search TEXT] [--grid] [--lock] [--glass] [--context-menu] [--menu-query TEXT] [--menu-pin ID]";
     let dir = PathBuf::from(args.next().expect(usage));
     let out = PathBuf::from(args.next().expect(usage));
     let mut options = Options {
@@ -112,6 +118,8 @@ fn parse_options() -> Options {
         grid: false,
         lock: false,
         glass: false,
+        context_menu: None,
+        menu_pin: None,
     };
     while let Some(flag) = args.next() {
         let mut value = || args.next().expect(usage);
@@ -137,6 +145,14 @@ fn parse_options() -> Options {
             "--grid" => options.grid = true,
             "--lock" => options.lock = true,
             "--glass" => options.glass = true,
+            "--context-menu" => {
+                options.context_menu = Some(options.context_menu.unwrap_or_default())
+            }
+            "--menu-query" => options.context_menu = Some(value()),
+            "--menu-pin" => {
+                options.menu_pin = Some(value());
+                options.context_menu = Some(options.context_menu.unwrap_or_default());
+            }
             _ => panic!("{usage}"),
         }
     }
@@ -279,6 +295,28 @@ fn main() -> anyhow::Result<()> {
         })?;
         // The walk and the ranks it starts are background tasks; the test
         // dispatcher runs them, and everything they start, before parking.
+        cx.run_until_parked();
+    }
+
+    if let Some(query) = &options.context_menu {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.activate_window();
+            workspace.update(cx, |workspace, cx| {
+                if let Some(id) = &options.menu_pin {
+                    workspace.set_pinned_actions(
+                        file_explorer_core::menu::PinnedActions::from_ids([id.clone()]),
+                        cx,
+                    );
+                }
+                workspace.active_panel().update(cx, |panel, cx| {
+                    panel.focus_list(window, cx);
+                });
+            });
+            window.dispatch_action(Box::new(file_explorer::actions::OpenContextMenu), cx);
+        })?;
+        cx.run_until_parked();
+        cx.capture_screenshot(window.into())?;
+        cx.update_window(window.into(), |_, window, cx| type_text(window, query, cx))?;
         cx.run_until_parked();
     }
 

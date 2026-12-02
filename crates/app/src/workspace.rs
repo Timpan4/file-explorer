@@ -14,6 +14,7 @@ use crate::motion::{self, Speed};
 use crate::pane::Pane;
 use crate::panel::{BAR_HEIGHT, FrameEdge, Panel, PanelEvent};
 use crate::persistence::{self, Persistence, StartupState};
+use file_explorer_core::menu::PinnedActions;
 use file_explorer_core::state::{
     Bookmark, PanelSnapshot, SessionSnapshot, TabSnapshot, add_bookmark, move_bookmark,
     remove_bookmark,
@@ -86,6 +87,7 @@ pub struct Workspace {
     /// The right-hand dock, following the active pane. `None` while hidden.
     inspector: Option<Entity<Inspector>>,
     clipboard: Entity<FileClipboard>,
+    menu_pins: Entity<PinnedActions>,
     file_ops: Entity<FileOpsQueue>,
     _subscriptions: [Subscription; 2],
 }
@@ -176,6 +178,7 @@ impl Workspace {
             overlay: None,
             inspector: None,
             clipboard,
+            menu_pins: cx.new(|_| PinnedActions::default()),
             file_ops,
             _subscriptions: subscriptions,
         };
@@ -306,6 +309,17 @@ impl Workspace {
         self.active_panel().read(cx).active_pane().clone()
     }
 
+    pub fn pinned_actions<'a>(&self, cx: &'a gpui_kit::App) -> &'a PinnedActions {
+        self.menu_pins.read(cx)
+    }
+
+    pub fn set_pinned_actions(&mut self, pins: PinnedActions, cx: &mut Context<Self>) {
+        self.menu_pins.update(cx, |current, cx| {
+            *current = pins;
+            cx.notify();
+        });
+    }
+
     pub fn file_operations(&self) -> &Entity<FileOpsQueue> {
         &self.file_ops
     }
@@ -380,6 +394,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        panel.update(cx, |panel, _| {
+            panel.attach_menu_pins(self.menu_pins.clone())
+        });
         let focus = panel.read(cx).focus_handle().clone();
         let panel_events =
             cx.subscribe_in(

@@ -105,6 +105,7 @@ macro_rules! commands {
             cx.bind_keys([
                 $($(KeyBinding::new($key, $action, Some($context)),)*)*
             ]);
+            bind_context_menu_keys(cx);
         }
     };
 }
@@ -122,7 +123,7 @@ commands! {
     "New file" => NewFile [PANEL: "ctrl-alt-n"],
     "New folder" => NewFolder [WORKSPACE: "ctrl-shift-n"],
     "Open in terminal" => OpenInTerminal [PANEL: "ctrl-shift-t"],
-    "Open context menu" => OpenContextMenu [LIST: "shift-f10"],
+    "Open context menu" => OpenContextMenu [LIST: "shift-f10", LIST: "menu"],
     "Rename" => Rename [LIST: "f2"],
     "Move to trash" => TrashSelected [LIST: "delete"],
     "Copy" => CopySelection [LIST: "ctrl-c"],
@@ -181,4 +182,17 @@ pub fn bind_search_keys(cx: &mut App) {
         KeyBinding::new("alt-i", ToggleSearchIgnored, Some(SEARCH)),
         KeyBinding::new("alt-h", ToggleSearchHidden, Some(SEARCH)),
     ]);
+}
+
+pub const CONTEXT_MENU: &str = "ContextMenu";
+pub const PIN_MENU_ACTION_KEY: &str = "alt-p";
+
+actions!(context_menu, [ToggleMenuPin]);
+
+fn bind_context_menu_keys(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new(
+        PIN_MENU_ACTION_KEY,
+        ToggleMenuPin,
+        Some(CONTEXT_MENU),
+    )]);
 }
