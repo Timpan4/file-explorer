@@ -1,5 +1,5 @@
 use super::atomic::{load, save, save_error};
-use super::stored_path::StoredPath;
+use super::stored_path::{StoredPath, lenient_path};
 use super::{LoadOutcome, Locations};
 use crate::FsError;
 use file_explorer_core::Bookmark;
@@ -26,7 +26,7 @@ pub fn save_bookmarks(locations: &Locations, bookmarks: &[Bookmark]) -> Result<(
             .iter()
             .map(|bookmark| {
                 Ok(StoredBookmark {
-                    path: StoredPath::encode(&bookmark.path)?,
+                    path: Some(StoredPath::encode(&bookmark.path)?),
                 })
             })
             .collect::<io::Result<_>>()?;
@@ -42,7 +42,8 @@ struct StoredBookmarks {
 
 #[derive(Deserialize, Serialize)]
 struct StoredBookmark {
-    path: StoredPath,
+    #[serde(default, deserialize_with = "lenient_path")]
+    path: Option<StoredPath>,
 }
 
 fn decode_bookmarks(stored: StoredBookmarks) -> io::Result<(Vec<Bookmark>, usize)> {
@@ -51,7 +52,7 @@ fn decode_bookmarks(stored: StoredBookmarks) -> io::Result<(Vec<Bookmark>, usize
         .bookmarks
         .into_iter()
         .filter_map(|bookmark| {
-            let path = bookmark.path.decode()?;
+            let path = bookmark.path?.decode()?;
             let label = path
                 .file_name()
                 .unwrap_or(path.as_os_str())
@@ -82,6 +83,47 @@ mod tests {
             path: path.into(),
             label: label.into(),
         }
+    }
+
+    #[test]
+    fn malformed_path_containers_drop_only_their_bookmarks() {
+        let root = tempdir().unwrap();
+        let locations = locations(root.path());
+        fs::create_dir(&locations.config_dir).unwrap();
+        let stored = json!({ "schema_version": 1, "bookmarks": [
+            {"path": null},
+            {},
+            {"path": "2f61"},
+            {"path": {"bytes": "2f61"}},
+        ]});
+        fs::write(
+            locations.config_dir.join(BOOKMARKS_FILE),
+            serde_json::to_vec(&stored).unwrap(),
+        )
+        .unwrap();
+        let loaded = load_bookmarks(&locations);
+        assert_eq!(loaded.value, [bookmark("/a", "a")]);
+        assert!(loaded.warning.unwrap().contains("3 invalid entries"));
+    }
+
+    #[test]
+    fn special_or_linked_stores_are_refused_without_blocking() {
+        use rustix::fs::{CWD, FileType, Mode, mknodat};
+        let root = tempdir().unwrap();
+        let locations = locations(root.path());
+        fs::create_dir(&locations.config_dir).unwrap();
+        let path = locations.config_dir.join(BOOKMARKS_FILE);
+        // No writer exists, so a blocking open would hang this test.
+        mknodat(CWD, &path, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).unwrap();
+        let warning = load_bookmarks(&locations).warning.unwrap();
+        assert!(warning.contains("expected a regular file"), "{warning}");
+
+        fs::remove_file(&path).unwrap();
+        let real = root.path().join("real.json");
+        fs::write(&real, br#"{"schema_version": 1, "bookmarks": []}"#).unwrap();
+        std::os::unix::fs::symlink(&real, &path).unwrap();
+        let warning = load_bookmarks(&locations).warning.unwrap();
+        assert!(warning.contains("expected a regular file"), "{warning}");
     }
 
     #[test]

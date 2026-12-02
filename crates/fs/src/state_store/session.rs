@@ -1,5 +1,5 @@
 use super::atomic::{load, save, save_error};
-use super::stored_path::StoredPath;
+use super::stored_path::{StoredPath, lenient_path};
 use super::{LoadOutcome, Locations};
 use crate::FsError;
 use file_explorer_core::menu::{PinnedActions, is_pinnable_action_id};
@@ -69,7 +69,8 @@ struct StoredPanel {
 
 #[derive(Deserialize, Serialize)]
 struct StoredTab {
-    dir: StoredPath,
+    #[serde(default, deserialize_with = "lenient_path")]
+    dir: Option<StoredPath>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -92,7 +93,7 @@ impl StoredSession {
                     .iter()
                     .map(|tab| {
                         Ok(StoredTab {
-                            dir: StoredPath::encode(&tab.dir)?,
+                            dir: Some(StoredPath::encode(&tab.dir)?),
                         })
                     })
                     .collect::<io::Result<_>>()?;
@@ -130,7 +131,9 @@ fn decode_session(stored: StoredSession) -> io::Result<(Option<SessionSnapshot>,
     let (panels, active_panel) = retain_selection(stored.panels, stored.active_panel, |panel| {
         let count = panel.tabs.len();
         let (tabs, active_tab) = retain_selection(panel.tabs, panel.active_tab, |tab| {
-            tab.dir.decode().map(|dir| TabSnapshot { dir })
+            tab.dir
+                .and_then(StoredPath::decode)
+                .map(|dir| TabSnapshot { dir })
         });
         dropped += count - tabs.len();
         let view_mode = match panel.view_mode {
@@ -254,6 +257,32 @@ mod tests {
         assert_eq!(
             actual.panels[1].tabs[1].dir.as_os_str(),
             raw_path.as_os_str()
+        );
+    }
+
+    #[test]
+    fn malformed_tab_path_containers_drop_only_their_tabs() {
+        let root = tempdir().unwrap();
+        let locations = locations(root.path());
+        let snapshot = session("/selected".into());
+        save_session(&locations, &snapshot).unwrap();
+        let path = locations.state_dir.join(SESSION_FILE);
+        let mut stored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        stored["panels"][0]["tabs"][0]["dir"] = Value::Null;
+        stored["panels"][1]["tabs"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("dir");
+        fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
+        let loaded = load_session(&locations);
+        assert!(loaded.warning.unwrap().contains("2 invalid entries"));
+        let restored = loaded.value.unwrap();
+        assert_eq!(restored.panels.len(), 1);
+        assert_eq!(
+            restored.panels[0].tabs,
+            [TabSnapshot {
+                dir: "/selected".into()
+            }]
         );
     }
 

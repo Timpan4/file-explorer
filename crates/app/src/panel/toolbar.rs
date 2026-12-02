@@ -17,9 +17,10 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
-    AnyElement, Context, Div, Entity, Focusable as _, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, Pixels, Stateful, StatefulInteractiveElement as _,
-    Styled as _, Window, container_query, div, prelude::FluentBuilder as _, px,
+    AnyElement, AppContext as _, Context, Div, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ParentElement as _, Pixels, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Window, container_query, div,
+    prelude::FluentBuilder as _, px,
 };
 use std::path::{Path, PathBuf};
 
@@ -128,13 +129,70 @@ impl Panel {
     }
 
     pub(super) fn edit_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let dir = self.active_pane().read(cx).dir().display().to_string();
+        let dir = self.active_pane().read(cx).dir().to_path_buf();
+        let text = dir.display().to_string();
         self.editing_address = true;
         self.address.update(cx, |input, cx| {
-            input.set_value(dir, window, cx);
+            input.set_value(text.clone(), window, cx);
             input.focus(window, cx);
         });
+        self.address_origin = Some((text, dir));
         cx.notify();
+    }
+
+    /// The folder typed in the address bar. The prefilled text stands for the exact
+    /// folder it was made from, which display text loses for names not in UTF-8.
+    fn address_target(&self, typed: &str) -> PathBuf {
+        match &self.address_origin {
+            Some((text, dir)) if text == typed => dir.clone(),
+            _ => expand_home(typed.trim()),
+        }
+    }
+
+    /// Opens `target` once a background check finds a folder there. The result is
+    /// dropped if the tab, the editing state, or the typed text changed meanwhile.
+    fn open_address(
+        &mut self,
+        typed: String,
+        target: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.active_pane().entity_id();
+        let check = cx.background_spawn({
+            let target = target.clone();
+            async move {
+                match std::fs::metadata(&target) {
+                    Ok(metadata) if metadata.is_dir() => Ok(true),
+                    // The pane resolves the archive and reports a bad inner path.
+                    _ if file_explorer_fs::archive::could_be_archive(&target) => Ok(true),
+                    result => result.map(|metadata| metadata.is_dir()),
+                }
+            }
+        });
+        self.address_check = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = check.await;
+            this.update_in(cx, |this, window, cx| {
+                let current = this.active_pane().entity_id() == pane
+                    && this.editing_address
+                    && this.address.read(cx).value() == typed.as_str();
+                if !current {
+                    return;
+                }
+                match result {
+                    Ok(true) => {
+                        this.editing_address = false;
+                        this.navigate(target, window, cx);
+                    }
+                    Ok(false) => this.error = Some(format!("Not a folder: {}", target.display())),
+                    Err(error) => {
+                        this.error = Some(format!("Cannot open {}: {error}", target.display()))
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     fn stop_editing_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -153,14 +211,8 @@ impl Panel {
         match event {
             InputEvent::PressEnter { .. } => {
                 let typed = input.read(cx).value().to_string();
-                let target = expand_home(typed.trim());
-                if file_explorer_fs::archive::could_be_archive(&target) || target.is_dir() {
-                    self.editing_address = false;
-                    self.navigate(target, window, cx);
-                } else {
-                    self.error = Some(format!("Not a folder: {}", target.display()));
-                }
-                cx.notify();
+                let target = self.address_target(&typed);
+                self.open_address(typed, target, window, cx);
             }
             InputEvent::Blur => {
                 self.editing_address = false;

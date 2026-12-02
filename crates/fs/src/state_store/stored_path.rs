@@ -56,3 +56,12 @@ impl StoredPath {
         path.is_absolute().then_some(path)
     }
 }
+
+/// Reads a path container that may be missing, null or the wrong shape as `None`,
+/// so only the entry holding it is dropped.
+pub(super) fn lenient_path<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<StoredPath>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
+}

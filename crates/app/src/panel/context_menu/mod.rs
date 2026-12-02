@@ -100,14 +100,13 @@ impl Panel {
         };
         let (row, x) = match self.view_mode {
             ViewMode::Details => (position, bounds.left()),
-            // The grid's padding and gaps stay private to `file_grid`, so x steps by the
-            // tile alone and lands left of the tile's right edge by the padding plus one
-            // gap per column, which keeps it on the tile for the first `tile / gap - 1`
-            // columns.
             ViewMode::Grid(density) => {
-                let cols = self.grid.columns();
-                let tile = px(f32::from(density.tile_px()));
-                let x = bounds.left() + tile * (position % cols + 1) as f32;
+                let layout = self
+                    .grid
+                    .layout()
+                    .unwrap_or_else(|| GridLayout::fit(bounds.size.width, density));
+                let cols = layout.cols.max(1);
+                let x = bounds.left() + px(layout.tile_anchor_x(position % cols));
                 (position / cols, x.min(bounds.right()))
             }
         };

@@ -91,10 +91,24 @@ impl Thumbnails {
         });
     }
 
-    /// Stops every running request, for example when the grid closes.
-    pub fn cancel(&mut self) {
+    /// Stops every running request, for example when the grid closes. No tile is
+    /// visible then, so the cache shrinks back to [`CAPACITY`].
+    pub fn cancel(&mut self, cx: &mut App) {
         self.cancel_requests();
         self.scope = None;
+        self.visible = 0;
+        self.trim(cx);
+    }
+
+    /// Evicts the least recently used results beyond what the visible tiles need.
+    /// Not called while the grid renders: `uniform_list` also renders a single row
+    /// to measure it, which would report far fewer visible tiles than are shown.
+    fn trim(&mut self, cx: &mut App) {
+        while self.entries.len() > CAPACITY.max(self.visible) {
+            if let Some((_, Some(image))) = self.entries.pop_front() {
+                release_image(image, cx);
+            }
+        }
     }
 
     fn cancel_requests(&mut self) {
@@ -164,11 +178,7 @@ impl Thumbnails {
             Err(_) => None,
         };
         self.entries.push_back((key, image));
-        while self.entries.len() > CAPACITY.max(self.visible) {
-            if let Some((_, Some(image))) = self.entries.pop_front() {
-                release_image(image, cx);
-            }
-        }
+        self.trim(cx);
         cx.notify();
     }
 
@@ -196,4 +206,43 @@ impl Drop for Thumbnails {
 /// update that window is absent from the app's window list.
 fn release_image(image: Arc<RenderImage>, cx: &mut App) {
     cx.defer(move |cx| cx.drop_image(image, None));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CAPACITY, Thumbnails};
+    use file_explorer_fs::thumbnails::ThumbnailKey;
+    use gpui_kit::{AppContext as _, TestAppContext};
+    use std::path::Path;
+
+    fn key(index: usize) -> ThumbnailKey {
+        ThumbnailKey {
+            path: Path::new("/pictures").join(format!("{index}.png")),
+            modified: None,
+            size: 0,
+            max_edge: 64,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn closing_the_grid_shrinks_the_cache_to_capacity(cx: &mut TestAppContext) {
+        let thumbnails = cx.new(Thumbnails::new);
+        let wide = CAPACITY + 40;
+        cx.update(|cx| {
+            thumbnails.update(cx, |thumbnails, cx| {
+                // A viewport with more tiles than the capacity keeps them all.
+                thumbnails.enter(Path::new("/pictures"), 64, wide);
+                thumbnails
+                    .entries
+                    .extend((0..wide).map(|index| (key(index), None)));
+                thumbnails.trim(cx);
+                assert_eq!(thumbnails.entries.len(), wide);
+
+                thumbnails.cancel(cx);
+                assert_eq!(thumbnails.entries.len(), CAPACITY);
+                assert!(thumbnails.cached(&key(wide - 1)).is_some());
+                assert!(thumbnails.cached(&key(0)).is_none());
+            })
+        });
+    }
 }

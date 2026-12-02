@@ -72,10 +72,30 @@ impl std::fmt::Display for FsError {
     }
 }
 
-impl std::error::Error for FsError {}
+impl std::error::Error for FsError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 impl From<std::io::Error> for FsError {
     fn from(error: std::io::Error) -> Self {
         Self::Io(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FsError;
+    use std::error::Error as _;
+
+    #[test]
+    fn io_errors_expose_their_source() {
+        let error = FsError::from(std::io::Error::other("disk"));
+        assert_eq!(error.source().map(ToString::to_string), Some("disk".into()));
+        assert!(FsError::Cancelled.source().is_none());
     }
 }

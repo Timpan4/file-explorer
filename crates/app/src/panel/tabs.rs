@@ -84,10 +84,19 @@ impl Panel {
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.active = index;
+        self.reveal_tab(index);
         self.editing_address = false;
         self.sync_filter(window, cx);
         self.focus_list(window, cx);
         cx.notify();
+    }
+
+    /// Scrolls the tab strip on its next layout so tab `index` is in view. Only on
+    /// activation, so scrolling the strip by hand is not undone.
+    fn reveal_tab(&self, index: usize) {
+        // The strip's children: the leading inset, then each tab's cell, with a gap
+        // before every tab after the first (see `render_tabs`).
+        self.tab_scroll.scroll_to_item(1 + 2 * index);
     }
 
     pub(super) fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -176,6 +185,7 @@ impl Panel {
         match self.tab_index(active) {
             Some(index) => {
                 self.active = index;
+                self.reveal_tab(index);
                 cx.notify();
             }
             None => {
@@ -230,11 +240,11 @@ impl Panel {
         let theme = cx.theme();
         let panel = cx.weak_entity();
         let sole = self.tabs.len() == 1;
-        let others_closable = |id: EntityId| {
-            self.tabs
-                .iter()
-                .any(|tab| tab.pane.entity_id() != id && !tab.pane.read(cx).is_locked())
-        };
+        let unlocked = self
+            .tabs
+            .iter()
+            .filter(|tab| !tab.pane.read(cx).is_locked())
+            .count();
         let tabs: Vec<_> = self
             .tabs
             .iter()
@@ -242,13 +252,10 @@ impl Panel {
             .map(|(index, tab)| {
                 let id = tab.pane.entity_id();
                 let pane = tab.pane.read(cx);
-                (
-                    index,
-                    id,
-                    pane.title(),
-                    pane.is_locked(),
-                    others_closable(id),
-                )
+                let locked = pane.is_locked();
+                // Some tab other than this one is unlocked.
+                let others_closable = unlocked > usize::from(!locked);
+                (index, id, pane.title(), locked, others_closable)
             })
             .collect();
         // The strip paints the window sheet itself, everywhere but under the
@@ -273,12 +280,15 @@ impl Panel {
                 this.open_tab(dir, window, cx);
             }));
         let frame = self.frame;
+        let close_window = cx.weak_entity();
         let tabs = div()
             .id("tabs")
             .flex()
             .min_w_0()
             .h_full()
             .overflow_x_scroll()
+            .track_scroll(&self.tab_scroll)
+            // `reveal_tab` counts on this order of children.
             .child(sheet(TAB_INSET))
             .children(
                 tabs.into_iter()
@@ -435,7 +445,11 @@ impl Panel {
                         .h_full()
                         .rounded_tr(frame.corners.top_right)
                         .bg(glass.sheet)
-                        .child(WindowControls),
+                        .child(WindowControls::new(move |_, cx| {
+                            close_window
+                                .update(cx, |_, cx| cx.emit(PanelEvent::CloseWindow))
+                                .ok();
+                        })),
                 )
             })
     }
@@ -475,6 +489,7 @@ impl Panel {
             self.insert_pane(self.tabs.len(), pane, window, cx);
         }
         self.active = active;
+        self.reveal_tab(active);
         self.sync_filter(window, cx);
     }
 }

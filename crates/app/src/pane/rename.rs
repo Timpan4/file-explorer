@@ -175,13 +175,21 @@ impl Pane {
     /// unchanged names close the editor without touching the filesystem.
     fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.submit_rename(cx) {
-            self.cancel_rename(window, cx);
+            self.close_rename(window, cx);
         }
     }
 
-    /// Closes the editor without renaming. The list takes focus back if the
-    /// editor had it.
+    /// Closes the editor without renaming (Escape). Once the filesystem rename has
+    /// started it can no longer be cancelled, so the editor stays until it ends.
     pub fn cancel_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rename.as_ref().is_some_and(|rename| rename.committing) {
+            return;
+        }
+        self.close_rename(window, cx);
+    }
+
+    /// Closes the editor. The list takes focus back if the editor had it.
+    fn close_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(rename) = self.rename.take() else {
             return;
         };
@@ -252,7 +260,7 @@ impl Pane {
         match result {
             Ok(target) => {
                 if current {
-                    self.cancel_rename(window, cx);
+                    self.close_rename(window, cx);
                 }
                 if self.dir() == request.dir {
                     // Follow the entry to its new name unless the user moved on, for

@@ -27,7 +27,7 @@ This ADR is required because it changes destructive file operation behavior.
 
 ### Commit points
 
-- **Same-filesystem move.** Use `rustix::fs::renameat_with(..., RenameFlags::NOREPLACE)`. The kernel checks and creates the name in one step, so a conflict returns `EEXIST` and no check-then-rename race exists. If the filesystem rejects the flag, the item fails with an error naming the action and path. The app does not fall back to a separate existence check.
+- **Same-filesystem move.** Use `rustix::fs::renameat_with(..., RenameFlags::NOREPLACE)`. The kernel checks and creates the name in one step, so a conflict returns `EEXIST` and no check-then-rename race exists. If the filesystem rejects the flag, the item fails with an error naming the action and path. The app does not fall back to a separate existence check. Before each rename attempt, including after a conflict prompt, the source name must still resolve to the device and inode selected at the start. If it does not, the item fails and nothing moves. This narrows the window for a replaced source but cannot close it, because no rename call compares the entry it moves.
 - **Copy.** Stage the copy in a private, dot-prefixed staging directory on the destination filesystem, with mode `0700`. Staging on the destination filesystem keeps the final publish a same-filesystem rename.
   - Regular files are copied with progress and cancellation checks between chunks. Mode bits and modification times are preserved. Extended attributes and ACLs are not copied in v1.
   - Directories are recreated. Hard links are copied as separate files in v1.

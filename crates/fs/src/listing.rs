@@ -15,7 +15,7 @@ pub fn list_directory(dir: &Path, cancel: &CancelFlag) -> Result<Vec<Entry>, FsE
         }
         let item = item?;
         let kind = match item.file_type() {
-            Ok(file_type) => kind_of(file_type, &item.path()),
+            Ok(file_type) => kind_of(file_type, &item),
             Err(_) => EntryKind::Other,
         };
         entries.push(Entry::from_raw(item.file_name(), kind));
@@ -23,13 +23,14 @@ pub fn list_directory(dir: &Path, cancel: &CancelFlag) -> Result<Vec<Entry>, FsE
     Ok(entries)
 }
 
-fn kind_of(file_type: FileType, path: &Path) -> EntryKind {
+fn kind_of(file_type: FileType, item: &fs::DirEntry) -> EntryKind {
     if file_type.is_dir() {
         EntryKind::Directory
     } else if file_type.is_file() {
         EntryKind::File
     } else if file_type.is_symlink() {
-        match fs::metadata(path) {
+        // Only links need a full path, so plain entries skip the allocation.
+        match fs::metadata(item.path()) {
             Ok(target) if target.is_dir() => EntryKind::SymlinkToDirectory,
             _ => EntryKind::Symlink,
         }

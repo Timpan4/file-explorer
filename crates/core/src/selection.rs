@@ -52,7 +52,11 @@ impl Selection {
     pub fn select_all(&mut self, rows: &[u32]) {
         self.selected = rows.iter().copied().collect();
         self.anchor = rows.first().copied();
-        self.cursor = self.cursor.or(self.anchor);
+        // A cursor outside these rows would leave no visible focus.
+        self.cursor = self
+            .cursor
+            .filter(|cursor| self.selected.contains(cursor))
+            .or(self.anchor);
     }
 
     /// Selects only `entry` and moves the cursor there.
@@ -234,6 +238,18 @@ mod tests {
         assert_eq!(selection.selected_in(&ROWS), vec![4, 0]);
         selection.click(&ROWS, 0, true, false);
         assert_eq!(selection.selected_in(&ROWS), vec![0]);
+    }
+
+    #[test]
+    fn select_all_keeps_the_cursor_only_when_visible() {
+        let mut selection = Selection::default();
+        selection.select_only(2);
+        selection.select_all(&[4, 2]);
+        assert_eq!(selection.cursor(), Some(2));
+        selection.select_all(&[4, 0]);
+        assert_eq!(selection.cursor(), Some(4));
+        selection.select_all(&[]);
+        assert_eq!(selection.cursor(), None);
     }
 
     #[test]

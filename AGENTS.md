@@ -15,7 +15,7 @@ Before implementation changes, skim the [docs index](docs/README.md) and the ADR
 
 - `Pane` owns one tab's state: history, listing, projected rows, selection, load generation, cancel flag.
 - `Workspace` owns tabs, the address and filter inputs, the sidebar, and routes actions to the active pane.
-- Filesystem calls run in `cx.background_spawn`. Results carry the load generation; stale results are dropped.
+- Filesystem calls run in `cx.background_spawn`. Results carry the load generation; stale results are dropped. File transfers are the exception: they can block for minutes (or on a conflict prompt), so they run on their own `file-transfer` thread and never hold a shared background worker.
 - Listing is two-pass: names and kinds first (no `stat`), then sizes and dates. Keep expensive enrichment (icons, thumbnails, Git, previews, search indexes) off the first pass and cancelable.
 - Same-folder refresh keeps the current rows visible and swaps in one step. Selection carries across refresh by entry name.
 

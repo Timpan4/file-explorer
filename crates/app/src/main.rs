@@ -15,7 +15,14 @@ fn main() {
     let start = std::env::args_os()
         .nth(1)
         .map(PathBuf::from)
-        .and_then(|path| path.canonicalize().ok());
+        .and_then(|path| match path.canonicalize() {
+            Ok(path) => Some(path),
+            Err(error) => {
+                // Start anyway, as with no folder given, but say why.
+                eprintln!("file-explorer: cannot open {}: {error}", path.display());
+                None
+            }
+        });
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
@@ -60,7 +67,7 @@ fn open_window(startup: StartupState, cx: &mut App) {
         window_background: WindowBackgroundAppearance::Blurred,
         ..Default::default()
     };
-    cx.open_window(options, |window, cx| {
+    let opened = cx.open_window(options, |window, cx| {
         // Wayland reads the title from here, not from `TitlebarOptions`.
         window.set_window_title(APP_TITLE);
         // Wayland reports appearance per window, so sync from the window and
@@ -74,6 +81,9 @@ fn open_window(startup: StartupState, cx: &mut App) {
         // which would cover the backdrop the sheet and the content well let
         // through. `gpui_kit::open_window` offers no way to clear that fill.
         cx.new(|cx| Root::new(workspace, window, cx).bg(transparent_black()))
-    })
-    .expect("failed to open the main window");
+    });
+    if let Err(error) = opened {
+        eprintln!("file-explorer: cannot open the main window: {error:#}");
+        cx.quit();
+    }
 }

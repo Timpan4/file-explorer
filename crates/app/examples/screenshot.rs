@@ -308,7 +308,7 @@ fn main() -> anyhow::Result<()> {
             };
             if select > 0 {
                 pane.move_cursor_to(1, false, cx);
-                pane.move_cursor(select as isize - 1, true, cx);
+                pane.move_cursor_to(select, true, cx);
             }
         });
     })?;

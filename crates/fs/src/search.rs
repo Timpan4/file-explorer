@@ -28,7 +28,9 @@ pub struct SearchStats {
     pub scanned: usize,
     /// Candidates passed to `on_batch`.
     pub emitted: usize,
-    /// Subfolders that could not be listed. They still appear as candidates.
+    /// Folders that could not be listed in full: the listing failed, an entry could
+    /// not be read, or an entry's type was unknown. Each counts once. A failed
+    /// subfolder still appears as a candidate.
     pub unreadable_dirs: usize,
     pub cancelled: bool,
     /// The walk stopped at `max_results`.
@@ -39,7 +41,8 @@ pub struct SearchStats {
 /// matching entries to `on_batch` as one non-empty batch.
 ///
 /// Symlinks are reported but never followed, so link loops cannot recurse. A
-/// subfolder that cannot be read is counted in `unreadable_dirs` and skipped.
+/// subfolder that cannot be read is counted in `unreadable_dirs` and skipped; one
+/// read only in part keeps its readable entries and is counted too.
 /// Cancellation returns `Ok` with `cancelled` set and keeps the batches already sent.
 /// Returns `Err` only when `root` itself cannot be listed.
 pub fn walk_search(
@@ -69,6 +72,7 @@ pub fn walk_search(
         is_root = false;
 
         let mut batch = Vec::new();
+        let mut partial = false;
         for item in items {
             if cancel.load(Ordering::Relaxed) {
                 stats.cancelled = true;
@@ -76,6 +80,7 @@ pub fn walk_search(
                 return Ok(stats);
             }
             let Ok(item) = item else {
+                partial = true;
                 continue;
             };
             stats.scanned += 1;
@@ -84,7 +89,13 @@ pub fn walk_search(
                 continue;
             }
             // file_type() comes from d_type and never follows a symlink.
-            let is_dir = item.file_type().is_ok_and(|kind| kind.is_dir());
+            let is_dir = match item.file_type() {
+                Ok(kind) => kind.is_dir(),
+                Err(_) => {
+                    partial = true;
+                    false
+                }
+            };
             if is_dir && !opts.include_ignored && IGNORED_DIRS.contains(&name.as_str()) {
                 continue;
             }
@@ -113,6 +124,7 @@ pub fn walk_search(
                 is_dir,
             });
         }
+        stats.unreadable_dirs += usize::from(partial);
         flush(&mut batch, &mut stats, &mut on_batch);
     }
     Ok(stats)

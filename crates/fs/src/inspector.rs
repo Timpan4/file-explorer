@@ -13,7 +13,9 @@ use std::time::SystemTime;
 pub struct InspectLimits {
     /// Most bytes of a text file to read and show.
     pub max_text_bytes: usize,
-    /// Largest image file, in bytes, to read for decoding.
+    /// Largest image file, in bytes, to read for decoding. Every file's first 16
+    /// bytes are read to detect its type, even when this or `max_text_bytes` is
+    /// smaller.
     pub max_image_bytes: u64,
     /// Largest decoded image, in pixels (width times height).
     pub max_image_pixels: u64,
@@ -122,10 +124,13 @@ pub fn inspect(
     };
     inspection.preview = match kind {
         InspectKind::Directory => PreviewContent::Directory,
-        InspectKind::Symlink => {
-            inspection.symlink_target = fs::read_link(path).ok().map(PathBuf::into_os_string);
-            PreviewContent::Symlink
-        }
+        InspectKind::Symlink => match fs::read_link(path) {
+            Ok(target) => {
+                inspection.symlink_target = Some(target.into_os_string());
+                PreviewContent::Symlink
+            }
+            Err(error) => PreviewContent::Error(format!("could not read link: {error}")),
+        },
         InspectKind::File => preview_file(path, limits, cancel)?,
         special => PreviewContent::Unsupported(special_label(special).to_owned()),
     };
@@ -227,9 +232,9 @@ fn preview_file(
         Err(error) => return Ok(PreviewContent::Error(format!("could not open: {error}"))),
     };
     // st_size is not trusted for how much to read: /proc and /sys files report 0.
-    let text_cap = limits.max_text_bytes.saturating_add(1);
+    // Only the signature is read before the type picks which budget applies.
     let mut buffer = Vec::new();
-    if let Err(error) = read_bounded(&mut file, &mut buffer, text_cap.max(SNIFF_LEN), cancel) {
+    if let Err(error) = read_bounded(&mut file, &mut buffer, SNIFF_LEN, cancel) {
         return read_failure(error);
     }
 
@@ -249,9 +254,13 @@ fn preview_file(
                 size: buffer.len() as u64,
             });
         }
-        return Ok(decode_image(buffer, format, limits.max_image_pixels));
+        return decode_image(buffer, format, limits.max_image_pixels, cancel);
     }
 
+    let text_cap = limits.max_text_bytes.saturating_add(1);
+    if let Err(error) = read_bounded(&mut file, &mut buffer, text_cap, cancel) {
+        return read_failure(error);
+    }
     let truncated = buffer.len() > limits.max_text_bytes;
     buffer.truncate(limits.max_text_bytes);
     if buffer.contains(&0) {
@@ -296,11 +305,17 @@ fn text_preview(buffer: Vec<u8>, truncated: bool) -> PreviewContent {
     let text = match String::from_utf8(buffer) {
         Ok(text) => text,
         Err(error) => {
-            let utf8 = error.utf8_error();
             let mut bytes = error.into_bytes();
-            if truncated && utf8.error_len().is_none() {
-                // Only the last character was cut by the limit.
-                bytes.truncate(utf8.valid_up_to());
+            if truncated {
+                // Drop a final character the limit cut, even after earlier bad bytes.
+                let cut = bytes.utf8_chunks().last().map_or(0, |chunk| {
+                    let tail = chunk.invalid();
+                    match std::str::from_utf8(tail) {
+                        Err(error) if error.error_len().is_none() => tail.len(),
+                        _ => 0,
+                    }
+                });
+                bytes.truncate(bytes.len() - cut);
             }
             String::from_utf8_lossy(&bytes).into_owned()
         }
@@ -323,9 +338,20 @@ fn image_format(prefix: &[u8]) -> Option<image::ImageFormat> {
     .then_some(format)
 }
 
-fn decode_image(bytes: Vec<u8>, format: image::ImageFormat, max_pixels: u64) -> PreviewContent {
+/// Checks `cancel` between stages; the decode call itself cannot be interrupted.
+fn decode_image(
+    bytes: Vec<u8>,
+    format: image::ImageFormat,
+    max_pixels: u64,
+    cancel: &CancelFlag,
+) -> Result<PreviewContent, FsError> {
     use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
-    let failure = || PreviewContent::Error(format!("could not decode {format:?} image"));
+    let failure = || {
+        Ok(PreviewContent::Error(format!(
+            "could not decode {format:?} image"
+        )))
+    };
+    check(cancel)?;
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     // max_alloc is non-strict in `image`; the dimension check below is the real bound.
     reader.limits(Limits::default());
@@ -334,28 +360,31 @@ fn decode_image(bytes: Vec<u8>, format: image::ImageFormat, max_pixels: u64) -> 
     };
     let (width, height) = decoder.dimensions();
     if u64::from(width) * u64::from(height) > max_pixels {
-        return PreviewContent::Unsupported(format!(
+        return Ok(PreviewContent::Unsupported(format!(
             "image is {width}x{height}, over the {max_pixels} pixel limit"
-        ));
+        )));
     }
     let orientation = decoder.orientation().ok();
+    check(cancel)?;
     let Ok(mut image) = DynamicImage::from_decoder(decoder) else {
         return failure();
     };
+    check(cancel)?;
     if let Some(orientation) = orientation {
         image.apply_orientation(orientation);
     }
+    check(cancel)?;
     let rgba = image.into_rgba8();
     let (width, height) = rgba.dimensions();
     let mut bgra_pixels = rgba.into_raw();
     for pixel in bgra_pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
-    PreviewContent::Image {
+    Ok(PreviewContent::Image {
         width,
         height,
         bgra_pixels,
-    }
+    })
 }
 
 fn check(cancel: &CancelFlag) -> Result<(), FsError> {
@@ -464,6 +493,32 @@ mod tests {
         assert!(matches!(
             run(&path, &limits).preview,
             PreviewContent::Text { text, truncated: false, .. } if text == "aébc"
+        ));
+    }
+
+    #[test]
+    fn truncation_drops_a_cut_tail_after_earlier_invalid_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.txt");
+        // A stray Latin-1 byte, then "é" cut in half by a 6-byte limit.
+        fs::write(&path, b"caf\xe9 \xc3\xa9!").unwrap();
+        let limits = InspectLimits {
+            max_text_bytes: 6,
+            ..LIMITS
+        };
+        assert!(matches!(
+            run(&path, &limits).preview,
+            PreviewContent::Text { text, truncated: true, .. } if text == "caf\u{fffd} "
+        ));
+        // A trailing invalid byte that the limit did not cut stays visible.
+        fs::write(&path, b"ab\xff\xff").unwrap();
+        let limits = InspectLimits {
+            max_text_bytes: 3,
+            ..LIMITS
+        };
+        assert!(matches!(
+            run(&path, &limits).preview,
+            PreviewContent::Text { text, truncated: true, .. } if text == "ab\u{fffd}"
         ));
     }
 
@@ -605,6 +660,17 @@ mod tests {
             run(&path, &LIMITS).preview,
             PreviewContent::Error("could not decode Png image".into())
         );
+    }
+
+    #[test]
+    fn cancel_before_decoding_skips_the_decode() {
+        let result = decode_image(
+            png_bytes(2, 1),
+            image::ImageFormat::Png,
+            1024,
+            &AtomicBool::new(true),
+        );
+        assert!(matches!(result, Err(FsError::Cancelled)));
     }
 
     #[test]

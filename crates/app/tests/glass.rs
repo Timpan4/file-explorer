@@ -233,6 +233,19 @@ fn overflowing_tabs_scroll_under_neither_the_window_edge_nor_its_controls(cx: &m
         tab.size.width <= px(200.0),
         "a long name truncates inside the tab's width cap"
     );
+
+    // The active tab scrolls into view, whether opened last or cycled to.
+    let strip_left = bounds(cx, "sidebar").right();
+    let shown = |cx: &mut VisualTestContext, selector: &'static str| {
+        let tab = bounds(cx, selector);
+        tab.left() >= strip_left && tab.right() <= controls.left()
+    };
+    assert!(!shown(cx, "tab-0"), "the strip overflows");
+    assert!(shown(cx, "tab-8"));
+    cx.simulate_keystrokes("ctrl-tab");
+    cx.run_until_parked();
+    assert!(shown(cx, "tab-0"));
+    assert!(!shown(cx, "tab-8"));
 }
 
 #[gpui_kit::test]

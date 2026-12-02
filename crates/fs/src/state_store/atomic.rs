@@ -4,7 +4,7 @@ use crate::transfer::publish::rename_noreplace;
 use serde::{Deserialize, Serialize, de, de::DeserializeOwned};
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, RandomState};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -33,19 +33,32 @@ fn read_state<D: DeserializeOwned, T>(
     path: &Path,
     decode: fn(D) -> io::Result<(T, usize)>,
 ) -> io::Result<Option<(T, usize)>> {
-    let bytes = match path.symlink_metadata() {
-        Ok(metadata) if metadata.is_file() => fs::read(path)?,
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "expected a regular file",
-            ));
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+    let Some(mut file) = open_store(path)? else {
+        return Ok(None);
     };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
     let stored: Versioned<D> = serde_json::from_slice(&bytes)?;
     decode(stored.data).map(Some)
+}
+
+/// Opens the store without following a symlink or blocking on a FIFO, and checks
+/// the open descriptor, so a swap after any earlier check cannot redirect the read.
+fn open_store(path: &Path) -> io::Result<Option<File>> {
+    use rustix::fs::{Mode, OFlags};
+    use rustix::io::Errno;
+    let not_regular = || io::Error::new(io::ErrorKind::InvalidData, "expected a regular file");
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = match rustix::fs::open(path, flags, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(Errno::NOENT) => return Ok(None),
+        Err(Errno::LOOP) => return Err(not_regular()),
+        Err(error) => return Err(error.into()),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(not_regular());
+    }
+    Ok(Some(file))
 }
 
 pub(super) fn load<D: DeserializeOwned, T: Default>(

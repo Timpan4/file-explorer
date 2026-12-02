@@ -156,7 +156,6 @@ impl FileOpsQueue {
         let progress = Arc::new(Mutex::new(None::<TransferProgress>));
         let worker_progress = progress.clone();
         let worker_request = request.clone();
-        let simulated = cx.background_executor().is_test();
         let worker = cx.background_spawn(async move {
             let execute = move || {
                 execute_transfer(
@@ -189,16 +188,17 @@ impl FileOpsQueue {
                 )
             };
 
-            if simulated {
-                // GPUI's deterministic executor polls background and UI tasks on the same thread.
-                let (done, result) = futures::channel::oneshot::channel();
-                std::thread::Builder::new().spawn(move || {
+            // A transfer blocks for as long as it copies or waits on a conflict answer,
+            // so it gets a thread of its own instead of a shared background worker.
+            // GPUI's deterministic test executor also needs this: it polls background
+            // and UI tasks on one thread.
+            let (done, result) = futures::channel::oneshot::channel();
+            std::thread::Builder::new()
+                .name("file-transfer".into())
+                .spawn(move || {
                     done.send(execute()).ok();
                 })?;
-                result.await.map_err(std::io::Error::other)
-            } else {
-                Ok(execute())
-            }
+            result.await.map_err(std::io::Error::other)
         });
 
         self.task = Some(cx.spawn(async move |this, cx| {

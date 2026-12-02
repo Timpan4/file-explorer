@@ -14,8 +14,8 @@ use file_explorer_core::{GridDensity, TransferRequest, ViewMode, menu::PinnedAct
 use gpui_kit::component::input::InputState;
 use gpui_kit::{
     AppContext as _, Context, Corners, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, Rems, Render, SharedString, Styled as _, Subscription,
-    Window, div,
+    IntoElement, ParentElement as _, Pixels, Rems, Render, ScrollHandle, SharedString, Styled as _,
+    Subscription, Task, Window, div,
 };
 use list::GridState;
 use std::path::PathBuf;
@@ -36,6 +36,8 @@ mod toolbar;
 pub(crate) enum PanelEvent {
     /// The panel's last tab was closed.
     Closed,
+    /// The title bar's close control was pressed.
+    CloseWindow,
     /// One of the panel's tabs arrived at a folder.
     Visited(PathBuf),
     FileOperation(FileCommand),
@@ -68,6 +70,10 @@ pub struct Panel {
     address: Entity<InputState>,
     /// The toolbar shows a clickable breadcrumb until the user asks to type a path.
     editing_address: bool,
+    /// The address bar's prefilled text and the folder it was made from.
+    address_origin: Option<(String, PathBuf)>,
+    /// Checks that a typed address is a folder, off the UI thread.
+    address_check: Option<Task<()>>,
     filter: Entity<InputState>,
     /// Last failed action, shown in the bottom bar until the next navigation.
     error: Option<String>,
@@ -83,6 +89,8 @@ pub struct Panel {
     grid: GridState,
     thumbnails: Entity<Thumbnails>,
     frame: FrameEdge,
+    /// The tab strip's horizontal scroll, so an activated tab can be brought into view.
+    tab_scroll: ScrollHandle,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -131,6 +139,8 @@ impl Panel {
             active: 0,
             address,
             editing_address: false,
+            address_origin: None,
+            address_check: None,
             filter,
             error: None,
             context_menu: None,
@@ -143,6 +153,7 @@ impl Panel {
             grid: GridState::default(),
             thumbnails,
             frame: FrameEdge::default(),
+            tab_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         }
@@ -191,7 +202,7 @@ impl Panel {
         match mode {
             ViewMode::Details => {
                 self.thumbnails
-                    .update(cx, |thumbnails, _| thumbnails.cancel());
+                    .update(cx, |thumbnails, cx| thumbnails.cancel(cx));
                 // `Pane` keeps its own handle in step with the cursor only while
                 // details shows, so bring it back to the cursor.
                 let pane = self.active_pane().read(cx);

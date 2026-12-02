@@ -40,8 +40,9 @@ Before hand-off, run the three checks above. They match the Ubuntu job in CI.
 
 `.github/workflows/ci.yml` runs on pull requests to `main` and on pushes to `main`.
 
-- Ubuntu: installs the system libraries, then runs `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`.
-- Windows: runs `cargo test -p file-explorer-core -p file-explorer-fs`. The GPUI app is Linux-first, so the job only checks the portable crates.
+- Ubuntu: installs the system libraries, then runs `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo test --workspace --locked`.
+- Windows: runs `cargo test -p file-explorer-core -p file-explorer-fs --locked`. The GPUI app is Linux-first, so the job only checks the portable crates.
+- Both jobs build against the committed `Cargo.lock`, restore a Cargo cache keyed by OS, toolchain, and lockfile, and stop at an explicit timeout.
 
 ## Dependency policy
 
