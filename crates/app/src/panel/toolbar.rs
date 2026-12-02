@@ -17,8 +17,8 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Div, Entity, Focusable as _, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ParentElement as _, Pixels, Stateful,
+    AnyElement, App, AppContext as _, Context, Div, Entity, Focusable as _,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Stateful,
     StatefulInteractiveElement as _, Styled as _, Window, container_query, div,
     prelude::FluentBuilder as _, px,
 };
@@ -55,6 +55,11 @@ impl Panel {
         let filter = self.active_pane().read(cx).filter().to_string();
         self.filter
             .update(cx, |input, cx| input.set_value(filter, window, cx));
+    }
+
+    /// The text the toolbar's filter field shows.
+    pub fn filter_text(&self, cx: &App) -> String {
+        self.filter.read(cx).value().to_string()
     }
 
     pub fn set_filter(&self, filter: &str, window: &mut Window, cx: &mut Context<Self>) {

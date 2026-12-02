@@ -148,6 +148,12 @@ fn new_folder_clears_the_filter_so_its_rename_shows(cx: &mut TestAppContext) {
         let pane = workspace.read(cx).active_pane(cx);
         let pane = pane.read(cx);
         assert!(pane.filter().is_empty());
+        let panel = workspace.read(cx).active_panel().read(cx);
+        assert_eq!(
+            panel.filter_text(cx),
+            "",
+            "the toolbar shows the cleared filter"
+        );
         assert_eq!(pane.renaming(), Some("New folder"));
         let input: &Entity<InputState> = pane.rename_input("New folder").unwrap();
         assert!(input.focus_handle(cx).is_focused(window));
