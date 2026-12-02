@@ -16,6 +16,8 @@
 //!   --goto TEXT      open the GoTo bar with TEXT typed ("" shows recent folders)
 //!   --inspector      show the inspector dock for the cursor row
 //!   --grid           show the active panel as a grid, waiting for thumbnails to load
+//!   --folder-sizes   show computed folder sizes in Details
+//!   --folder-sizes-pending show Details before the folder size pass runs
 //!   --search TEXT    open the recursive folder search and type TEXT into it, waiting
 //!                    for the walk and ranking to settle
 //!   --lock           lock the active tab, as Ctrl+Shift+L does
@@ -56,10 +58,16 @@ struct Options {
     inspector: bool,
     search: Option<String>,
     grid: bool,
+    folder_sizes: Option<FolderSizes>,
     lock: bool,
     glass: bool,
     context_menu: Option<String>,
     menu_pin: Option<String>,
+}
+
+enum FolderSizes {
+    Computed,
+    Pending,
 }
 
 /// Stands in for the desktop behind a translucent window. The quadrants alternate
@@ -96,7 +104,7 @@ impl Render for Desktop {
 
 fn parse_options() -> Options {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: screenshot <dir> <out.png> [--size WxH] [--scale F] [--light] [--select N] [--filter TEXT] [--split] [--rename] [--visit DIR]... [--palette] [--query TEXT] [--goto TEXT] [--inspector] [--search TEXT] [--grid] [--lock] [--glass] [--context-menu] [--menu-query TEXT] [--menu-pin ID]";
+    let usage = "usage: screenshot <dir> <out.png> [--size WxH] [--scale F] [--light] [--select N] [--filter TEXT] [--split] [--rename] [--visit DIR]... [--palette] [--query TEXT] [--goto TEXT] [--inspector] [--search TEXT] [--grid] [--folder-sizes|--folder-sizes-pending] [--lock] [--glass] [--context-menu] [--menu-query TEXT] [--menu-pin ID]";
     let dir = PathBuf::from(args.next().expect(usage));
     let out = PathBuf::from(args.next().expect(usage));
     let mut options = Options {
@@ -116,6 +124,7 @@ fn parse_options() -> Options {
         inspector: false,
         search: None,
         grid: false,
+        folder_sizes: None,
         lock: false,
         glass: false,
         context_menu: None,
@@ -143,6 +152,8 @@ fn parse_options() -> Options {
             "--inspector" => options.inspector = true,
             "--search" => options.search = Some(value()),
             "--grid" => options.grid = true,
+            "--folder-sizes" => options.folder_sizes = Some(FolderSizes::Computed),
+            "--folder-sizes-pending" => options.folder_sizes = Some(FolderSizes::Pending),
             "--lock" => options.lock = true,
             "--glass" => options.glass = true,
             "--context-menu" => {
@@ -348,6 +359,20 @@ fn main() -> anyhow::Result<()> {
     for _ in 0..2 {
         cx.run_until_parked();
         cx.capture_screenshot(window.into())?;
+    }
+
+    if let Some(folder_sizes) = options.folder_sizes {
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.set_show_folder_sizes(true, cx)
+            })
+        });
+        match folder_sizes {
+            FolderSizes::Computed => cx.run_until_parked(),
+            FolderSizes::Pending => {
+                cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+            }
+        }
     }
 
     let image = cx.capture_screenshot(window.into())?;

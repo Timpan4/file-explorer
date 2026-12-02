@@ -2,6 +2,7 @@
 //! background executor and pass a cancel flag for work that can race navigation.
 
 pub mod create_file;
+mod dir_size;
 pub mod icons;
 pub mod inspector;
 mod listing;
@@ -15,6 +16,7 @@ pub mod transfer;
 mod watch;
 
 pub use create_file::create_file;
+pub use dir_size::{DirSize, dir_size};
 pub use inspector::{FileInspection, InspectKind, InspectLimits, PreviewContent, inspect};
 pub use listing::{list_directory, read_metadata};
 pub use ops::{create_folder, rename, trash};

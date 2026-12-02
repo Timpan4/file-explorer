@@ -6,8 +6,8 @@ use file_explorer_fs::{self as fs, FsError};
 use gpui_kit::{AppContext as _, Context, ScrollStrategy, Task};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 // In a debug projection timing with mixed names and extensions, type sorting
@@ -72,7 +72,7 @@ impl Pane {
 
     fn spawn_reprojection(&mut self, scroll: bool, cx: &mut Context<Self>) {
         let entries = self.listing.entries.clone();
-        let source = Arc::downgrade(&entries);
+        let metadata_revision = self.metadata_revision;
         let worker = self.reproject_worker.clone();
         let view = self.view.clone();
         let listing_generation = self.generation;
@@ -90,7 +90,7 @@ impl Pane {
                 pane.apply_reprojection(
                     listing_generation,
                     reproject_generation,
-                    source,
+                    metadata_revision,
                     projected,
                     scroll,
                     cx,
@@ -104,7 +104,7 @@ impl Pane {
         &mut self,
         listing_generation: u64,
         reproject_generation: u64,
-        source: Weak<[Entry]>,
+        metadata_revision: u64,
         projected: Projection,
         scroll: bool,
         cx: &mut Context<Self>,
@@ -116,10 +116,9 @@ impl Pane {
             return;
         }
         self.reproject_task = None;
-        // Metadata replaces the entries in place. A pending metadata sort must use
-        // that new snapshot even though the view and listing generation still match.
-        if self.view.orders_by_metadata() && !source.ptr_eq(&Arc::downgrade(&self.listing.entries))
-        {
+        // Metadata can land during a sort. Folder size batches, on the other
+        // hand, deliberately wait until their pass finishes to change the order.
+        if self.view.orders_by_metadata() && metadata_revision != self.metadata_revision {
             self.spawn_reprojection(scroll, cx);
             return;
         }
@@ -168,6 +167,7 @@ impl Pane {
                     let mut entries = fs::list_directory(&dir, &cancel)?;
                     if let Some(previous) = previous {
                         Entry::carry_metadata(&previous, &mut entries);
+                        Entry::carry_dir_sizes(&previous, &mut entries);
                     }
                     let projected = Projection::new(view, &entries);
                     Ok::<_, FsError>((Arc::<[Entry]>::from(entries), projected))
@@ -302,6 +302,7 @@ impl Pane {
         }
         // Same entries in the same order, now with metadata, so selection indices hold.
         self.listing.entries = entries;
+        self.metadata_revision += 1;
         if self.view.orders_by_metadata() && self.reproject_task.is_none() {
             match projected {
                 Some(projected) if projected.view == self.view => self.set_projection(projected),
@@ -317,6 +318,7 @@ impl Pane {
         if self.refresh_pending {
             self.load(cx);
         } else {
+            self.start_folder_sizes(cx);
             self.changed(cx);
         }
     }
@@ -387,6 +389,7 @@ impl Pane {
             return;
         }
         self.cancel_reprojection();
+        self.cancel_folder_sizes();
         let message = format!("Cannot open {}: {error}", self.dir().display());
         self.listing = Listing {
             dir: self.dir().to_path_buf(),
@@ -456,7 +459,7 @@ mod tests {
                     pane.apply_reprojection(
                         listing_generation,
                         reproject_generation,
-                        Arc::downgrade(&pane.listing.entries),
+                        pane.metadata_revision,
                         Projection {
                             view,
                             rows: Vec::new(),

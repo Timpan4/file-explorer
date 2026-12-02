@@ -272,17 +272,12 @@ fn row(
     let cut = interactions.clipboard.read(cx).is_cut(&path);
     let theme = cx.theme();
     let icon = entry_icon(entry, ICON_SIZE, cx);
-    let (modified, size) = match entry.metadata {
-        Some(metadata) => (
-            metadata.modified.map(format::modified).unwrap_or_default(),
-            if entry.kind.is_navigable() {
-                String::new()
-            } else {
-                format::size(metadata.size)
-            },
-        ),
-        None => (String::new(), String::new()),
-    };
+    let modified = entry
+        .metadata
+        .and_then(|metadata| metadata.modified)
+        .map(format::modified)
+        .unwrap_or_default();
+    let (size, pending) = format::details_size(entry, state.show_folder_sizes());
     let kind = format::entry_type(entry.kind, &entry.name);
 
     let row = div()
@@ -342,10 +337,21 @@ fn row(
             )
         })
         .when(columns.size, |el| {
+            let color = if pending {
+                theme.muted_foreground.opacity(0.75)
+            } else {
+                theme.muted_foreground
+            };
             el.child(
-                cell(size, SIZE_WIDTH, theme.muted_foreground)
+                cell("", SIZE_WIDTH, color)
                     .justify_end()
-                    .debug_selector(|| format!("size-cell-{}", entry.name)),
+                    .debug_selector(|| format!("size-cell-{}", entry.name))
+                    .child(
+                        div()
+                            .truncate()
+                            .debug_selector(|| format!("size-cell-{}={size}", entry.name))
+                            .child(size),
+                    ),
             )
         })
         .into_any_element()

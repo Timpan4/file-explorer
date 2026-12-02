@@ -15,7 +15,7 @@ mod selection;
 pub mod state;
 pub mod view_mode;
 
-pub use entry::{Entry, EntryKind, Metadata};
+pub use entry::{DirSize, Entry, EntryKind, Metadata};
 pub use file_ops::{
     ConflictChoice, ConflictPolicy, ConflictResolution, ItemOutcome, ItemReport, TransferKind,
     TransferProgress, TransferRequest, TransferSummary, keep_both_name,
