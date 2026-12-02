@@ -301,14 +301,13 @@ fn main() -> anyhow::Result<()> {
         }
         let pane = panel.read(cx).active_pane().clone();
         pane.update(cx, |pane, cx| {
-            let select = if options.select == 0 && options.batch_rename.is_some() {
-                3
-            } else {
-                options.select
-            };
-            if select > 0 {
+            // Batch rename needs two rows, so its default starts at the first row.
+            if options.select == 0 && options.batch_rename.is_some() {
+                pane.move_cursor_to(0, false, cx);
+                pane.move_cursor_to(2, true, cx);
+            } else if options.select > 0 {
                 pane.move_cursor_to(1, false, cx);
-                pane.move_cursor_to(select, true, cx);
+                pane.move_cursor_to(options.select, true, cx);
             }
         });
     })?;
@@ -422,6 +421,14 @@ fn main() -> anyhow::Result<()> {
         cx.capture_screenshot(window.into())?;
     }
 
+    // Hover settles before folder sizes start, so a pending capture stays pending.
+    if let Some((x, y)) = options.hover_at {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.simulate_mouse_move(point(px(x), px(y)), cx);
+        })?;
+        cx.run_until_parked();
+    }
+
     if let Some(folder_sizes) = options.folder_sizes {
         cx.update(|cx| {
             workspace.update(cx, |workspace, cx| {
@@ -434,13 +441,6 @@ fn main() -> anyhow::Result<()> {
                 cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))?;
             }
         }
-    }
-
-    if let Some((x, y)) = options.hover_at {
-        cx.update_window(window.into(), |_, window, cx| {
-            window.simulate_mouse_move(point(px(x), px(y)), cx);
-        })?;
-        cx.run_until_parked();
     }
 
     let image = cx.capture_screenshot(window.into())?;
