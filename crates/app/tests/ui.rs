@@ -175,3 +175,34 @@ fn the_address_bar_reopens_a_folder_whose_name_is_not_utf8(cx: &mut TestAppConte
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn a_reopened_address_bar_ignores_the_check_of_an_abandoned_edit(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("target");
+    std::fs::create_dir(&target).unwrap();
+    let (window, workspace) = open(cx, root.path());
+    let typed = target.display().to_string();
+    // Each step lands without running tasks, so the folder check started by Enter is
+    // still pending when the address bar reopens with the same text.
+    let act = |cx: &mut TestAppContext, keys: &[&str], text: Option<&str>| {
+        cx.update_window(window, |_, window, cx| {
+            for key in keys {
+                window.press(key, cx);
+            }
+            if let Some(text) = text {
+                window.input(text, cx);
+            }
+        })
+        .unwrap();
+    };
+    act(cx, &["ctrl-l"], None);
+    act(cx, &["ctrl-a"], Some(&typed));
+    act(cx, &["enter"], None);
+    act(cx, &["escape"], None);
+    act(cx, &["ctrl-l"], None);
+    act(cx, &["ctrl-a"], Some(&typed));
+    cx.run_until_parked();
+
+    assert_eq!(current_dir(cx, &workspace), root.path());
+}

@@ -137,6 +137,7 @@ impl Panel {
         let dir = self.active_pane().read(cx).dir().to_path_buf();
         let text = dir.display().to_string();
         self.editing_address = true;
+        self.address_check = None;
         self.address.update(cx, |input, cx| {
             input.set_value(text.clone(), window, cx);
             input.focus(window, cx);
@@ -154,8 +155,9 @@ impl Panel {
         }
     }
 
-    /// Opens `target` once a background check finds a folder there. The result is
-    /// dropped if the tab, the editing state, or the typed text changed meanwhile.
+    /// Opens `target` once a background check finds a folder there. Closing or
+    /// reopening the address bar drops the check, and its result is ignored if the
+    /// tab, the editing state, or the typed text changed meanwhile.
     fn open_address(
         &mut self,
         typed: String,
@@ -195,6 +197,7 @@ impl Panel {
 
     fn stop_editing_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editing_address = false;
+        self.address_check = None;
         self.focus_list(window, cx);
         cx.notify();
     }
