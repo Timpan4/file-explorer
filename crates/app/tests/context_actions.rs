@@ -109,6 +109,31 @@ fn new_file_selects_the_numbered_file_and_focuses_inline_rename(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
+fn a_row_selected_alone_becomes_the_properties_target_on_right_click(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let alpha = dir.path().join("alpha");
+    for path in [&alpha, &dir.path().join("beta")] {
+        std::fs::create_dir(path).unwrap();
+    }
+    let (workspace, cx) = open(cx, dir.path());
+    let alpha_row = cx.debug_bounds("file-row-alpha").unwrap().center();
+    let beta_row = cx.debug_bounds("file-row-beta").unwrap().center();
+    // Toggling beta on and off leaves alpha selected with the cursor on beta.
+    cx.simulate_click(alpha_row, Modifiers::none());
+    cx.simulate_click(beta_row, Modifiers::control());
+    cx.simulate_click(beta_row, Modifiers::control());
+    cx.run_until_parked();
+    assert_eq!(selected(&workspace, cx), [alpha.clone()]);
+
+    right_click(cx, alpha_row);
+    let target = workspace.read_with(cx, |workspace, cx| {
+        workspace.active_pane(cx).read(cx).active_target_path()
+    });
+    assert_eq!(target, Some(alpha.clone()));
+    assert_eq!(selected(&workspace, cx), [alpha]);
+}
+
+#[gpui_kit::test]
 fn new_folder_clears_the_filter_so_its_rename_shows(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("alpha")).unwrap();

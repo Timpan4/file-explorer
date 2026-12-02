@@ -391,12 +391,15 @@ impl Pane {
     }
 
     /// Right-click keeps an existing selection that contains the row, so the menu
-    /// acts on all of it; otherwise the row becomes the selection.
+    /// acts on all of it; otherwise the row becomes the selection. A row selected
+    /// alone also takes the cursor, which is what Properties shows.
     pub fn select_for_context_menu(&mut self, position: usize, cx: &mut Context<Self>) {
         let Some(&entry) = self.rows.get(position) else {
             return;
         };
-        if !self.selection.is_selected(entry) {
+        let sole_without_cursor =
+            self.selection.len() == 1 && self.selection.cursor() != Some(entry);
+        if !self.selection.is_selected(entry) || sole_without_cursor {
             self.selection.select_only(entry);
             self.changed(cx);
         }
