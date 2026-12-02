@@ -24,8 +24,9 @@ use std::rc::Rc;
 #[derive(Clone, Default)]
 pub(super) struct GridState {
     pub(super) scroll: UniformListScrollHandle,
-    /// Columns of the last laid-out frame, so keyboard moves match what is shown.
-    cols: Rc<Cell<usize>>,
+    /// Layout of the last laid-out frame, so keyboard moves and the keyboard menu
+    /// match what is shown.
+    layout: Rc<Cell<Option<GridLayout>>>,
     /// What the grid last scrolled to show.
     followed: Rc<RefCell<Option<Followed>>>,
 }
@@ -47,7 +48,11 @@ struct FollowTarget {
 
 impl GridState {
     pub(super) fn columns(&self) -> usize {
-        self.cols.get().max(1)
+        self.layout.get().map_or(1, |layout| layout.cols.max(1))
+    }
+
+    pub(super) fn layout(&self) -> Option<GridLayout> {
+        self.layout.get()
     }
 
     /// Scrolls to the cursor or the top on the next frame.
@@ -58,7 +63,7 @@ impl GridState {
     /// Keeps the cursor row in view when the cursor, column count, tab, or folder
     /// changes. Scrolling by wheel leaves those alone, so it is not undone.
     fn follow(&self, pane: &Entity<Pane>, layout: GridLayout, cx: &App) {
-        self.cols.set(layout.cols);
+        self.layout.set(Some(layout));
         let state = pane.read(cx);
         let revision = state.revision();
         let mut followed = self.followed.borrow_mut();

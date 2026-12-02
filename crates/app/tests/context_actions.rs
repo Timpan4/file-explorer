@@ -476,12 +476,14 @@ fn menus_pin_and_unpin_folder_bookmarks(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn shift_f10_in_the_grid_opens_beside_the_cursor_tile(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let names: Vec<String> = (0..40).map(|index| format!("f{index:02}")).collect();
+    let names: Vec<String> = (0..80).map(|index| format!("f{index:02}")).collect();
     for name in &names {
         std::fs::create_dir(dir.path().join(name)).unwrap();
     }
     let (workspace, cx) = open(cx, dir.path());
-    cx.simulate_resize(size(px(1200.0), px(1400.0)));
+    // Wide enough that the gaps of the columns before a tile add up to more than
+    // one tile at the smallest size.
+    cx.simulate_resize(size(px(2400.0), px(1400.0)));
     keys(cx, "ctrl-2");
     let window_right = cx.update(|window, _| window.viewport_size().width);
 
@@ -491,8 +493,8 @@ fn shift_f10_in_the_grid_opens_beside_the_cursor_tile(cx: &mut TestAppContext) {
         let cols = workspace.read_with(cx, |workspace, cx| {
             workspace.active_panel().read(cx).grid_columns()
         });
-        assert!(cols > 2 && 2 * cols <= names.len());
-        for col in [1, cols - 1] {
+        assert!(cols > 4 && 2 * cols <= names.len());
+        for col in [1, cols - 4, cols - 1] {
             let target = &names[cols + col];
             keys(cx, "home down");
             for _ in 0..col {
@@ -516,7 +518,10 @@ fn shift_f10_in_the_grid_opens_beside_the_cursor_tile(cx: &mut TestAppContext) {
                 && menu.left() < tile.right()
                 && tile.left() < menu.right();
             assert!(beside || snapped, "{context}");
-            assert!(beside || col != 1, "{context}: room to the right, no snap");
+            assert!(
+                beside || col == cols - 1,
+                "{context}: room to the right, no snap"
+            );
 
             keys(cx, "down down down down down down down down enter");
             assert_eq!(
