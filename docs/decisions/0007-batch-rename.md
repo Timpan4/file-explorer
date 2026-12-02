@@ -18,7 +18,7 @@ Single rename (`crates/fs/src/ops.rs`, `rename`) validates the name and publishe
 
 ### Scope
 
-- Batch rename works on the selected entries of one folder. It renames in place. It never moves an entry to another folder, never recurses, and never touches unselected entries.
+- Batch rename works on the selected entries of one folder. It renames in place. It never moves an entry to another folder, never recurses, and never targets unselected entries. "Concurrency limits" below states what that means when another process changes the folder during apply.
 - `F2` with two or more entries selected opens batch rename. With one entry, `F2` keeps the inline rename. Batch rename is also in the command palette and the context menu.
 - A symlink is renamed as a link. Its target is not followed.
 
@@ -35,6 +35,15 @@ Single rename (`crates/fs/src/ops.rs`, `rename`) validates the name and publishe
 3. **Publish.** Every step, including the moves to and from temporary names, uses `renameat2(RENAME_NOREPLACE)`. A collision with another process fails that step and never overwrites.
 4. **Abort and rollback.** A failed step, or Cancel pressed during apply (checked between steps), stops the batch. The steps already done are reversed in reverse order, each with `NOREPLACE`. Without rollback failures, the outcome is all or nothing. A step that cannot be reversed is reported with both names and its error, so the user can see which entries were left renamed and where any temporary name remains.
 5. **Report.** Success reports how many entries were renamed. Errors name the action, the folder, and the entry.
+
+### Concurrency limits
+
+Linux has no rename that runs only if the source is still a given inode. Between any identity check and its `renameat2`, another process can replace a selected name with a different entry, and the rename then moves that entry. The existing single rename has the same window, as do other file managers. This ADR narrows the window and detects the race. It does not claim to close it.
+
+- Immediately before each step, the source name is checked again against the recorded device and inode. A mismatch fails the step before any rename.
+- Immediately after each step, the new name is checked. If it holds a different inode than expected, the step renamed an entry that replaced the source after the check. That step is reversed at once with `NOREPLACE`, the batch aborts, and the rollback rules below apply. The report names the entry and says it changed during the rename.
+- The same per-step checks apply to temporary-name steps, rollback, and undo.
+- `NOREPLACE` still guarantees that no step ever overwrites an existing name, whatever another process does.
 
 ### Undo
 
