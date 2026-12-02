@@ -6,12 +6,14 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 const NEW_FOLDER_NAME: &str = "New folder";
+/// How many numbered names "New folder" and "New file" try before giving up.
+pub(crate) const MAX_NAME_ATTEMPTS: u32 = 10_000;
 
 /// Creates "New folder", or "New folder 2", "New folder 3", ... when taken.
 /// Returns the created name. `create_dir` fails atomically on an existing name, so a
 /// concurrent creator just pushes us to the next number.
 pub fn create_folder(parent: &Path) -> Result<String, FsError> {
-    for attempt in 1.. {
+    for attempt in 1..=MAX_NAME_ATTEMPTS {
         let name = if attempt == 1 {
             NEW_FOLDER_NAME.to_string()
         } else {
@@ -23,7 +25,9 @@ pub fn create_folder(parent: &Path) -> Result<String, FsError> {
             Err(error) => return Err(error.into()),
         }
     }
-    unreachable!("the attempt counter is unbounded")
+    Err(FsError::AlreadyExists(format!(
+        "{NEW_FOLDER_NAME} {MAX_NAME_ATTEMPTS}"
+    )))
 }
 
 /// Renames `old_name`, the raw name on disk, to `new_name` inside `dir`. Refuses names
