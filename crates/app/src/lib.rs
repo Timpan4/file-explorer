@@ -21,6 +21,7 @@ pub mod thumbnails;
 pub mod workspace;
 
 pub use desktop_actions::{DesktopLaunch, DesktopLauncher, LaunchRecorder, OpenWithApp};
+pub use file_ops::native_clipboard::{ClipboardRecorder, NativeClipboard, RecordedOffer};
 pub use workspace::Workspace;
 
 /// Registers framework state and key bindings. Call once before opening a window.

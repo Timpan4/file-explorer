@@ -337,15 +337,16 @@ impl Workspace {
         self.clipboard.read(cx).is_cut(path)
     }
 
-    fn file_operation(&self, command: &FileCommand, cx: &mut Context<Self>) {
+    fn file_operation(&self, panel: &Entity<Panel>, command: &FileCommand, cx: &mut Context<Self>) {
         match command {
-            FileCommand::Capture(mode, paths) => self.clipboard.update(cx, |clipboard, cx| {
-                clipboard.capture(*mode, paths.clone());
-                cx.notify();
+            FileCommand::Capture(mode, paths) => self.file_ops.update(cx, |queue, cx| {
+                queue.capture(*mode, paths.clone(), cx);
             }),
-            FileCommand::Paste(dir) => self.file_ops.update(cx, |queue, cx| {
-                queue.paste(dir.clone(), cx);
-            }),
+            FileCommand::Paste(dir) => {
+                let pane = panel.read(cx).active_pane().downgrade();
+                self.file_ops
+                    .update(cx, |queue, cx| queue.paste(dir.clone(), pane, cx));
+            }
             FileCommand::Transfer(kind, paths) => self.enqueue(
                 TransferRequest {
                     id: 0,
@@ -416,7 +417,7 @@ impl Workspace {
                         this.remember_session(cx);
                         cx.notify();
                     }
-                    PanelEvent::FileOperation(command) => this.file_operation(command, cx),
+                    PanelEvent::FileOperation(command) => this.file_operation(panel, command, cx),
                     PanelEvent::DropTransfer(request) => this.enqueue(request.clone(), cx),
                     PanelEvent::OpenInOtherPanel(dir) => {
                         this.open_in_other_panel(panel, dir.clone(), window, cx)

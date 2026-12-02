@@ -1,7 +1,9 @@
 mod clipboard;
+pub(crate) mod native_clipboard;
 
 use clipboard::CutGeneration;
 pub(crate) use clipboard::{ClipboardMode, FileClipboard};
+use native_clipboard::NativePaste;
 
 use crate::glass::{Glass, GlassStyled as _};
 use crate::motion::{self, Enter, Speed};
@@ -74,6 +76,7 @@ enum WorkerEvent {
 
 pub struct FileOpsQueue {
     clipboard: Entity<FileClipboard>,
+    native: Option<NativePaste>,
     pending: VecDeque<Job>,
     active: Option<ActiveJob>,
     task: Option<Task<()>>,
@@ -89,6 +92,7 @@ impl EventEmitter<Finished> for FileOpsQueue {}
 impl FileOpsQueue {
     pub(crate) fn new(clipboard: Entity<FileClipboard>, cx: &mut Context<Self>) -> Self {
         Self {
+            native: NativePaste::attach(&clipboard, cx),
             clipboard,
             pending: VecDeque::new(),
             active: None,
@@ -111,21 +115,6 @@ impl FileOpsQueue {
 
     pub fn conflict(&self) -> Option<&Path> {
         self.active.as_ref()?.conflict.as_deref()
-    }
-
-    pub(crate) fn paste(&mut self, destination: PathBuf, cx: &mut Context<Self>) {
-        if let Some((kind, sources, cut)) = self
-            .clipboard
-            .update(cx, |clipboard, _| clipboard.begin_paste())
-        {
-            let request = TransferRequest {
-                id: 0,
-                kind,
-                sources,
-                destination: Some(destination),
-            };
-            self.push(Job { request, cut }, cx);
-        }
     }
 
     fn push(&mut self, job: Job, cx: &mut Context<Self>) {

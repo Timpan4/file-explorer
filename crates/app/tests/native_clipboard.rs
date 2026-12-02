@@ -1,0 +1,315 @@
+#![cfg(target_os = "linux")]
+
+use file_explorer::pane::{LiveRefresh, PaneEvent};
+use file_explorer::{ClipboardRecorder, NativeClipboard, Workspace};
+use file_explorer_core::clipboard_formats::KDE_CUT_SELECTION;
+use gpui_kit::base::Root;
+use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext, px, size};
+use std::cell::RefCell;
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+struct Folders {
+    _temp: tempfile::TempDir,
+    source: PathBuf,
+    destination: PathBuf,
+}
+
+impl Folders {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let source = root.join("source");
+        let destination = root.join("destination");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&destination).unwrap();
+        Self {
+            _temp: temp,
+            source,
+            destination,
+        }
+    }
+
+    fn write(&self, name: &str) -> PathBuf {
+        let path = self.source.join(name);
+        fs::write(&path, name).unwrap();
+        path
+    }
+}
+
+fn open<'a>(
+    cx: &'a mut TestAppContext,
+    directory: &Path,
+    native: Option<NativeClipboard>,
+) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+    cx.update(|cx| {
+        file_explorer::init(cx);
+        cx.set_global(LiveRefresh(false));
+        if let Some(native) = native {
+            cx.set_global(native);
+        }
+    });
+    cx.executor().allow_parking();
+    let mut workspace = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| Workspace::new(directory.to_path_buf(), window, cx));
+        workspace = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    cx.update(|window, _| window.activate_window());
+    cx.simulate_resize(size(px(1000.), px(680.)));
+    cx.run_until_parked();
+    (workspace.unwrap(), cx)
+}
+
+fn open_recorded<'a>(
+    cx: &'a mut TestAppContext,
+    directory: &Path,
+) -> (
+    Entity<Workspace>,
+    ClipboardRecorder,
+    &'a mut VisualTestContext,
+) {
+    let (adapter, recorder) = NativeClipboard::recording();
+    let (workspace, cx) = open(cx, directory, Some(adapter));
+    (workspace, recorder, cx)
+}
+
+fn navigate(workspace: &Entity<Workspace>, dir: &Path, cx: &mut VisualTestContext) {
+    cx.update(|window, cx| {
+        let panel = workspace.read(cx).active_panel().clone();
+        panel.update(cx, |panel, cx| {
+            panel.navigate(dir.to_path_buf(), window, cx)
+        });
+    });
+    cx.run_until_parked();
+}
+
+async fn wait_for_row(workspace: &Entity<Workspace>, name: &str, cx: &mut VisualTestContext) {
+    let pane = cx.update(|_, cx| workspace.read(cx).active_pane(cx));
+    cx.condition(&pane, |pane, _| {
+        pane.rows()
+            .iter()
+            .any(|&row| pane.entries()[row as usize].raw_name == OsStr::new(name))
+    })
+    .await;
+    cx.run_until_parked();
+}
+
+fn errors(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Rc<RefCell<Vec<String>>> {
+    let errors = Rc::new(RefCell::new(Vec::new()));
+    cx.update(|_, cx| {
+        let pane = workspace.read(cx).active_pane(cx);
+        let errors = errors.clone();
+        cx.subscribe(&pane, move |_, event, _| {
+            if let PaneEvent::Failed(message) = event {
+                errors.borrow_mut().push(message.clone());
+            }
+        })
+        .detach();
+    });
+    errors
+}
+
+#[gpui_kit::test]
+async fn copy_and_cut_offer_all_payloads_for_two_selected_rows(cx: &mut TestAppContext) {
+    let folders = Folders::new();
+    let a = folders.write("a space.txt");
+    let b = folders.write("b#%.txt");
+    let (_, recorder, cx) = open_recorded(cx, &folders.source);
+
+    cx.simulate_keystrokes("ctrl-a ctrl-c ctrl-x");
+    cx.run_until_parked();
+
+    let offers = recorder.offers();
+    let directory = folders.source.display();
+    let uris = [
+        format!("file://{directory}/a%20space.txt"),
+        format!("file://{directory}/b%23%25.txt"),
+    ];
+    let uri_list = uris.join("\r\n").into_bytes();
+    let plain = format!("{}\n{}", a.display(), b.display()).into_bytes();
+    assert_eq!(offers.len(), 2);
+    for (offer, mode) in offers.iter().zip(["copy", "cut"]) {
+        assert_eq!(
+            offer.payloads.gnome,
+            format!("{mode}\n{}", uris.join("\n")).into_bytes()
+        );
+        assert_eq!(offer.payloads.uri_list, uri_list);
+        assert_eq!(offer.payloads.plain, plain);
+    }
+    assert!(offers[1].generation > offers[0].generation);
+    assert!(
+        !offers[0]
+            .payloads
+            .mime_types()
+            .any(|mime| mime == KDE_CUT_SELECTION)
+    );
+    assert_eq!(
+        offers[1].payloads.bytes_for(KDE_CUT_SELECTION),
+        Some(b"1".as_slice())
+    );
+}
+
+#[gpui_kit::test]
+async fn ownership_loss_prevents_stale_copy_and_clears_cut_dimming(cx: &mut TestAppContext) {
+    let folders = Folders::new();
+    let source = folders.write("source.txt");
+    let (workspace, recorder, cx) = open_recorded(cx, &folders.source);
+
+    cx.simulate_keystrokes("ctrl-a ctrl-c");
+    let copy = recorder.offers()[0].generation;
+    navigate(&workspace, &folders.destination, cx);
+    let paste_errors = errors(&workspace, cx);
+    recorder.lose_selection(copy);
+    cx.simulate_keystrokes("ctrl-v");
+    cx.run_until_parked();
+    assert!(paste_errors.borrow()[0].contains("the clipboard held no local files"));
+    assert!(!folders.destination.join("source.txt").exists());
+    assert!(source.exists());
+    assert!(cx.debug_bounds("file-ops-outcome").is_none());
+
+    navigate(&workspace, &folders.source, cx);
+    cx.simulate_keystrokes("ctrl-a ctrl-x");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("cut-file-row-source.txt").is_some());
+    recorder.lose_selection(copy);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("cut-file-row-source.txt").is_some());
+    recorder.lose_selection(recorder.offers()[1].generation);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("cut-file-row-source.txt").is_none());
+    assert!(!cx.update(|_, cx| workspace.read(cx).is_cut(&source, cx)));
+}
+
+#[gpui_kit::test]
+async fn foreign_gnome_cut_moves_and_uri_list_copies(cx: &mut TestAppContext) {
+    let folders = Folders::new();
+    let moving = folders.write("move.txt");
+    let copying = folders.write("copy.txt");
+    let (workspace, recorder, cx) = open_recorded(cx, &folders.destination);
+    let copy_uri = format!("file://{}", copying.display());
+    recorder.set_foreign(
+        Some(format!("cut\nfile://{}", moving.display()).into_bytes()),
+        Some(copy_uri.as_bytes().to_vec()),
+        None,
+    );
+
+    cx.simulate_keystrokes("ctrl-v");
+    wait_for_row(&workspace, "move.txt", cx).await;
+    assert_eq!(
+        fs::read_to_string(folders.destination.join("move.txt")).unwrap(),
+        "move.txt"
+    );
+    assert!(!moving.exists());
+    assert!(!folders.destination.join("copy.txt").exists());
+
+    recorder.set_foreign(None, Some(copy_uri.into_bytes()), None);
+    cx.simulate_keystrokes("ctrl-v");
+    wait_for_row(&workspace, "copy.txt", cx).await;
+    assert_eq!(
+        fs::read_to_string(folders.destination.join("copy.txt")).unwrap(),
+        "copy.txt"
+    );
+    assert!(copying.exists());
+}
+
+#[gpui_kit::test]
+async fn foreign_kde_marker_moves_only_when_its_payload_is_one(cx: &mut TestAppContext) {
+    let folders = Folders::new();
+    let moving = folders.write("kde-move.txt");
+    let copying = folders.write("kde-copy.txt");
+    let (workspace, recorder, cx) = open_recorded(cx, &folders.destination);
+    for (source, name, marker) in [
+        (&moving, "kde-move.txt", b"1".as_slice()),
+        (&copying, "kde-copy.txt", b"1\n"),
+    ] {
+        recorder.set_foreign(
+            None,
+            Some(format!("file://{}", source.display()).into_bytes()),
+            Some(marker.to_vec()),
+        );
+        cx.simulate_keystrokes("ctrl-v");
+        wait_for_row(&workspace, name, cx).await;
+        assert_eq!(
+            fs::read_to_string(folders.destination.join(name)).unwrap(),
+            name
+        );
+    }
+    assert!(!moving.exists());
+    assert!(copying.exists());
+}
+
+#[gpui_kit::test]
+async fn malformed_gnome_falls_back_to_uri_list_and_reports_skips(cx: &mut TestAppContext) {
+    let folders = Folders::new();
+    let copying = folders.write("local.txt");
+    let (workspace, recorder, cx) = open_recorded(cx, &folders.destination);
+    let errors = errors(&workspace, cx);
+    recorder.set_foreign(
+        Some(b"unrecognised".to_vec()),
+        Some(
+            format!(
+                "file://{}\r\nhttps://example.test/remote.txt",
+                copying.display()
+            )
+            .into_bytes(),
+        ),
+        None,
+    );
+    cx.simulate_keystrokes("ctrl-v");
+    wait_for_row(&workspace, "local.txt", cx).await;
+    assert!(copying.exists());
+    assert_eq!(
+        errors.borrow().as_slice(),
+        [format!(
+            "Paste into {} skipped 1 non-local or invalid clipboard entries.",
+            folders.destination.display()
+        )]
+    );
+}
+
+#[gpui_kit::test]
+async fn foreign_remote_only_paste_reports_no_local_files(cx: &mut TestAppContext) {
+    let folders = Folders::new();
+    let (workspace, recorder, cx) = open_recorded(cx, &folders.destination);
+    let errors = errors(&workspace, cx);
+    recorder.set_foreign(
+        None,
+        Some(b"https://example.test/a\r\nhttps://example.test/b".to_vec()),
+        None,
+    );
+
+    cx.simulate_keystrokes("ctrl-v");
+    cx.run_until_parked();
+
+    assert_eq!(
+        errors.borrow().as_slice(),
+        [format!(
+            "Paste into {} failed: the clipboard held no local files (2 entries skipped).",
+            folders.destination.display()
+        )]
+    );
+    assert_eq!(fs::read_dir(&folders.destination).unwrap().count(), 0);
+    assert!(cx.debug_bounds("file-ops-outcome").is_none());
+}
+
+#[gpui_kit::test]
+async fn copy_and_paste_remain_available_without_a_global(cx: &mut TestAppContext) {
+    let folders = Folders::new();
+    let source = folders.write("local.txt");
+    let (workspace, cx) = open(cx, &folders.source, None);
+
+    cx.simulate_keystrokes("ctrl-a ctrl-c");
+    navigate(&workspace, &folders.destination, cx);
+    cx.simulate_keystrokes("ctrl-v");
+    wait_for_row(&workspace, "local.txt", cx).await;
+
+    assert!(source.exists());
+    assert_eq!(
+        fs::read_to_string(folders.destination.join("local.txt")).unwrap(),
+        "local.txt"
+    );
+}
