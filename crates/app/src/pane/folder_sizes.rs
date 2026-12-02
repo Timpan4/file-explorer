@@ -112,8 +112,8 @@ impl Pane {
         let Some(pass) = self.size_pass.take() else {
             return;
         };
-        // A refresh supersedes the old batches without restarting the walk on
-        // every watcher event. Once it exits, use only the latest finished load.
+        // A refresh cancels the walk but keeps this handle, so watcher events do
+        // not stack walks. Once it exits, restart on the latest finished load.
         if generation != self.generation || pass.cancel.load(Ordering::Relaxed) {
             self.start_folder_sizes(cx);
         } else if self.sort().field == SortField::Size {

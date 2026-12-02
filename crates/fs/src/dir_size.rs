@@ -63,6 +63,9 @@ fn walk(path: &Path, cancel: &CancelFlag) -> Result<DirSize, FsError> {
             continue;
         };
         if stat.st_dev != root_stat.st_dev {
+            // Another filesystem is mounted here. Its contents are not counted, so
+            // the total is a lower bound.
+            size.partial = true;
             continue;
         }
         let identity = (stat.st_dev, stat.st_ino);

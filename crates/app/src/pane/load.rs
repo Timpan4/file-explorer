@@ -144,6 +144,9 @@ impl Pane {
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
         self.generation += 1;
+        // The size pass keeps its handle until the walker exits, so repeated
+        // refreshes coalesce into one restart on the newest listing.
+        self.cancel_folder_sizes();
         self.load = LoadState::Loading {
             since: Instant::now(),
         };
