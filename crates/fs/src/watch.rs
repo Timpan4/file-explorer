@@ -52,8 +52,10 @@ mod tests {
         .unwrap();
 
         std::fs::read_dir(dir.path()).unwrap().for_each(drop);
+        // Delivery is asynchronous: wait out a quiet period so a late listing event
+        // fails here instead of satisfying the create assertion below.
         assert!(
-            receiver.try_recv().is_err(),
+            receiver.recv_timeout(Duration::from_millis(300)).is_err(),
             "listing must not count as a change"
         );
 
