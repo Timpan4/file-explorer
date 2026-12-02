@@ -1838,6 +1838,9 @@ dependencies = [
 [[package]]
 name = "file-explorer-core"
 version = "0.1.0"
+dependencies = [
+ "regex",
+]
 
 [[package]]
 name = "file-explorer-fs"

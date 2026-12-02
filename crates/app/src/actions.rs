@@ -33,6 +33,8 @@ actions!(
         ClearSelection,
         OpenSelected,
         Rename,
+        OpenBatchRename,
+        UndoBatchRename,
         TrashSelected,
         CopyPath,
         CopySelection,
@@ -124,6 +126,8 @@ commands! {
     "Open in terminal" => OpenInTerminal [PANEL: "ctrl-shift-t"],
     "Open context menu" => OpenContextMenu [LIST: "shift-f10"],
     "Rename" => Rename [LIST: "f2"],
+    "Batch rename" => OpenBatchRename [],
+    "Undo batch rename" => UndoBatchRename [LIST: "ctrl-z"],
     "Move to trash" => TrashSelected [LIST: "delete"],
     "Copy" => CopySelection [LIST: "ctrl-c"],
     "Cut" => CutSelection [LIST: "ctrl-x"],
@@ -180,5 +184,33 @@ pub fn bind_search_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("alt-i", ToggleSearchIgnored, Some(SEARCH)),
         KeyBinding::new("alt-h", ToggleSearchHidden, Some(SEARCH)),
+    ]);
+}
+
+/// Key context of the batch rename dialog.
+pub const BATCH_RENAME: &str = "BatchRenameDialog";
+/// Key context of the focusable preview inside the batch rename dialog.
+pub const BATCH_RENAME_PREVIEW: &str = "BatchRenamePreview";
+
+actions!(
+    batch_rename,
+    [
+        BatchNextField,
+        BatchPreviousField,
+        BatchCancel,
+        BatchApply,
+        BatchPreviewUp,
+        BatchPreviewDown
+    ]
+);
+
+pub fn bind_batch_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("tab", BatchNextField, Some(BATCH_RENAME)),
+        KeyBinding::new("shift-tab", BatchPreviousField, Some(BATCH_RENAME)),
+        KeyBinding::new("escape", BatchCancel, Some(BATCH_RENAME)),
+        KeyBinding::new("enter", BatchApply, Some(BATCH_RENAME)),
+        KeyBinding::new("up", BatchPreviewUp, Some(BATCH_RENAME_PREVIEW)),
+        KeyBinding::new("down", BatchPreviewDown, Some(BATCH_RENAME_PREVIEW)),
     ]);
 }

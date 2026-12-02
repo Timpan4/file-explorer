@@ -16,6 +16,15 @@ pub(super) struct Overlay {
     _subscriptions: Vec<Subscription>,
 }
 
+impl Overlay {
+    pub(super) fn new(view: AnyView, subscriptions: Vec<Subscription>) -> Self {
+        Self {
+            view,
+            _subscriptions: subscriptions,
+        }
+    }
+}
+
 impl Workspace {
     /// Whether the command palette, GoTo bar or search is open.
     pub fn overlay_open(&self) -> bool {
@@ -81,6 +90,9 @@ impl Workspace {
         cx: &mut Context<Self>,
         build: impl FnOnce(&mut Window, &mut Context<V>) -> V,
     ) -> Option<Entity<V>> {
+        if self.batch_dialog_open() {
+            return None;
+        }
         let was_open = self
             .overlay
             .take()
@@ -91,10 +103,7 @@ impl Workspace {
         } else {
             let view = cx.new(|cx| build(window, cx));
             let subscription = cx.subscribe_in(&view, window, Self::on_overlay_event);
-            self.overlay = Some(Overlay {
-                view: view.clone().into(),
-                _subscriptions: vec![subscription],
-            });
+            self.overlay = Some(Overlay::new(view.clone().into(), vec![subscription]));
             Some(view)
         };
         cx.notify();

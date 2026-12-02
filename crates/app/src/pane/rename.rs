@@ -1,14 +1,17 @@
 //! Inline rename: the editor lifecycle and the filesystem rename it starts.
 
 use super::{Pane, PaneEvent};
+use file_explorer_core::{Entry, Selection, batch_rename::Plan};
 use file_explorer_fs::{self as fs, FsError};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Context, Entity, Focusable as _, ScrollStrategy,
     Subscription, Window,
 };
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// An inline rename in progress. Keyed by raw entry name, not row, so a refresh that
 /// reorders rows keeps the editor on the same entry.
@@ -36,7 +39,43 @@ struct RenameRequest {
     input: Entity<InputState>,
 }
 
+/// The selection before filesystem notifications can refresh any intermediate names.
+pub(crate) struct BatchSelection {
+    entries: Arc<[Entry]>,
+    selection: Selection,
+    names: HashMap<OsString, OsString>,
+}
+
+impl BatchSelection {
+    pub(super) fn remap(&self, entries: &[Entry]) -> Selection {
+        self.selection.remap_names(&self.entries, entries, |name| {
+            self.names.get(name).map_or(name, OsString::as_os_str)
+        })
+    }
+}
+
 impl Pane {
+    pub(crate) fn batch_selection(&self, plan: &Plan) -> BatchSelection {
+        BatchSelection {
+            entries: self.listing.entries.clone(),
+            selection: self.selection.clone(),
+            names: plan
+                .renames()
+                .iter()
+                .map(|name| (name.old.clone(), name.new.clone()))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn refresh_batch_selection(
+        &mut self,
+        selection: BatchSelection,
+        cx: &mut Context<Self>,
+    ) {
+        self.batch_selection = Some(selection);
+        self.refresh(cx);
+    }
+
     /// The editor for the entry whose raw name is `name`, when it is being renamed.
     pub fn rename_input(&self, name: impl AsRef<OsStr>) -> Option<&Entity<InputState>> {
         self.rename

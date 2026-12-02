@@ -1,6 +1,8 @@
 //! Filesystem IO for the explorer. Every function here blocks; callers run them on a
 //! background executor and pass a cancel flag for work that can race navigation.
 
+#[cfg(unix)]
+pub mod batch_rename;
 pub mod create_file;
 pub mod icons;
 pub mod inspector;

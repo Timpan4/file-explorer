@@ -1,0 +1,318 @@
+//! Workspace routing and worker lifecycle for batch rename and its in-memory undo.
+
+mod dialog;
+
+use self::dialog::Dialog;
+use super::{Workspace, overlays::Overlay};
+use crate::actions::{OpenBatchRename, Rename, UndoBatchRename};
+use crate::pane::{BatchSelection, Pane, PaneEvent};
+use file_explorer_core::batch_rename::{Plan, Rule};
+use file_explorer_fs::{
+    CancelFlag,
+    batch_rename::{Snapshot, Undo},
+};
+use gpui_kit::base::Root;
+use gpui_kit::component::{WindowExt as _, notification::NotificationType};
+use gpui_kit::*;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, atomic::Ordering::Relaxed};
+
+#[derive(Default)]
+pub(super) struct BatchRename {
+    pending: Option<Arc<CancelFlag>>,
+    undo: Option<Arc<Undo>>,
+}
+
+impl Drop for BatchRename {
+    fn drop(&mut self) {
+        if let Some(cancel) = &self.pending {
+            cancel.store(true, Relaxed);
+        }
+    }
+}
+
+enum Event {
+    Apply { snapshot: Arc<Snapshot>, plan: Plan },
+    Cancel,
+}
+
+struct Refresh {
+    dir: PathBuf,
+    panes: Vec<(WeakEntity<Pane>, BatchSelection)>,
+}
+
+impl Refresh {
+    fn applied(self, cx: &mut App) {
+        for (pane, selection) in self.panes {
+            pane.update(cx, |pane, cx| {
+                if pane.dir() == self.dir && !pane.is_showing_previous_folder() {
+                    pane.refresh_batch_selection(selection, cx);
+                }
+            })
+            .ok();
+        }
+    }
+
+    fn failed(self, cx: &mut App) {
+        for (pane, _) in self.panes {
+            pane.update(cx, |pane, cx| {
+                if pane.dir() == self.dir {
+                    pane.refresh(cx);
+                }
+            })
+            .ok();
+        }
+    }
+}
+
+impl Workspace {
+    fn batch_dialog(&self) -> Option<Entity<Dialog>> {
+        self.overlay
+            .as_ref()?
+            .view
+            .clone()
+            .downcast::<Dialog>()
+            .ok()
+    }
+
+    pub(super) fn batch_dialog_open(&self) -> bool {
+        self.batch_dialog().is_some()
+    }
+
+    pub(super) fn batch_rename_on_f2(
+        &mut self,
+        _: &Rename,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.active_pane(cx);
+        if pane.read(cx).selection().len() >= 2 {
+            cx.stop_propagation();
+            self.open_batch_rename(Rule::default(), window, cx);
+        }
+    }
+
+    pub(super) fn batch_rename_command(
+        &mut self,
+        _: &OpenBatchRename,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_batch_rename(Rule::default(), window, cx);
+    }
+
+    /// Opens the batch rename dialog with an initial rule and the active pane's selection.
+    pub fn open_batch_rename(&mut self, rule: Rule, window: &mut Window, cx: &mut Context<Self>) {
+        if self.batch_rename.pending.is_some() || self.batch_dialog_open() {
+            return;
+        }
+        let pane = self.active_pane(cx);
+        let active = pane.read(cx);
+        if active.is_showing_previous_folder() {
+            return;
+        }
+        let sources: Vec<_> = active
+            .selection()
+            .selected_in(active.rows())
+            .into_iter()
+            .map(|index| active.entries()[index as usize].clone())
+            .collect();
+        if sources.len() < 2 {
+            return;
+        }
+        let dir = active.dir().to_owned();
+        let view = cx.new(|cx| Dialog::new(dir.clone(), sources, rule, window, cx));
+        let subscription = cx.subscribe_in(
+            &view,
+            window,
+            move |workspace, dialog, event, window, cx| {
+                if workspace.batch_dialog().as_ref() != Some(dialog) {
+                    return;
+                }
+                match event {
+                    Event::Apply { snapshot, plan } => workspace.apply_batch(
+                        &dir,
+                        dialog,
+                        snapshot.clone(),
+                        plan.clone(),
+                        window,
+                        cx,
+                    ),
+                    Event::Cancel => {
+                        if let Some(cancel) = &workspace.batch_rename.pending {
+                            cancel.store(true, Relaxed);
+                        }
+                        workspace.close_batch_dialog(window, cx);
+                    }
+                }
+            },
+        );
+        self.overlay = Some(Overlay::new(view.into(), vec![subscription]));
+        cx.notify();
+    }
+
+    fn close_batch_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.overlay = None;
+        self.focus_list(window, cx);
+        cx.notify();
+    }
+
+    fn batch_refresh(&self, dir: &Path, plan: &Plan, cx: &App) -> Refresh {
+        let panes = self
+            .panels
+            .iter()
+            .flat_map(|slot| slot.panel.read(cx).panes())
+            .filter_map(|pane| {
+                let active = pane.read(cx);
+                (active.dir() == dir && !active.is_showing_previous_folder())
+                    .then(|| (pane.downgrade(), active.batch_selection(plan)))
+            })
+            .collect();
+        Refresh {
+            dir: dir.to_owned(),
+            panes,
+        }
+    }
+
+    fn apply_batch(
+        &mut self,
+        dir: &Path,
+        dialog: &Entity<Dialog>,
+        snapshot: Arc<Snapshot>,
+        plan: Plan,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.batch_rename.pending.is_some() {
+            return;
+        }
+        let cancel = Arc::new(CancelFlag::default());
+        self.batch_rename.pending = Some(cancel.clone());
+        dialog.update(cx, |dialog, cx| dialog.set_running(window, cx));
+        let refresh = self.batch_refresh(dir, &plan, cx);
+        let count = plan.changed_count();
+        let dialog = dialog.downgrade();
+        cx.spawn_in(window, async move |this, cx| {
+            let (result, listing) = cx
+                .background_spawn({
+                    let cancel = cancel.clone();
+                    async move {
+                        let result = snapshot.apply(&plan, &cancel);
+                        let listing = if result.as_ref().is_err_and(|error| !error.cancelled) {
+                            snapshot.observe().ok()
+                        } else {
+                            None
+                        };
+                        (result, listing)
+                    }
+                })
+                .await;
+            this.update_in(cx, |workspace, window, cx| {
+                if !workspace.complete_batch(&cancel) {
+                    return;
+                }
+                let current = workspace.batch_dialog().is_some_and(|view| view == dialog);
+                match result {
+                    Ok(undo) => {
+                        workspace.batch_rename.undo = Some(Arc::new(undo));
+                        refresh.applied(cx);
+                        if current {
+                            workspace.close_batch_dialog(window, cx);
+                        }
+                        notice(format!("Renamed {count} entries"), window, cx);
+                    }
+                    Err(error) => {
+                        let reason =
+                            format!("Batch rename in {} failed. {error}", refresh.dir.display());
+                        let cancelled = error.cancelled && error.rollback.is_empty();
+                        refresh.failed(cx);
+                        if cancelled {
+                            notice("Batch rename cancelled".into(), window, cx);
+                        } else if current {
+                            dialog
+                                .update(cx, |dialog, cx| dialog.failed(reason, listing, cx))
+                                .ok();
+                        } else {
+                            workspace.report_batch_error(reason, cx);
+                        }
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(super) fn undo_batch_rename(
+        &mut self,
+        _: &UndoBatchRename,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.batch_rename.pending.is_some() || self.batch_dialog_open() {
+            return;
+        }
+        let Some(undo) = self.batch_rename.undo.clone() else {
+            return;
+        };
+        let cancel = Arc::new(CancelFlag::default());
+        self.batch_rename.pending = Some(cancel.clone());
+        let count = undo.plan().changed_count();
+        let refresh = self.batch_refresh(undo.dir(), undo.plan(), cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn({
+                    let cancel = cancel.clone();
+                    async move { undo.execute(&cancel) }
+                })
+                .await;
+            this.update_in(cx, |workspace, window, cx| {
+                if !workspace.complete_batch(&cancel) {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        workspace.batch_rename.undo = None;
+                        refresh.applied(cx);
+                        notice(format!("Restored {count} names"), window, cx);
+                    }
+                    Err(error) => {
+                        let reason = format!(
+                            "Undo batch rename in {} failed. {error}",
+                            refresh.dir.display()
+                        );
+                        refresh.failed(cx);
+                        workspace.report_batch_error(reason, cx);
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn complete_batch(&mut self, cancel: &Arc<CancelFlag>) -> bool {
+        if self
+            .batch_rename
+            .pending
+            .as_ref()
+            .is_some_and(|pending| Arc::ptr_eq(pending, cancel))
+        {
+            self.batch_rename.pending = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn report_batch_error(&self, reason: String, cx: &mut Context<Self>) {
+        self.active_pane(cx)
+            .update(cx, |_, cx| cx.emit(PaneEvent::Failed(reason)));
+    }
+}
+
+fn notice(message: String, window: &mut Window, cx: &mut App) {
+    if window.root::<Root>().flatten().is_some() {
+        window.push_notification((NotificationType::Info, message), cx);
+    }
+}

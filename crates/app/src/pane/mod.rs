@@ -41,6 +41,7 @@ mod create_file;
 mod file_ops;
 mod load;
 mod rename;
+pub(crate) use rename::BatchSelection;
 mod reveal;
 
 pub struct Pane {
@@ -64,6 +65,7 @@ pub struct Pane {
     /// Name to select once the next listing arrives (the folder we came up from, a
     /// newly created entry).
     select_after_load: Option<OsString>,
+    batch_selection: Option<rename::BatchSelection>,
     /// Folder and file totals, recomputed with the rows.
     counts: Counts,
     /// A load (listing or metadata pass) is running.
@@ -134,6 +136,7 @@ impl Pane {
             revision: 0,
             cancel: Arc::default(),
             select_after_load: None,
+            batch_selection: None,
             counts: Counts::default(),
             in_flight: false,
             refresh_pending: false,
@@ -294,6 +297,7 @@ impl Pane {
         self.leave_rename(cx);
         self.view.filter.clear();
         self.select_after_load = None;
+        self.batch_selection = None;
         self.rename_after_load = None;
         self.load(cx);
         cx.emit(PaneEvent::Navigated);
