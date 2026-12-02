@@ -91,18 +91,41 @@ fn label_of(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-/// Parses one `XDG_*_DIR="$HOME/..."` line from `user-dirs.dirs`.
+/// Parses one `XDG_*_DIR="$HOME/..."` line from `user-dirs.dirs`. The value is
+/// shell-quoted: `\` escapes the next character, and only a leading `$HOME` that
+/// ends the value or precedes `/` expands.
 fn user_dir(contents: &str, key: &str, home: &Path) -> Option<PathBuf> {
     let line = contents.lines().map(str::trim).find(|line| {
         line.strip_prefix(key)
             .is_some_and(|rest| rest.starts_with('='))
     })?;
-    let value = line.split_once('=')?.1.trim().trim_matches('"');
+    let value = line.split_once('=')?.1.trim();
+    let value = value
+        .strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .unwrap_or(value);
     match value.strip_prefix("$HOME") {
-        Some(rest) => Some(home.join(rest.trim_start_matches('/'))),
-        None if value.starts_with('/') => Some(PathBuf::from(value)),
-        None => None,
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+            Some(home.join(unescape(rest).trim_start_matches('/')))
+        }
+        Some(_) => None,
+        None => {
+            let path = unescape(value);
+            path.starts_with('/').then(|| PathBuf::from(path))
+        }
     }
+}
+
+fn unescape(value: &str) -> String {
+    let mut unescaped = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        unescaped.push(match c {
+            '\\' => chars.next().unwrap_or('\\'),
+            c => c,
+        });
+    }
+    unescaped
 }
 
 /// Mount points a user browses: removable media and `/mnt`. Escapes in
@@ -223,6 +246,24 @@ mod tests {
             Some(PathBuf::from("/home/me/"))
         );
         assert_eq!(user_dir(contents, "XDG_VIDEOS_DIR", home), None);
+    }
+
+    #[test]
+    fn user_dirs_decode_escapes_and_expand_only_a_whole_home() {
+        let contents = r#"XDG_MUSIC_DIR="$HOME/My \"Tunes\" \\ \$HOME"
+XDG_VIDEOS_DIR="$HOMEvideos"
+XDG_PICTURES_DIR="/data/\$pics"
+"#;
+        let home = Path::new("/home/me");
+        assert_eq!(
+            user_dir(contents, "XDG_MUSIC_DIR", home),
+            Some(PathBuf::from(r#"/home/me/My "Tunes" \ $HOME"#))
+        );
+        assert_eq!(user_dir(contents, "XDG_VIDEOS_DIR", home), None);
+        assert_eq!(
+            user_dir(contents, "XDG_PICTURES_DIR", home),
+            Some(PathBuf::from("/data/$pics"))
+        );
     }
 
     #[cfg(unix)]
