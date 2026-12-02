@@ -23,6 +23,7 @@ pub use file_type::{TypeLabel, describe_entry_type, type_label};
 pub use fuzzy::{fuzzy_rank, fuzzy_score};
 pub use goto::{
     PathQuery, RecentFolders, accept_completion, display_path, parse_path_query, rank_completions,
+    typeable_path,
 };
 pub use history::History;
 pub use natural::natural_cmp;

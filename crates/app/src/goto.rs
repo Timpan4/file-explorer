@@ -3,7 +3,7 @@
 
 use crate::overlay::{self, OverlayEvent, ROW_HEIGHT, VISIBLE_ROWS};
 use file_explorer_core::{
-    accept_completion, display_path, fuzzy_rank, parse_path_query, rank_completions,
+    accept_completion, display_path, fuzzy_rank, parse_path_query, rank_completions, typeable_path,
 };
 use file_explorer_fs::{self as fs, FsError};
 use gpui_kit::component::input::{
@@ -16,7 +16,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
     Window, div, prelude::FluentBuilder as _, px, uniform_list,
 };
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,7 +26,7 @@ enum CandidateKind {
     Recent,
     /// The folder being completed in, offered so Enter on `/usr/` opens `/usr`.
     Parent,
-    Child(String),
+    Child,
 }
 
 #[derive(Clone)]
@@ -174,13 +174,10 @@ impl GoTo {
                     candidates.extend(
                         rank_completions(&listing.names, &query.partial)
                             .into_iter()
-                            .map(|index| {
-                                let name = listing.names[index].clone();
-                                Candidate {
-                                    path: listing.dir.join(&listing.raw_names[index]),
-                                    label: name.clone().into(),
-                                    kind: CandidateKind::Child(name),
-                                }
+                            .map(|index| Candidate {
+                                path: listing.dir.join(&listing.raw_names[index]),
+                                label: listing.names[index].clone().into(),
+                                kind: CandidateKind::Child,
                             }),
                     );
                     candidates
@@ -303,15 +300,22 @@ impl GoTo {
             return;
         };
         // Typed text cannot hold a name that is not UTF-8; Enter and clicks still
-        // open such a folder by its exact path.
-        if candidate.path.to_str().is_none() {
-            return;
-        }
+        // open such a folder by its exact path. A child is spelled by its own name
+        // only, after a prefix that already parses to its folder.
         let typed = self.input.read(cx).value().to_string();
         let text = match &candidate.kind {
-            CandidateKind::Child(name) => accept_completion(&typed, name),
-            CandidateKind::Recent => format!("{}/", display_path(&candidate.path, &self.home)),
+            CandidateKind::Child => candidate
+                .path
+                .file_name()
+                .and_then(OsStr::to_str)
+                .map(|name| accept_completion(&typed, name)),
+            CandidateKind::Recent => {
+                typeable_path(&candidate.path, &self.home).map(|path| format!("{path}/"))
+            }
             CandidateKind::Parent => return,
+        };
+        let Some(text) = text else {
+            return;
         };
         self.input
             .update(cx, |input, cx| input.set_value(text, window, cx));
@@ -403,7 +407,7 @@ impl GoTo {
         let highlighted = self.highlight == Some(index);
         let detail = match &candidate.kind {
             CandidateKind::Parent => Some("open this folder"),
-            CandidateKind::Recent | CandidateKind::Child(_) => None,
+            CandidateKind::Recent | CandidateKind::Child => None,
         };
         let detail_color = if highlighted {
             overlay::active_row(cx).text.opacity(0.8)
@@ -688,5 +692,39 @@ mod tests {
                 assert_eq!(goto.input.read(cx).value(), typed.as_str());
             })
         });
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn tab_completes_inside_a_home_whose_name_is_not_utf8(cx: &mut TestAppContext) {
+        use std::os::unix::ffi::OsStringExt as _;
+        let root = tempfile::tempdir().expect("temp dir");
+        let home = root
+            .path()
+            .join(std::ffi::OsString::from_vec(b"m\xe9".to_vec()));
+        let dev = home.join("dev");
+        std::fs::create_dir_all(&dev).expect("create folders");
+        cx.update(crate::init);
+        let (goto, cx) = cx.add_window_view(|window, cx| {
+            GoTo::new(vec![dev.clone()], home.clone(), "", window, cx)
+        });
+
+        // `~/` stands for the home folder exactly, so both rows can be written as text.
+        for typed in ["", "~/de"] {
+            type_text(&goto, typed, cx);
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                goto.update(cx, |goto, cx| {
+                    let index = goto
+                        .candidates
+                        .iter()
+                        .position(|candidate| candidate.path == dev)
+                        .expect("dev listed");
+                    goto.highlight = Some(index);
+                    goto.accept(window, cx);
+                    assert_eq!(goto.input.read(cx).value(), "~/dev/", "typed {typed:?}");
+                })
+            });
+        }
     }
 }
