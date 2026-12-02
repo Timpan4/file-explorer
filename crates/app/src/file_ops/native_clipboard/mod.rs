@@ -2,13 +2,18 @@ mod paste;
 #[cfg(target_os = "linux")]
 mod wayland;
 
+use super::clipboard::CutUpdate;
 pub(super) use paste::NativePaste;
 
 use file_explorer_core::clipboard_formats::{
     ClipboardFiles, ClipboardMode, ClipboardPayloads, GNOME_FILES, KDE_CUT_SELECTION, URI_LIST,
     encode, parse_gnome, parse_kde_cut, parse_uri_list,
 };
-use futures::{channel::mpsc, future::BoxFuture};
+use futures::{
+    FutureExt as _,
+    channel::{mpsc, oneshot},
+    future::{BoxFuture, Shared},
+};
 use gpui_kit::Global;
 use std::cell::RefCell;
 use std::io;
@@ -77,6 +82,7 @@ struct Received {
 
 trait Adapter: Send + Sync {
     fn offer(&self, mode: ClipboardMode, paths: Arc<Vec<PathBuf>>, generation: u64) -> bool;
+    fn update_cut(&self, update: CutUpdate) -> bool;
     fn available(&self) -> bool;
     fn receive(
         &self,
@@ -168,10 +174,12 @@ pub struct ClipboardRecorder {
 #[derive(Default)]
 struct Recording {
     offers: Vec<RecordedOffer>,
+    active_generation: Option<u64>,
     gnome: Option<Vec<u8>>,
     uri_list: Option<Vec<u8>>,
     kde_cut: Option<Vec<u8>>,
     selection: u64,
+    read_gate: Option<Shared<oneshot::Receiver<()>>>,
 }
 
 impl ClipboardRecorder {
@@ -184,7 +192,27 @@ impl ClipboardRecorder {
     }
 
     pub fn lose_selection(&self, generation: u64) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.active_generation == Some(generation) {
+            state.active_generation = None;
+        }
         self.ownership.report_lost(generation);
+    }
+
+    pub fn active_generation(&self) -> Option<u64> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .active_generation
+    }
+
+    pub fn pause_reads(&self) -> oneshot::Sender<()> {
+        let (resume, gate) = oneshot::channel();
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .read_gate = Some(gate.shared());
+        resume
     }
 
     pub fn set_foreign(
@@ -194,6 +222,9 @@ impl ClipboardRecorder {
         kde_cut: Option<Vec<u8>>,
     ) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(generation) = state.active_generation.take() {
+            self.ownership.report_lost(generation);
+        }
         state.selection += 1;
         state.gnome = gnome;
         state.uri_list = uri_list;
@@ -204,14 +235,34 @@ impl ClipboardRecorder {
 impl Adapter for ClipboardRecorder {
     fn offer(&self, mode: ClipboardMode, paths: Arc<Vec<PathBuf>>, generation: u64) -> bool {
         let payloads = encode(mode, &paths);
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .offers
-            .push(RecordedOffer {
-                generation,
-                payloads,
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.active_generation = Some(generation);
+        state.selection += 1;
+        state.gnome = None;
+        state.uri_list = None;
+        state.kde_cut = None;
+        state.offers.push(RecordedOffer {
+            generation,
+            payloads,
+        });
+        true
+    }
+
+    fn update_cut(&self, update: CutUpdate) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.active_generation != Some(update.expected) {
+            self.ownership.report_lost(update.generation);
+            return true;
+        }
+        state.active_generation = update.remaining.map(|paths| {
+            state.offers.push(RecordedOffer {
+                generation: update.generation,
+                payloads: encode(ClipboardMode::Cut, &paths),
             });
+            update.generation
+        });
+        state.selection += 1;
+        self.ownership.report_lost(update.expected);
         true
     }
 
@@ -225,7 +276,19 @@ impl Adapter for ClipboardRecorder {
         _deadline: Instant,
     ) -> BoxFuture<'_, io::Result<Option<Received>>> {
         Box::pin(async move {
+            let gate = self
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .read_gate
+                .clone();
+            if let Some(gate) = gate {
+                gate.await.ok();
+            }
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.active_generation.is_some() {
+                return Ok(None);
+            }
             let contents = [
                 (Mime::Gnome, &state.gnome),
                 (Mime::UriList, &state.uri_list),

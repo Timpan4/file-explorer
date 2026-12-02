@@ -1,10 +1,12 @@
 use super::{Adapter, NativeClipboard, Ownership, read_files};
+use crate::file_ops::clipboard::CutGeneration;
 use crate::file_ops::{FileClipboard, FileOpsQueue, Job};
 use crate::pane::{Pane, PaneEvent};
 use file_explorer_core::clipboard_formats::{ClipboardFiles, ClipboardMode};
-use file_explorer_core::{TransferKind, TransferRequest};
+use file_explorer_core::{ItemReport, TransferKind, TransferRequest};
 use futures::StreamExt as _;
 use gpui_kit::{AppContext as _, Context, Entity, Task, WeakEntity};
+use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,7 +16,7 @@ pub(in crate::file_ops) struct NativePaste {
     ownership: Arc<Ownership>,
     offered: Option<u64>,
     request: u64,
-    read: Option<Task<()>>,
+    reads: HashMap<u64, Task<()>>,
     _loss_listener: Option<Task<()>>,
 }
 
@@ -49,14 +51,9 @@ impl NativePaste {
             ownership,
             offered: None,
             request: 0,
-            read: None,
+            reads: HashMap::new(),
             _loss_listener: loss_listener,
         })
-    }
-
-    fn invalidate_read(&mut self) {
-        self.request += 1;
-        self.read = None;
     }
 }
 
@@ -77,7 +74,6 @@ impl FileOpsQueue {
             generation
         });
         if let Some(native) = &mut self.native {
-            native.invalidate_read();
             native.offered = native
                 .adapter
                 .offer(mode, paths, generation)
@@ -91,22 +87,8 @@ impl FileOpsQueue {
         pane: WeakEntity<Pane>,
         cx: &mut Context<Self>,
     ) {
-        let mut owned = false;
-        if let Some(native) = &mut self.native {
-            native.invalidate_read();
-            let generation = self.clipboard.read(cx).generation();
-            if native.ownership.is_lost(generation) {
-                self.clipboard.update(cx, |clipboard, cx| {
-                    if clipboard.lose_selection(generation) {
-                        cx.notify();
-                    }
-                });
-            } else {
-                owned = native.offered == Some(generation);
-            }
-        }
-
-        if self.clipboard.read(cx).has_contents() || owned {
+        self.discard_lost_selection(cx);
+        if self.clipboard.read(cx).has_contents() {
             if let Some((kind, sources, cut)) = self
                 .clipboard
                 .update(cx, |clipboard, _| clipboard.begin_paste())
@@ -133,23 +115,73 @@ impl FileOpsQueue {
         if !native.adapter.available() {
             return;
         }
+        native.request += 1;
         let request = native.request;
         let adapter = native.adapter.clone();
         let read = cx.background_spawn(async move { read_files(adapter.as_ref()).await });
-        native.read = Some(cx.spawn(async move |queue, cx| {
+        let task = cx.spawn(async move |queue, cx| {
             let result = read.await;
             queue
                 .update(cx, |queue, cx| {
                     let Some(native) = &mut queue.native else {
                         return;
                     };
-                    if native.request == request {
-                        native.read = None;
+                    if native.reads.remove(&request).is_some() {
                         queue.paste_foreign(destination, pane, result, cx);
                     }
                 })
                 .ok();
-        }));
+        });
+        native.reads.insert(request, task);
+    }
+
+    pub(in crate::file_ops) fn finish_cut(
+        &mut self,
+        cut: CutGeneration,
+        reports: &[ItemReport],
+        cx: &mut Context<Self>,
+    ) {
+        self.discard_lost_selection(cx);
+        let update = self.clipboard.update(cx, |clipboard, cx| {
+            let update = clipboard.finish_cut(cut, reports);
+            if update.is_some() {
+                cx.notify();
+            }
+            update
+        });
+        if let Some(update) = update
+            && let Some(native) = &mut self.native
+            && native.offered == Some(update.expected)
+        {
+            let generation = update.generation;
+            let expected = update.expected;
+            native.offered = update.remaining.as_ref().map(|_| generation);
+            if !native.adapter.update_cut(update) {
+                native.offered = None;
+                if native.ownership.is_lost(expected) {
+                    self.lose_selection(generation, cx);
+                }
+            }
+        }
+    }
+
+    fn discard_lost_selection(&self, cx: &mut Context<Self>) {
+        let generation = self.clipboard.read(cx).generation();
+        if self
+            .native
+            .as_ref()
+            .is_some_and(|native| native.ownership.is_lost(generation))
+        {
+            self.lose_selection(generation, cx);
+        }
+    }
+
+    fn lose_selection(&self, generation: u64, cx: &mut Context<Self>) {
+        self.clipboard.update(cx, |clipboard, cx| {
+            if clipboard.lose_selection(generation) {
+                cx.notify();
+            }
+        });
     }
 
     fn paste_foreign(
@@ -160,14 +192,9 @@ impl FileOpsQueue {
         cx: &mut Context<Self>,
     ) {
         let report = |message: String, cx: &mut Context<Self>| {
-            pane.update(cx, |pane, cx| {
-                if pane.dir() == destination {
-                    cx.emit(PaneEvent::Failed(message));
-                }
-            })
-            .ok();
+            pane.update(cx, |_, cx| cx.emit(PaneEvent::Failed(message)))
         };
-        match result {
+        let message = match result {
             Ok(Some(files)) if !files.paths.is_empty() => {
                 if files.skipped > 0 {
                     report(
@@ -177,7 +204,8 @@ impl FileOpsQueue {
                             files.skipped
                         ),
                         cx,
-                    );
+                    )
+                    .ok();
                 }
                 let kind = match files.mode {
                     ClipboardMode::Copy => TransferKind::Copy,
@@ -192,6 +220,7 @@ impl FileOpsQueue {
                     },
                     cx,
                 );
+                return;
             }
             Ok(files) => {
                 let skipped = files.map_or(0, |files| files.skipped);
@@ -200,18 +229,14 @@ impl FileOpsQueue {
                 } else {
                     "the clipboard held no local files".into()
                 };
-                report(
-                    format!("Paste into {} failed: {reason}.", destination.display()),
-                    cx,
-                );
+                format!("Paste into {} failed: {reason}.", destination.display())
             }
-            Err(error) if error.kind() == io::ErrorKind::NotConnected => {}
-            Err(error) => {
-                report(
-                    format!("Paste into {} failed: {error}.", destination.display()),
-                    cx,
-                );
-            }
+            Err(error) => format!("Paste into {} failed: {error}.", destination.display()),
+        };
+        if report(message.clone(), cx).is_err() {
+            self.summary.failed += 1;
+            self.issues.push(message);
+            cx.notify();
         }
     }
 }

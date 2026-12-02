@@ -62,7 +62,7 @@ pub fn encode(mode: ClipboardMode, paths: &[PathBuf]) -> ClipboardPayloads {
             plain.push(b'\n');
         }
         uri_list.extend_from_slice(&gnome[start..]);
-        plain.extend_from_slice(path.as_os_str().as_encoded_bytes());
+        plain.extend_from_slice(path.to_string_lossy().as_bytes());
     }
     ClipboardPayloads {
         gnome,
@@ -256,7 +256,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn non_utf8_bytes_round_trip() {
+    fn non_utf8_paths_round_trip_in_uris_and_are_lossy_in_text() {
         use std::os::unix::ffi::OsStringExt as _;
         let paths = [PathBuf::from(OsString::from_vec(
             b"/tmp/raw-\xff.txt".to_vec(),
@@ -264,7 +264,9 @@ mod tests {
         let payloads = encode(ClipboardMode::Copy, &paths);
         assert_eq!(payloads.gnome, b"copy\nfile:///tmp/raw-%FF.txt");
         assert_eq!(payloads.uri_list, b"file:///tmp/raw-%FF.txt");
-        assert_eq!(payloads.plain, b"/tmp/raw-\xff.txt");
+        for mime in PLAIN_TEXT {
+            assert_eq!(payloads.bytes_for(mime), Some("/tmp/raw-�.txt".as_bytes()));
+        }
         assert_eq!(parse_uri_list(&payloads.uri_list).paths, paths);
         assert_eq!(parse_gnome(&payloads.gnome).unwrap().paths, paths);
     }

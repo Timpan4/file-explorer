@@ -3,7 +3,7 @@ mod protocol;
 
 use protocol::{Device, Offer};
 
-use super::{Adapter, Mime, MimeTypes, Ownership, READ_TIMEOUT, ReadRequest, Received};
+use super::{Adapter, CutUpdate, Mime, MimeTypes, Ownership, READ_TIMEOUT, ReadRequest, Received};
 use file_explorer_core::clipboard_formats::ClipboardMode;
 use futures::{channel::oneshot, future::BoxFuture};
 use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
@@ -24,6 +24,7 @@ use wayland_client::{Connection, Dispatch, QueueHandle, delegate_noop};
 
 enum Command {
     Offer(ClipboardMode, Arc<Vec<PathBuf>>, u64),
+    UpdateCut(CutUpdate),
     Read {
         request: ReadRequest,
         deadline: Instant,
@@ -43,6 +44,7 @@ pub(super) struct WaylandClipboard {
     sender: mpsc::Sender<Command>,
     wake: Arc<OwnedFd>,
     available: Arc<AtomicBool>,
+    readers: pipe_io::TransferSlots,
 }
 
 impl WaylandClipboard {
@@ -56,6 +58,9 @@ impl WaylandClipboard {
             .spawn(move || {
                 let mut state = State::new(ownership);
                 let result = run(&mut state, &worker_wake, commands);
+                if let Some(pending) = state.pending_cut {
+                    state.ownership.report_lost(pending.update.generation);
+                }
                 if let Some(generation) = state.current_source {
                     state.ownership.report_lost(generation);
                 }
@@ -68,6 +73,7 @@ impl WaylandClipboard {
             sender,
             wake,
             available,
+            readers: pipe_io::TransferSlots::default(),
         })
     }
 
@@ -101,12 +107,22 @@ impl Adapter for WaylandClipboard {
         self.available() && self.send(Command::Offer(mode, paths, generation))
     }
 
+    fn update_cut(&self, update: CutUpdate) -> bool {
+        self.available() && self.send(Command::UpdateCut(update))
+    }
+
     fn receive(
         &self,
         request: ReadRequest,
         deadline: Instant,
     ) -> BoxFuture<'_, io::Result<Option<Received>>> {
         Box::pin(async move {
+            let slot = self.readers.try_acquire().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "too many clipboard reads in progress",
+                )
+            })?;
             let (reply, result) = oneshot::channel();
             if !self.send(Command::Read {
                 request,
@@ -122,7 +138,8 @@ impl Adapter for WaylandClipboard {
                 mime: transfer.mime,
                 selection: transfer.selection,
                 mimes: transfer.mimes,
-                bytes: pipe_io::read(transfer.reader, deadline, transfer.mime),
+                bytes: pipe_io::read_on_thread(transfer.reader, deadline, transfer.mime, slot)
+                    .await,
             }))
         })
     }
@@ -172,7 +189,12 @@ fn run(state: &mut State, wake: &OwnedFd, commands: mpsc::Receiver<Command>) -> 
             state.device = Some(Device::bind(&registry, &state.globals, &handle)?);
             display.sync(&handle, Sync::Device);
         }
-        if state.ready {
+        if state.pending_cut.as_ref().is_some_and(|cut| cut.synced)
+            && let Some(cut) = state.pending_cut.take()
+        {
+            state.update_cut(cut.update, &handle);
+        }
+        if state.ready && state.pending_cut.is_none() {
             for command in commands.try_iter() {
                 match command {
                     Command::Offer(mode, paths, generation) => {
@@ -181,6 +203,20 @@ fn run(state: &mut State, wake: &OwnedFd, commands: mpsc::Receiver<Command>) -> 
                             device.offer(mode, &paths, generation, &handle);
                             state.current_source = Some(generation);
                         }
+                    }
+                    Command::UpdateCut(update) => {
+                        if state.current_source != Some(update.expected) {
+                            state.ownership.report_lost(update.generation);
+                            continue;
+                        }
+                        // Process cancellation already sent by the compositor before replacing.
+                        display.sync(&handle, Sync::Cut);
+                        state.pending_cut = Some(PendingCut {
+                            update,
+                            deadline: Instant::now() + READ_TIMEOUT,
+                            synced: false,
+                        });
+                        break;
                     }
                     Command::Read {
                         request,
@@ -203,9 +239,12 @@ fn run(state: &mut State, wake: &OwnedFd, commands: mpsc::Receiver<Command>) -> 
         let Some(guard) = queue.prepare_read() else {
             continue;
         };
-        let timeout = (!state.ready)
-            .then(|| pipe_io::remaining(startup_deadline))
-            .transpose()?;
+        let deadline = if state.ready {
+            state.pending_cut.as_ref().map(|cut| cut.deadline)
+        } else {
+            Some(startup_deadline)
+        };
+        let timeout = deadline.map(pipe_io::remaining).transpose()?;
         let mut fds = [
             PollFd::new(&connection, socket_flags),
             PollFd::new(wake, PollFlags::IN),
@@ -214,7 +253,11 @@ fn run(state: &mut State, wake: &OwnedFd, commands: mpsc::Receiver<Command>) -> 
             Ok(0) => {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "Wayland clipboard setup timed out",
+                    if state.ready {
+                        "Wayland clipboard ownership check timed out"
+                    } else {
+                        "Wayland clipboard setup timed out"
+                    },
                 ));
             }
             Ok(_) => {}
@@ -259,7 +302,15 @@ struct State {
     selection: Option<Offer>,
     selection_version: u64,
     current_source: Option<u64>,
+    pending_cut: Option<PendingCut>,
     ownership: Arc<Ownership>,
+    writers: pipe_io::TransferSlots,
+}
+
+struct PendingCut {
+    update: CutUpdate,
+    deadline: Instant,
+    synced: bool,
 }
 
 impl State {
@@ -273,7 +324,9 @@ impl State {
             selection: None,
             selection_version: 0,
             current_source: None,
+            pending_cut: None,
             ownership,
+            writers: pipe_io::TransferSlots::default(),
         }
     }
 
@@ -288,6 +341,23 @@ impl State {
         if self.current_source == Some(generation) {
             self.current_source = None;
             self.ownership.report_lost(generation);
+        }
+    }
+
+    fn update_cut(&mut self, update: CutUpdate, handle: &QueueHandle<Self>) {
+        if self.current_source != Some(update.expected) {
+            self.ownership.report_lost(update.generation);
+            return;
+        }
+        self.select(None);
+        if let Some(device) = &self.device {
+            if let Some(paths) = update.remaining {
+                device.offer(ClipboardMode::Cut, &paths, update.generation, handle);
+                self.current_source = Some(update.generation);
+            } else {
+                device.clear_selection();
+                self.current_source = None;
+            }
         }
     }
 
@@ -318,6 +388,7 @@ impl State {
 enum Sync {
     Registry,
     Device,
+    Cut,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
@@ -359,6 +430,11 @@ impl Dispatch<wl_callback::WlCallback, Sync> for State {
         match sync {
             Sync::Registry => state.registry_ready = true,
             Sync::Device => state.ready = true,
+            Sync::Cut => {
+                if let Some(cut) = &mut state.pending_cut {
+                    cut.synced = true;
+                }
+            }
         }
     }
 }
