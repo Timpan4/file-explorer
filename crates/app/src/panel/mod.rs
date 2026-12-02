@@ -12,8 +12,8 @@ use file_explorer_core::{GridDensity, TransferRequest, ViewMode};
 use gpui_kit::component::input::InputState;
 use gpui_kit::{
     AppContext as _, Context, Corners, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, Rems, Render, SharedString, Styled as _, Subscription,
-    Task, Window, div,
+    IntoElement, ParentElement as _, Pixels, Rems, Render, ScrollHandle, SharedString, Styled as _,
+    Subscription, Task, Window, div,
 };
 use list::GridState;
 use std::path::PathBuf;
@@ -84,6 +84,8 @@ pub struct Panel {
     grid: GridState,
     thumbnails: Entity<Thumbnails>,
     frame: FrameEdge,
+    /// The tab strip's horizontal scroll, so an activated tab can be brought into view.
+    tab_scroll: ScrollHandle,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -141,6 +143,7 @@ impl Panel {
             grid: GridState::default(),
             thumbnails,
             frame: FrameEdge::default(),
+            tab_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         }

@@ -84,10 +84,19 @@ impl Panel {
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.active = index;
+        self.reveal_tab(index);
         self.editing_address = false;
         self.sync_filter(window, cx);
         self.focus_list(window, cx);
         cx.notify();
+    }
+
+    /// Scrolls the tab strip on its next layout so tab `index` is in view. Only on
+    /// activation, so scrolling the strip by hand is not undone.
+    fn reveal_tab(&self, index: usize) {
+        // The strip's children: the leading inset, then each tab's cell, with a gap
+        // before every tab after the first (see `render_tabs`).
+        self.tab_scroll.scroll_to_item(1 + 2 * index);
     }
 
     pub(super) fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -176,6 +185,7 @@ impl Panel {
         match self.tab_index(active) {
             Some(index) => {
                 self.active = index;
+                self.reveal_tab(index);
                 cx.notify();
             }
             None => {
@@ -277,6 +287,8 @@ impl Panel {
             .min_w_0()
             .h_full()
             .overflow_x_scroll()
+            .track_scroll(&self.tab_scroll)
+            // `reveal_tab` counts on this order of children.
             .child(sheet(TAB_INSET))
             .children(
                 tabs.into_iter()
@@ -477,6 +489,7 @@ impl Panel {
             self.insert_pane(self.tabs.len(), pane, window, cx);
         }
         self.active = active;
+        self.reveal_tab(active);
         self.sync_filter(window, cx);
     }
 }
