@@ -2,6 +2,7 @@
 
 use file_explorer_core::state::{Bookmark, SessionSnapshot};
 use file_explorer_fs::FsError;
+use file_explorer_fs::archive::containing_archive;
 use file_explorer_fs::state_store::{
     Locations, load_bookmarks, load_session, resolve_existing_ancestor, save_bookmarks,
     save_session,
@@ -63,7 +64,9 @@ impl StartupState {
             let mut session = load_session(&locations);
             if let Some(session) = &mut session.value {
                 for tab in session.panels.iter_mut().flat_map(|panel| &mut panel.tabs) {
-                    tab.dir = resolve_existing_ancestor(&tab.dir, &startup.home);
+                    if containing_archive(&tab.dir).is_none() {
+                        tab.dir = resolve_existing_ancestor(&tab.dir, &startup.home);
+                    }
                 }
             }
             startup.unavailable = unavailable_bookmarks(&bookmarks.value);

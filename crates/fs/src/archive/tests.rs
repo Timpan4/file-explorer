@@ -184,6 +184,20 @@ fn reports_corrupt_archives_and_respects_cancellation() {
 }
 
 #[test]
+fn finds_the_containing_archive_without_reading_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("broken.zip");
+    fs::write(&archive, b"not a zip").unwrap();
+    assert_eq!(
+        containing_archive(&archive.join("missing/inner")),
+        Some(archive.clone())
+    );
+    assert_eq!(containing_archive(&archive), Some(archive));
+    assert_eq!(containing_archive(&dir.path().join("gone.zip/docs")), None);
+    assert_eq!(containing_archive(dir.path()), None);
+}
+
+#[test]
 fn archive_suffix_does_not_make_a_real_directory_virtual() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path().join("photos.zip");

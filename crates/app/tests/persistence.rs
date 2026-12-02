@@ -1,3 +1,7 @@
+#[path = "common/archive_fixture.rs"]
+#[allow(dead_code)]
+mod archive_fixture;
+
 use file_explorer::Workspace;
 use file_explorer::pane::LiveRefresh;
 use file_explorer::persistence::{AppLocations, SESSION_SAVE_DELAY, StartupState};
@@ -337,4 +341,36 @@ fn corrupt_bookmarks_warn_and_are_preserved_on_first_save(cx: &mut TestAppContex
         .collect();
     assert_eq!(backups.len(), 1);
     assert_eq!(fs::read(&backups[0]).unwrap(), corrupt);
+}
+
+#[gpui_kit::test]
+fn archive_tabs_restore_inside_the_archive(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let locations = setup(cx, root.path());
+    let home = folder(root.path(), "home");
+    archive_fixture::Format::Zip.write(root.path());
+    let inner = root
+        .path()
+        .join(archive_fixture::Format::Zip.name())
+        .join("docs");
+    let gone = root.path().join("gone.zip/docs");
+    save_session(
+        &locations,
+        &SessionSnapshot {
+            panels: vec![panel(&[&gone, &inner], 1)],
+            active_panel: 0,
+            sidebar_collapsed: false,
+            inspector_open: false,
+            column_widths: ColumnWidths::default(),
+            folder_sizes: false,
+            pinned_menu_actions: Default::default(),
+        },
+    )
+    .unwrap();
+
+    let (workspace, window) = open(cx, &home, None);
+    assert_eq!(dir(&workspace, window), inner);
+    assert!(window.debug_bounds("file-row-readme.txt").is_some());
+    press(window, "ctrl-shift-tab");
+    assert_eq!(dir(&workspace, window), root.path());
 }

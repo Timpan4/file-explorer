@@ -57,6 +57,12 @@ pub fn could_be_archive(path: &Path) -> bool {
         .any(|ancestor| ancestor.file_name().is_some_and(is_archive_name))
 }
 
+/// The archive file that holds a virtual path, found with `stat` alone. The archive is
+/// not read, so a missing inner folder surfaces as a listing error later.
+pub fn containing_archive(path: &Path) -> Option<PathBuf> {
+    resolve(path).map(|(key, _)| key.path)
+}
+
 /// The source of a directory's first pass. The second pass reads the same archive
 /// snapshot even if the file changed or its index has since been evicted.
 pub struct ListingSource(Source);
