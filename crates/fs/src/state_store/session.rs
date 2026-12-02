@@ -2,7 +2,7 @@ use super::atomic::{load, save, save_error};
 use super::stored_path::StoredPath;
 use super::{LoadOutcome, Locations};
 use crate::FsError;
-use file_explorer_core::menu::PinnedActions;
+use file_explorer_core::menu::{PinnedActions, is_pinnable_action_id};
 use file_explorer_core::state::{ColumnWidths, DetailColumn};
 use file_explorer_core::{PanelSnapshot, SavedViewMode, SessionSnapshot, TabSnapshot};
 use serde::{Deserialize, Serialize};
@@ -163,32 +163,6 @@ fn decode_session(stored: StoredSession) -> io::Result<(Option<SessionSnapshot>,
         ),
     });
     Ok((session, dropped))
-}
-
-// Built-in menu IDs are part of the session format. Open With adds IDs in a
-// separate namespace, whose available applications depend on the target file.
-fn is_pinnable_action_id(id: &str) -> bool {
-    matches!(
-        id,
-        "open"
-            | "open-new-tab"
-            | "open-other-panel"
-            | "open-with"
-            | "cut"
-            | "copy"
-            | "paste"
-            | "duplicate"
-            | "copy-path"
-            | "rename"
-            | "trash"
-            | "new-file"
-            | "new-folder"
-            | "toggle-bookmark"
-            | "properties"
-            | "open-terminal"
-    ) || id
-        .strip_prefix("open-with:")
-        .is_some_and(|app| !app.is_empty())
 }
 
 fn check_active(kind: &str, index: usize, len: usize) -> io::Result<()> {

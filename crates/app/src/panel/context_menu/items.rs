@@ -1,6 +1,6 @@
 use crate::actions::*;
 use crate::desktop_actions::OpenWithApp;
-use file_explorer_core::menu::{Group, ItemSpec};
+use file_explorer_core::menu::{Group, ItemSpec, is_pinnable_action_id};
 use gpui_kit::{Action, SharedString};
 
 use super::{RowTarget, Target};
@@ -37,6 +37,11 @@ pub(super) struct Item {
 
 impl Item {
     fn new(id: &'static str, label: &'static str, group: u8, action: MenuAction) -> Self {
+        // Pins persist by id; an id missing from the list is dropped on restore.
+        debug_assert!(
+            is_pinnable_action_id(id),
+            "{id} is missing from BUILTIN_ACTION_IDS"
+        );
         Self {
             id: id.into(),
             label: label.into(),

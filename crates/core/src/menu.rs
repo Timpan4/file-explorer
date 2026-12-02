@@ -2,6 +2,39 @@
 
 use crate::fuzzy_rank;
 
+/// Ids of the built-in context-menu actions. Pins store them in the session file,
+/// so an id here must never be renamed.
+pub const BUILTIN_ACTION_IDS: &[&str] = &[
+    "open",
+    "open-new-tab",
+    "open-other-panel",
+    "open-with",
+    "cut",
+    "copy",
+    "paste",
+    "duplicate",
+    "copy-path",
+    "rename",
+    "batch-rename",
+    "trash",
+    "new-file",
+    "new-folder",
+    "toggle-bookmark",
+    "properties",
+    "open-terminal",
+];
+
+/// Prefix of the Open With pins; the rest is the application's desktop id.
+pub const OPEN_WITH_PREFIX: &str = "open-with:";
+
+/// Whether `id` names a built-in action or an Open With application.
+pub fn is_pinnable_action_id(id: &str) -> bool {
+    BUILTIN_ACTION_IDS.contains(&id)
+        || id
+            .strip_prefix(OPEN_WITH_PREFIX)
+            .is_some_and(|app| !app.is_empty())
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PinnedActions(Vec<String>);
 
