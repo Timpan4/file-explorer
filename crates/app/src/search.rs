@@ -339,6 +339,22 @@ impl Search {
         true
     }
 
+    /// Reveals the clicked hit itself. Unlike Enter it does not wait for a newer
+    /// query's rank, which could put a different hit under the highlight.
+    fn click_hit(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(hit) = self.hits.get(index) else {
+            return;
+        };
+        let event = SearchEvent::Reveal {
+            path: hit.candidate.raw_path.clone(),
+            is_dir: hit.candidate.is_dir,
+        };
+        self.highlight = Some(index);
+        self.highlight_moved = true;
+        self.confirm_when_ranked = false;
+        cx.emit(event);
+    }
+
     fn toggle_ignored(&mut self, cx: &mut Context<Self>) {
         self.include_ignored = !self.include_ignored;
         self.start_walk(cx);
@@ -458,11 +474,7 @@ impl Search {
                     .text_color(quiet)
                     .child(candidate.parent_rel.clone()),
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.highlight = Some(index);
-                this.highlight_moved = true;
-                this.confirm(cx);
-            }))
+            .on_click(cx.listener(move |this, _, _, cx| this.click_hit(index, cx)))
             .into_any_element()
     }
 
@@ -723,5 +735,36 @@ mod tests {
             [root.join("zz.txt")]
         );
         assert!(!revealed.get(), "Enter applied to the empty result only");
+    }
+
+    #[gpui_kit::test]
+    fn clicking_a_row_reveals_it_while_a_newer_query_ranks(cx: &mut TestAppContext) {
+        let (_dir, root, search, cx) = open_on(&["alpha.txt", "beta.txt"], cx);
+        let revealed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let _subscription = cx.update(|_, cx| {
+            let revealed = revealed.clone();
+            cx.subscribe(&search, move |_, event: &super::SearchEvent, _| {
+                let super::SearchEvent::Reveal { path, .. } = event;
+                revealed.borrow_mut().push(path.clone());
+            })
+        });
+
+        cx.update(|window, cx| {
+            search.update(cx, |search, cx| {
+                let beta = search
+                    .hit_paths()
+                    .iter()
+                    .position(|path| path.ends_with("beta.txt"))
+                    .expect("beta is listed");
+                search
+                    .input
+                    .update(cx, |input, cx| input.set_value("alp", window, cx));
+                search.rerank(cx);
+                search.click_hit(beta, cx);
+            })
+        });
+        cx.run_until_parked();
+
+        assert_eq!(*revealed.borrow(), [root.join("beta.txt")]);
     }
 }

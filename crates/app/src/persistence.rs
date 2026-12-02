@@ -117,9 +117,24 @@ impl Persistence {
         cx.on_app_quit({
             let writers = writers.clone();
             move |cx| {
-                let (bookmarks, session) = writers.update(cx, |this, cx| {
+                let (bookmarks, session, warnings) = writers.update(cx, |this, cx| {
                     this.flush_session(cx);
-                    (this.bookmarks.task.clone(), this.session.task.clone())
+                    let bookmarks = this.bookmarks.queue.clone();
+                    let session = this.session.queue.clone();
+                    // No window may be left to show a failed final save.
+                    let warnings = move || {
+                        for warning in [last_warning(&bookmarks), last_warning(&session)]
+                            .into_iter()
+                            .flatten()
+                        {
+                            eprintln!("file-explorer: {warning}");
+                        }
+                    };
+                    (
+                        this.bookmarks.task.clone(),
+                        this.session.task.clone(),
+                        warnings,
+                    )
                 });
                 async move {
                     futures::join!(
@@ -134,6 +149,7 @@ impl Persistence {
                             }
                         },
                     );
+                    warnings();
                 }
             }
         })
@@ -193,6 +209,11 @@ impl Persistence {
 
 type WriteTask = Shared<Task<()>>;
 
+/// The error of the last save, if it failed.
+fn last_warning<T>(queue: &Mutex<Queue<T>>) -> Option<String> {
+    queue.lock().expect("writer queue lock").warning.clone()
+}
+
 struct Writer<T> {
     queue: Arc<Mutex<Queue<T>>>,
     task: Option<WriteTask>,
@@ -223,11 +244,7 @@ impl<T: Send + 'static> Writer<T> {
     }
 
     fn warning(&self) -> Option<String> {
-        self.queue
-            .lock()
-            .expect("writer queue lock")
-            .warning
-            .clone()
+        last_warning(&self.queue)
     }
 
     fn enqueue(

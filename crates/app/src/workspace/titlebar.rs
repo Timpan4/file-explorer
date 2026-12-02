@@ -18,6 +18,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Window, WindowControlArea, div,
     prelude::FluentBuilder as _, px,
 };
+use std::rc::Rc;
 
 /// Decorations an offscreen render draws as, in place of the ones a live window
 /// negotiates with the compositor. The headless test window always reports
@@ -180,19 +181,33 @@ impl Control {
         }
     }
 
-    fn run(self, window: &mut Window) {
+    fn run(self, close: &CloseHandler, window: &mut Window, cx: &mut App) {
         match self {
             Self::Minimize => window.minimize_window(),
             Self::Maximize | Self::Restore => window.zoom_window(),
-            Self::Close => window.remove_window(),
+            Self::Close => close(window, cx),
         }
     }
 }
 
+type CloseHandler = Rc<dyn Fn(&mut Window, &mut App)>;
+
 /// Minimize, maximize or restore, and close, at the right end of the title bar.
 /// Renders nothing on a server-decorated window, whose frame has its own.
 #[derive(IntoElement)]
-pub(crate) struct WindowControls;
+pub(crate) struct WindowControls {
+    close: CloseHandler,
+}
+
+impl WindowControls {
+    /// `close` runs for the close control. It must apply the same checks as the
+    /// platform's close request, which this control bypasses.
+    pub(crate) fn new(close: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        Self {
+            close: Rc::new(close),
+        }
+    }
+}
 
 impl RenderOnce for WindowControls {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -222,6 +237,7 @@ impl RenderOnce for WindowControls {
             .flex_none()
             .h_full()
             .children(controls.into_iter().flatten().map(|control| {
+                let close_handler = self.close.clone();
                 let close = matches!(control, Control::Close);
                 div()
                     .id(control.id())
@@ -253,7 +269,7 @@ impl RenderOnce for WindowControls {
                         })
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
-                            control.run(window);
+                            control.run(&close_handler, window, cx);
                         })
                     })
                     .child(Icon::new(control.icon()).small())

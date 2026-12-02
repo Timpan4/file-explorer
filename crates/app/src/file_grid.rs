@@ -81,6 +81,13 @@ impl GridLayout {
         self.tile + LABEL_HEIGHT + GAP
     }
 
+    /// A point just inside the right edge of the tile in `column`, as an offset
+    /// from the left of the scrolling list.
+    pub(crate) fn tile_anchor_x(&self, column: usize) -> f32 {
+        let left = PADDING + self.inset + column as f32 * (self.tile + GAP);
+        left + self.tile - GAP
+    }
+
     /// Edge of the square picture area inside a tile.
     fn picture_edge(&self) -> f32 {
         self.tile - 2.0 * (BORDER_WIDTH + TILE_PADDING)

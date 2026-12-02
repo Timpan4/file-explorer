@@ -5,8 +5,8 @@ use file_explorer_core::state::Bookmark;
 use file_explorer_fs::state_store::{Locations, load_bookmarks};
 use gpui_kit::component::input::InputState;
 use gpui_kit::{
-    ClipboardItem, Entity, EntityId, Focusable as _, Modifiers, MouseButton, Pixels, Point,
-    TestAppContext, VisualTestContext, point, px, size,
+    ClipboardItem, Entity, EntityId, Focusable as _, Modifiers, MouseButton, MouseDownEvent,
+    MouseUpEvent, Pixels, Point, TestAppContext, VisualTestContext, point, px, size,
 };
 use std::path::{Path, PathBuf};
 
@@ -104,6 +104,52 @@ fn new_file_selects_the_numbered_file_and_focuses_inline_rename(cx: &mut TestApp
         assert!(pane.filter().is_empty());
         assert_eq!(pane.renaming(), Some("New file (2)"));
         let input: &Entity<InputState> = pane.rename_input("New file (2)").unwrap();
+        assert!(input.focus_handle(cx).is_focused(window));
+    });
+}
+
+#[gpui_kit::test]
+fn a_row_selected_alone_becomes_the_properties_target_on_right_click(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let alpha = dir.path().join("alpha");
+    for path in [&alpha, &dir.path().join("beta")] {
+        std::fs::create_dir(path).unwrap();
+    }
+    let (workspace, cx) = open(cx, dir.path());
+    let alpha_row = cx.debug_bounds("file-row-alpha").unwrap().center();
+    let beta_row = cx.debug_bounds("file-row-beta").unwrap().center();
+    // Toggling beta on and off leaves alpha selected with the cursor on beta.
+    cx.simulate_click(alpha_row, Modifiers::none());
+    cx.simulate_click(beta_row, Modifiers::control());
+    cx.simulate_click(beta_row, Modifiers::control());
+    cx.run_until_parked();
+    assert_eq!(selected(&workspace, cx), std::slice::from_ref(&alpha));
+
+    right_click(cx, alpha_row);
+    let target = workspace.read_with(cx, |workspace, cx| {
+        workspace.active_pane(cx).read(cx).active_target_path()
+    });
+    assert_eq!(target, Some(alpha.clone()));
+    assert_eq!(selected(&workspace, cx), [alpha]);
+}
+
+#[gpui_kit::test]
+fn new_folder_clears_the_filter_so_its_rename_shows(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("alpha")).unwrap();
+    let (workspace, cx) = open(cx, dir.path());
+    keys(cx, "ctrl-f z");
+    keys(cx, "ctrl-shift-n");
+
+    let new_folder = dir.path().join("New folder");
+    assert!(new_folder.is_dir());
+    assert_eq!(selected(&workspace, cx), [new_folder]);
+    cx.update(|window, cx| {
+        let pane = workspace.read(cx).active_pane(cx);
+        let pane = pane.read(cx);
+        assert!(pane.filter().is_empty());
+        assert_eq!(pane.renaming(), Some("New folder"));
+        let input: &Entity<InputState> = pane.rename_input("New folder").unwrap();
         assert!(input.focus_handle(cx).is_focused(window));
     });
 }
@@ -430,12 +476,14 @@ fn menus_pin_and_unpin_folder_bookmarks(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn shift_f10_in_the_grid_opens_beside_the_cursor_tile(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let names: Vec<String> = (0..40).map(|index| format!("f{index:02}")).collect();
+    let names: Vec<String> = (0..80).map(|index| format!("f{index:02}")).collect();
     for name in &names {
         std::fs::create_dir(dir.path().join(name)).unwrap();
     }
     let (workspace, cx) = open(cx, dir.path());
-    cx.simulate_resize(size(px(1200.0), px(1400.0)));
+    // Wide enough that the gaps of the columns before a tile add up to more than
+    // one tile at the smallest size.
+    cx.simulate_resize(size(px(2400.0), px(1400.0)));
     keys(cx, "ctrl-2");
     let window_right = cx.update(|window, _| window.viewport_size().width);
 
@@ -445,8 +493,8 @@ fn shift_f10_in_the_grid_opens_beside_the_cursor_tile(cx: &mut TestAppContext) {
         let cols = workspace.read_with(cx, |workspace, cx| {
             workspace.active_panel().read(cx).grid_columns()
         });
-        assert!(cols > 2 && 2 * cols <= names.len());
-        for col in [1, cols - 1] {
+        assert!(cols > 4 && 2 * cols <= names.len());
+        for col in [1, cols - 4, cols - 1] {
             let target = &names[cols + col];
             keys(cx, "home down");
             for _ in 0..col {
@@ -470,7 +518,10 @@ fn shift_f10_in_the_grid_opens_beside_the_cursor_tile(cx: &mut TestAppContext) {
                 && menu.left() < tile.right()
                 && tile.left() < menu.right();
             assert!(beside || snapped, "{context}");
-            assert!(beside || col != 1, "{context}: room to the right, no snap");
+            assert!(
+                beside || col == cols - 1,
+                "{context}: room to the right, no snap"
+            );
 
             keys(cx, "down down down down down down down down enter");
             assert_eq!(
@@ -480,4 +531,79 @@ fn shift_f10_in_the_grid_opens_beside_the_cursor_tile(cx: &mut TestAppContext) {
             assert!(cx.debug_bounds("context-menu").is_none());
         }
     }
+}
+
+#[gpui_kit::test]
+fn row_shortcuts_ignore_the_rows_of_the_folder_just_left(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("old");
+    let inner = old.join("inner");
+    let new = dir.path().join("new");
+    std::fs::create_dir_all(&inner).unwrap();
+    std::fs::create_dir(&new).unwrap();
+    let (workspace, cx) = open(cx, &old);
+    keys(cx, "down");
+    assert_eq!(selected(&workspace, cx), std::slice::from_ref(&inner));
+
+    // The new folder's listing lands only once the keys below have run.
+    cx.update(|window, cx| {
+        let panel = workspace.read(cx).active_panel().clone();
+        panel.update(cx, |panel, cx| panel.navigate(new.clone(), window, cx));
+    });
+    cx.simulate_keystrokes("ctrl-x enter");
+    cx.run_until_parked();
+
+    assert_eq!(
+        active_dir(&workspace, cx),
+        new,
+        "Enter did not open the old row"
+    );
+    assert!(!workspace.read_with(cx, |workspace, cx| workspace.is_cut(&inner, cx)));
+}
+
+/// The second press of a double click, as the platform reports it.
+fn second_press(cx: &mut VisualTestContext, at: Point<Pixels>) {
+    let (button, modifiers) = (MouseButton::Left, Modifiers::none());
+    cx.simulate_event(MouseDownEvent {
+        button,
+        position: at,
+        modifiers,
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.simulate_event(MouseUpEvent {
+        button,
+        position: at,
+        modifiers,
+        click_count: 2,
+    });
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn a_double_click_opens_only_the_entry_both_presses_hit(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["alpha", "gamma"] {
+        std::fs::create_dir(dir.path().join(name)).unwrap();
+    }
+    let (workspace, cx) = open(cx, dir.path());
+    let gamma = cx.debug_bounds("file-row-gamma").unwrap().center();
+    cx.simulate_click(gamma, Modifiers::none());
+    cx.run_until_parked();
+
+    // A refresh between the presses moves another entry under the pointer.
+    std::fs::create_dir(dir.path().join("beta")).unwrap();
+    cx.update(|_, cx| {
+        let pane = workspace.read(cx).active_pane(cx);
+        pane.update(cx, |pane, cx| pane.refresh(cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("file-row-beta").unwrap().center(), gamma);
+    second_press(cx, gamma);
+    assert_eq!(active_dir(&workspace, cx), dir.path());
+
+    let alpha = cx.debug_bounds("file-row-alpha").unwrap().center();
+    cx.simulate_click(alpha, Modifiers::none());
+    second_press(cx, alpha);
+    assert_eq!(active_dir(&workspace, cx), dir.path().join("alpha"));
 }

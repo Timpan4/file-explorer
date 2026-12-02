@@ -229,7 +229,7 @@ fn main() -> anyhow::Result<()> {
         pane.update(cx, |pane, cx| {
             if options.select > 0 {
                 pane.move_cursor_to(1, false, cx);
-                pane.move_cursor(options.select as isize - 1, true, cx);
+                pane.move_cursor_to(options.select, true, cx);
             }
         });
     })?;

@@ -222,7 +222,12 @@ impl Pane {
             .join(&self.listing.entries[entry as usize].raw_name)
     }
 
+    /// Empty while the rows on screen belong to the folder just left, so commands
+    /// never act on entries of a folder the address bar no longer shows.
     pub fn selected_paths(&self) -> Vec<PathBuf> {
+        if self.is_showing_previous_folder() {
+            return Vec::new();
+        }
         self.selection
             .selected_in(&self.rows)
             .into_iter()
@@ -304,8 +309,11 @@ impl Pane {
     }
 
     /// Opens the entry at display position `position`: folders navigate, files go
-    /// to the system default application.
+    /// to the system default application. Rows of the folder just left do not open.
     pub fn open_row(&mut self, position: usize, cx: &mut Context<Self>) {
+        if self.is_showing_previous_folder() {
+            return;
+        }
         let Some(&entry) = self.rows.get(position) else {
             return;
         };
@@ -314,6 +322,18 @@ impl Pane {
             self.navigate(path, cx);
         } else {
             desktop_actions::launch(DesktopLaunch::Default(path), cx).detach_and_log_err(cx);
+        }
+    }
+
+    /// The second press of a double click on the row rendered for `path`. Opens it
+    /// only when the first press left the cursor on that same entry, so a listing
+    /// that changed between the presses cannot open a different one.
+    pub fn open_double_clicked(&mut self, position: usize, path: &Path, cx: &mut Context<Self>) {
+        let Some(&entry) = self.rows.get(position) else {
+            return;
+        };
+        if self.selection.cursor() == Some(entry) && self.entry_path(entry) == path {
+            self.open_row(position, cx);
         }
     }
 
@@ -371,12 +391,15 @@ impl Pane {
     }
 
     /// Right-click keeps an existing selection that contains the row, so the menu
-    /// acts on all of it; otherwise the row becomes the selection.
+    /// acts on all of it; otherwise the row becomes the selection. A row selected
+    /// alone also takes the cursor, which is what Properties shows.
     pub fn select_for_context_menu(&mut self, position: usize, cx: &mut Context<Self>) {
         let Some(&entry) = self.rows.get(position) else {
             return;
         };
-        if !self.selection.is_selected(entry) {
+        let sole_without_cursor =
+            self.selection.len() == 1 && self.selection.cursor() != Some(entry);
+        if !self.selection.is_selected(entry) || sole_without_cursor {
             self.selection.select_only(entry);
             self.changed(cx);
         }
