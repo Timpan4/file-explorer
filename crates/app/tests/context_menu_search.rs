@@ -1,7 +1,7 @@
 use file_explorer::{DesktopLaunch, LaunchRecorder, Workspace, pane::LiveRefresh};
 use gpui_kit::{
-    Bounds, Entity, Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext,
-    point, px, size,
+    Bounds, Entity, Modifiers, MouseButton, Pixels, Point, ScrollDelta, ScrollEvent,
+    TestAppContext, VisualTestContext, point, px, size,
 };
 use std::path::{Path, PathBuf};
 
@@ -202,6 +202,53 @@ fn open_with_apps_are_reachable_in_the_submenu_and_search(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn late_open_with_apps_keep_the_search_highlight(cx: &mut TestAppContext) {
+    let (dir, _, _) = files();
+    let (_, cx, _) = open(cx, dir.path(), &[("editor.desktop", "Text Editor")]);
+
+    // simulate_keystrokes drains the executor only after the whole sequence.
+    keys(cx, "down shift-f10 c o p down");
+    highlight(cx, "context-menu-item-copy-path");
+    keys(cx, "escape");
+    assert!(cx.debug_bounds("context-menu-item-open-with").is_some());
+}
+
+#[gpui_kit::test]
+fn scrolling_open_with_out_of_view_closes_its_submenu(cx: &mut TestAppContext) {
+    let (dir, _, _) = files();
+    let (_, cx, recorder) = open(cx, dir.path(), &[("editor.desktop", "Text Editor")]);
+    cx.simulate_resize(size(px(960.0), px(230.0)));
+    keys(cx, "down shift-f10");
+    keys(cx, "down right");
+    assert!(cx.debug_bounds("context-menu-submenu").is_some());
+
+    let trigger = bounds(cx, "context-menu-item-open-with");
+    let search = bounds(cx, "context-menu-search");
+    cx.simulate_event(ScrollEvent {
+        position: trigger.center(),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-400.0))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+
+    assert!(bounds(cx, "context-menu-item-open-with").bottom() <= search.bottom());
+    assert!(cx.debug_bounds("context-menu-submenu").is_none());
+    keys(cx, "enter");
+    assert!(cx.debug_bounds("context-menu").is_some());
+    assert!(cx.debug_bounds("context-menu-submenu").is_none());
+    assert!(recorder.take().is_empty());
+}
+
+#[gpui_kit::test]
+fn right_arrow_moves_the_search_caret_without_a_submenu(cx: &mut TestAppContext) {
+    let (dir, _, _) = files();
+    let (_, cx, _) = open(cx, dir.path(), &[]);
+
+    keys(cx, "down shift-f10 space left right backspace escape");
+    assert!(cx.debug_bounds("context-menu").is_none());
+}
+
+#[gpui_kit::test]
 fn the_star_and_clear_button_work_with_the_pointer(cx: &mut TestAppContext) {
     let (dir, _, _) = files();
     let (workspace, cx, recorder) = open(cx, dir.path(), &[]);
@@ -246,4 +293,27 @@ fn batch_rename_is_offered_only_for_several_rows_and_opens_the_dialog(cx: &mut T
     keys(cx, "enter");
     assert!(cx.debug_bounds("context-menu").is_none());
     assert!(cx.debug_bounds("batch-rename-panel").is_some());
+}
+
+#[gpui_kit::test]
+fn batch_rename_ignores_a_stale_menu_selection(cx: &mut TestAppContext) {
+    let (dir, _alpha, beta) = files();
+    let gamma = dir.path().join("gamma.txt");
+    std::fs::write(&gamma, "gamma").unwrap();
+    let (workspace, cx, _) = open(cx, dir.path(), &[]);
+    keys(cx, "down shift-down shift-f10 b a t c h");
+    highlight(cx, "context-menu-item-batch-rename");
+
+    // Keep beta, the menu's target row, while changing the other selected row.
+    cx.update(|_, cx| {
+        let pane = workspace.read(cx).active_pane(cx);
+        pane.update(cx, |pane, cx| {
+            pane.move_cursor_to(1, false, cx);
+            pane.move_cursor_to(2, true, cx);
+            assert_eq!(pane.selected_paths(), [beta, gamma]);
+        });
+    });
+    keys(cx, "enter");
+    assert!(cx.debug_bounds("context-menu").is_none());
+    assert!(cx.debug_bounds("batch-rename-panel").is_none());
 }
