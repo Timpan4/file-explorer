@@ -16,7 +16,8 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
     Window, div, prelude::FluentBuilder as _, px, uniform_list,
 };
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -44,7 +45,11 @@ enum Status {
 /// Child folder names of `dir`, as last read.
 struct Listing {
     dir: PathBuf,
+    /// Display names, for ranking and labels.
     names: Arc<Vec<String>>,
+    /// The on-disk names, index for index; paths join these, since two display
+    /// names can look alike.
+    raw_names: Arc<Vec<OsString>>,
 }
 
 pub struct GoTo {
@@ -119,7 +124,11 @@ impl GoTo {
         cx: &mut Context<Self>,
     ) {
         match event {
-            InputEvent::Change => self.update_candidates(cx),
+            InputEvent::Change => {
+                // Enter applied to the query it was pressed on, not a later one.
+                self.confirm_when_read = false;
+                self.update_candidates(cx)
+            }
             InputEvent::PressEnter { .. } => self.confirm(cx),
             _ => {}
         }
@@ -132,6 +141,7 @@ impl GoTo {
         let typed = self.input.read(cx).value().to_string();
         let candidates = match parse_path_query(&typed, &self.home) {
             None => {
+                self.cancel_read();
                 self.status = Status::Ready;
                 self.confirm_when_read = false;
                 let labels: Vec<String> = self
@@ -149,9 +159,10 @@ impl GoTo {
                     .collect();
                 Some(recent)
             }
-            Some(query) => match &self.listing {
-                Some(listing) if listing.dir == query.parent => {
-                    self.status = Status::Ready;
+            Some(query) if self.is_listed(&query.parent) => {
+                self.cancel_read();
+                self.status = Status::Ready;
+                self.listing.as_ref().map(|listing| {
                     let mut candidates = Vec::new();
                     if query.partial.is_empty() {
                         candidates.push(Candidate {
@@ -166,22 +177,22 @@ impl GoTo {
                             .map(|index| {
                                 let name = listing.names[index].clone();
                                 Candidate {
-                                    path: listing.dir.join(&name),
+                                    path: listing.dir.join(&listing.raw_names[index]),
                                     label: name.clone().into(),
                                     kind: CandidateKind::Child(name),
                                 }
                             }),
                     );
-                    Some(candidates)
+                    candidates
+                })
+            }
+            Some(query) => {
+                if self.reading.as_deref() != Some(query.parent.as_path()) {
+                    self.read_folder(query.parent, cx);
                 }
-                _ => {
-                    if self.reading.as_deref() != Some(query.parent.as_path()) {
-                        self.read_folder(query.parent, cx);
-                    }
-                    self.status = Status::Reading;
-                    None
-                }
-            },
+                self.status = Status::Reading;
+                None
+            }
         };
         if let Some(candidates) = candidates {
             self.candidates = candidates;
@@ -189,6 +200,22 @@ impl GoTo {
             self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
         cx.notify();
+    }
+
+    fn is_listed(&self, dir: &Path) -> bool {
+        self.listing
+            .as_ref()
+            .is_some_and(|listing| listing.dir == dir)
+    }
+
+    /// Drops the folder read in flight, when the typed text no longer needs it.
+    fn cancel_read(&mut self) {
+        if self.reading.take().is_some() {
+            self.cancel.store(true, Ordering::Relaxed);
+            self.generation += 1;
+            self._read_task = None;
+            self.confirm_when_read = false;
+        }
     }
 
     fn read_folder(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
@@ -222,14 +249,15 @@ impl GoTo {
         self.reading = None;
         match result {
             Ok(entries) => {
-                let names = entries
+                let (names, raw_names) = entries
                     .into_iter()
                     .filter(|entry| entry.kind.is_navigable())
-                    .map(|entry| entry.name)
-                    .collect();
+                    .map(|entry| (entry.name, entry.raw_name))
+                    .unzip();
                 self.listing = Some(Listing {
                     dir,
                     names: Arc::new(names),
+                    raw_names: Arc::new(raw_names),
                 });
                 self.update_candidates(cx);
                 if std::mem::take(&mut self.confirm_when_read) {
@@ -267,9 +295,18 @@ impl GoTo {
 
     /// Tab: put the highlighted folder in the input so completion continues inside it.
     fn accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Dimmed rows belong to the previous folder.
+        if matches!(self.status, Status::Reading) {
+            return;
+        }
         let Some(candidate) = self.highlight.and_then(|index| self.candidates.get(index)) else {
             return;
         };
+        // Typed text cannot hold a name that is not UTF-8; Enter and clicks still
+        // open such a folder by its exact path.
+        if candidate.path.to_str().is_none() {
+            return;
+        }
         let typed = self.input.read(cx).value().to_string();
         let text = match &candidate.kind {
             CandidateKind::Child(name) => accept_completion(&typed, name),
@@ -291,6 +328,15 @@ impl GoTo {
         if let Some(candidate) = self.highlight.and_then(|index| self.candidates.get(index)) {
             cx.emit(OverlayEvent::Navigate(candidate.path.clone()));
         }
+    }
+
+    /// Dimmed rows belong to the previous folder, so clicking one does nothing.
+    fn click_row(&mut self, index: usize, cx: &mut Context<Self>) {
+        if matches!(self.status, Status::Reading) {
+            return;
+        }
+        self.highlight = Some(index);
+        self.confirm(cx);
     }
 
     fn dismiss(&mut self, cx: &mut Context<Self>) {
@@ -388,10 +434,7 @@ impl GoTo {
                         .child(detail),
                 )
             })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.highlight = Some(index);
-                this.confirm(cx);
-            }))
+            .on_click(cx.listener(move |this, _, _, cx| this.click_row(index, cx)))
             .into_any_element()
     }
 }
@@ -435,10 +478,11 @@ impl Render for GoTo {
 
 #[cfg(test)]
 mod tests {
-    use super::GoTo;
+    use super::{GoTo, Status};
     use crate::overlay::OverlayEvent;
     use file_explorer_core::{Entry, EntryKind};
     use gpui_kit::TestAppContext;
+    use gpui_kit::component::input::InputEvent;
     use std::cell::RefCell;
     use std::path::PathBuf;
     use std::rc::Rc;
@@ -504,5 +548,145 @@ mod tests {
         cx.run_until_parked();
 
         assert_eq!(*opened.borrow(), Some(root.join("projects")));
+    }
+
+    type Opened = Rc<RefCell<Vec<PathBuf>>>;
+
+    fn open_goto(
+        cx: &mut TestAppContext,
+    ) -> (
+        gpui_kit::Entity<GoTo>,
+        &mut gpui_kit::VisualTestContext,
+        Opened,
+        gpui_kit::Subscription,
+    ) {
+        cx.update(crate::init);
+        let recent = vec![PathBuf::from("/recent")];
+        let (goto, cx) =
+            cx.add_window_view(|window, cx| GoTo::new(recent, PathBuf::from("/"), "", window, cx));
+        let opened = Opened::default();
+        let subscription = cx.update(|_, cx| {
+            let opened = opened.clone();
+            cx.subscribe(&goto, move |_, event: &OverlayEvent, _| {
+                if let OverlayEvent::Navigate(path) = event {
+                    opened.borrow_mut().push(path.clone());
+                }
+            })
+        });
+        (goto, cx, opened, subscription)
+    }
+
+    /// Types `text` as the user would: the input changes, then reports it.
+    fn type_text(goto: &gpui_kit::Entity<GoTo>, text: &str, cx: &mut gpui_kit::VisualTestContext) {
+        cx.update(|window, cx| {
+            goto.update(cx, |goto, cx| {
+                let input = goto.input.clone();
+                input.update(cx, |input, cx| {
+                    input.set_value(text.to_string(), window, cx)
+                });
+                goto.on_input_event(&input, &InputEvent::Change, window, cx);
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn editing_after_enter_drops_the_pending_confirmation(cx: &mut TestAppContext) {
+        let root = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir(root.path().join("projects")).expect("create folder");
+        let root = root.path().to_path_buf();
+        let (goto, cx, opened, _subscription) = open_goto(cx);
+
+        type_text(&goto, &format!("{}/proj", root.display()), cx);
+        goto.update(cx, |goto, cx| goto.confirm(cx));
+        type_text(&goto, &format!("{}/pro", root.display()), cx);
+        cx.run_until_parked();
+
+        assert!(opened.borrow().is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn a_read_the_query_no_longer_needs_cannot_replace_its_rows(cx: &mut TestAppContext) {
+        let (goto, cx, _opened, _subscription) = open_goto(cx);
+        let missing = tempfile::tempdir()
+            .expect("temp dir")
+            .path()
+            .join("missing");
+
+        type_text(&goto, &format!("{}/", missing.display()), cx);
+        type_text(&goto, "", cx);
+        cx.run_until_parked();
+
+        goto.read_with(cx, |goto, _| {
+            assert!(matches!(goto.status, Status::Ready));
+            let paths: Vec<_> = goto.candidates.iter().map(|c| c.path.clone()).collect();
+            assert_eq!(paths, [PathBuf::from("/recent")]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn dimmed_rows_ignore_tab_and_clicks(cx: &mut TestAppContext) {
+        let root = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir_all(root.path().join("alpha/inner")).expect("create folders");
+        let root = root.path().to_path_buf();
+        let (goto, cx, opened, _subscription) = open_goto(cx);
+        type_text(&goto, &format!("{}/", root.display()), cx);
+        cx.run_until_parked();
+
+        // A read of `alpha` starts; the rows still list `root`.
+        let typed = format!("{}/alpha/", root.display());
+        type_text(&goto, &typed, cx);
+        cx.update(|window, cx| {
+            goto.update(cx, |goto, cx| {
+                assert!(matches!(goto.status, Status::Reading));
+                goto.click_row(1, cx);
+                goto.accept(window, cx);
+                assert_eq!(goto.input.read(cx).value(), typed.as_str());
+            })
+        });
+        cx.run_until_parked();
+        assert!(opened.borrow().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn look_alike_folder_names_open_their_own_paths(cx: &mut TestAppContext) {
+        use std::os::unix::ffi::OsStringExt as _;
+        let root = tempfile::tempdir().expect("temp dir");
+        let invalid = root
+            .path()
+            .join(std::ffi::OsString::from_vec(b"caf\xff".to_vec()));
+        let replacement = root.path().join("caf\u{FFFD}");
+        for path in [&invalid, &replacement] {
+            std::fs::create_dir(path).expect("create folder");
+        }
+        let (goto, cx, opened, _subscription) = open_goto(cx);
+        type_text(&goto, &format!("{}/caf", root.path().display()), cx);
+        cx.run_until_parked();
+
+        let count = goto.read_with(cx, |goto, _| goto.candidates.len());
+        assert_eq!(count, 2);
+        for index in 0..count {
+            goto.update(cx, |goto, cx| goto.click_row(index, cx));
+        }
+        let mut paths = opened.borrow().clone();
+        paths.sort();
+        let mut expected = vec![invalid.clone(), replacement];
+        expected.sort();
+        assert_eq!(paths, expected);
+
+        // Tab cannot write the invalid name as text, so it leaves the input alone.
+        let typed = format!("{}/caf", root.path().display());
+        cx.update(|window, cx| {
+            goto.update(cx, |goto, cx| {
+                let index = goto
+                    .candidates
+                    .iter()
+                    .position(|candidate| candidate.path == invalid)
+                    .expect("invalid name listed");
+                goto.highlight = Some(index);
+                goto.accept(window, cx);
+                assert_eq!(goto.input.read(cx).value(), typed.as_str());
+            })
+        });
     }
 }
