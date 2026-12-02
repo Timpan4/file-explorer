@@ -230,11 +230,11 @@ impl Panel {
         let theme = cx.theme();
         let panel = cx.weak_entity();
         let sole = self.tabs.len() == 1;
-        let others_closable = |id: EntityId| {
-            self.tabs
-                .iter()
-                .any(|tab| tab.pane.entity_id() != id && !tab.pane.read(cx).is_locked())
-        };
+        let unlocked = self
+            .tabs
+            .iter()
+            .filter(|tab| !tab.pane.read(cx).is_locked())
+            .count();
         let tabs: Vec<_> = self
             .tabs
             .iter()
@@ -242,13 +242,10 @@ impl Panel {
             .map(|(index, tab)| {
                 let id = tab.pane.entity_id();
                 let pane = tab.pane.read(cx);
-                (
-                    index,
-                    id,
-                    pane.title(),
-                    pane.is_locked(),
-                    others_closable(id),
-                )
+                let locked = pane.is_locked();
+                // Some tab other than this one is unlocked.
+                let others_closable = unlocked > usize::from(!locked);
+                (index, id, pane.title(), locked, others_closable)
             })
             .collect();
         // The strip paints the window sheet itself, everywhere but under the
