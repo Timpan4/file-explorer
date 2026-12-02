@@ -141,7 +141,18 @@ mod linux {
         let source_path = parent.join(name);
         let source_folder = Destination::open(parent).map_err(|error| at_path(parent, error))?;
         let anchored = fd_path(&source_folder.dir).join(name);
-        let metadata = anchored.symlink_metadata()?;
+        // Held until the item is done, so the selected inode cannot be freed and
+        // reused by a replacement while a conflict prompt waits.
+        let pinned = File::from(
+            openat(
+                &source_folder.dir,
+                name,
+                OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(io::Error::from)?,
+        );
+        let metadata = pinned.metadata()?;
         let folder = if kind == TransferKind::Duplicate {
             parent
         } else {
@@ -161,9 +172,10 @@ mod linux {
         let mut target = Target::new(&destination, name, metadata.is_dir());
         let cross_device = kind == TransferKind::Move;
         if cross_device {
-            // The parent fd pins the folder, not the entry: a prompt can wait while
-            // another process replaces `name`. The check narrows that window; no
-            // syscall closes it between the check and the rename.
+            // A prompt can wait while another process replaces `name`; `pinned`
+            // keeps the replacement from taking the selected identity. The check
+            // narrows that window; no syscall closes it between the check and the
+            // rename.
             let selected = identity(&metadata);
             let still_source = || match anchored.symlink_metadata() {
                 Ok(current) if identity(&current) == selected => Ok(()),
