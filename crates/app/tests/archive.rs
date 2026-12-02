@@ -287,3 +287,35 @@ fn corrupt_zip_shows_a_listing_error_and_can_be_left(cx: &mut TestAppContext) {
     );
     assert!(cx.debug_bounds("file-row-broken.zip").is_some());
 }
+
+#[gpui_kit::test]
+fn address_refuses_archive_names_without_an_archive_file(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let real_folder = dir.path().join("backups.zip");
+    std::fs::create_dir(&real_folder).unwrap();
+    let (workspace, cx) = open(cx, dir.path());
+    for typed in [dir.path().join("missing.zip"), real_folder.join("missing")] {
+        keys(cx, "ctrl-l ctrl-a");
+        cx.simulate_input(&typed.to_string_lossy());
+        keys(cx, "enter");
+        assert_eq!(paths(&workspace, cx).0, dir.path());
+        assert!(cx.debug_bounds("file-row-backups.zip").is_some());
+        workspace.read_with(cx, |workspace, cx| {
+            let error = workspace.active_panel().read(cx).action_error().unwrap();
+            assert!(error.starts_with("Cannot open "), "{error}");
+            assert!(error.contains(&typed.display().to_string()), "{error}");
+        });
+        keys(cx, "escape");
+    }
+}
+
+#[gpui_kit::test]
+fn folder_sizes_leave_archive_folders_blank_instead_of_pending(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    Format::Zip.write(dir.path());
+    let (workspace, cx) = open(cx, dir.path());
+    keys(cx, "down enter ctrl-shift-s");
+    assert_eq!(paths(&workspace, cx).0, dir.path().join(Format::Zip.name()));
+    assert!(cx.debug_bounds("size-cell-docs=").is_some());
+    assert!(cx.debug_bounds("size-cell-docs=…").is_none());
+}

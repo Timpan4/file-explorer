@@ -243,7 +243,11 @@ fn row(
         .and_then(|metadata| metadata.modified)
         .map(format::modified)
         .unwrap_or_default();
-    let (size, pending) = format::details_size(entry, state.show_folder_sizes());
+    // Archive listings have no folder sizes, so they show none rather than pending.
+    let (size, pending) = format::details_size(
+        entry,
+        state.show_folder_sizes() && !state.listing_is_archive(),
+    );
     let kind = format::entry_type(entry.kind, &entry.name);
 
     let row = div()

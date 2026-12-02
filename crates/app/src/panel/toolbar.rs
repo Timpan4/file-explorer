@@ -164,8 +164,11 @@ impl Panel {
             async move {
                 match std::fs::metadata(&target) {
                     Ok(metadata) if metadata.is_dir() => Ok(true),
-                    // The pane resolves the archive and reports a bad inner path.
-                    _ if file_explorer_fs::archive::could_be_archive(&target) => Ok(true),
+                    // A path backed by a real archive file opens; the pane reports a
+                    // missing folder inside it.
+                    _ if file_explorer_fs::archive::containing_archive(&target).is_some() => {
+                        Ok(true)
+                    }
                     result => result.map(|metadata| metadata.is_dir()),
                 }
             }
