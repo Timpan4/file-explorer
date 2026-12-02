@@ -1,6 +1,7 @@
 #![cfg(target_os = "linux")]
 
-use file_explorer::{Workspace, pane::LiveRefresh};
+use file_explorer::{NativeClipboard, Workspace, pane::LiveRefresh};
+use file_explorer_core::clipboard_formats::{GNOME_FILES, KDE_CUT_SELECTION, PLAIN_TEXT, URI_LIST};
 use gpui_kit::base::Root;
 use gpui_kit::{
     AppContext as _, Entity, KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext,
@@ -38,9 +39,20 @@ fn open<'a>(
     cx: &'a mut TestAppContext,
     dir: &Path,
 ) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+    open_with_clipboard(cx, dir, None)
+}
+
+fn open_with_clipboard<'a>(
+    cx: &'a mut TestAppContext,
+    dir: &Path,
+    native: Option<NativeClipboard>,
+) -> (Entity<Workspace>, &'a mut VisualTestContext) {
     cx.update(|cx| {
         file_explorer::init(cx);
         cx.set_global(LiveRefresh(false));
+        if let Some(native) = native {
+            cx.set_global(native);
+        }
     });
     cx.executor().allow_parking();
     let mut workspace = None;
@@ -184,6 +196,126 @@ async fn cut_and_paste_consumes_only_moved_paths_and_allows_retry(cx: &mut TestA
         assert!(!workspace.read(cx).is_cut(&failed, cx));
         assert!(!workspace.read(cx).is_cut(&skipped, cx));
     });
+}
+
+#[gpui_kit::test]
+async fn skipped_cut_republishes_only_the_remaining_path(cx: &mut TestAppContext) {
+    let folders = Folders::new();
+    let moved = folders.source.join("a-moved.txt");
+    let remaining = folders.source.join("b-conflict.txt");
+    let conflict = folders.destination.join("b-conflict.txt");
+    for path in [&moved, &remaining, &conflict] {
+        fs::write(path, "file").unwrap();
+    }
+    let (native, recorder) = NativeClipboard::recording();
+    let (workspace, cx) = open_with_clipboard(cx, &folders.source, Some(native));
+
+    cx.simulate_keystrokes("ctrl-a ctrl-x");
+    let original = recorder.offers()[0].generation;
+    navigate(&workspace, &folders.destination, cx);
+    cx.simulate_keystrokes("ctrl-v");
+    wait_for_conflict(&workspace, &conflict, cx).await;
+    click(cx, "file-ops-skip");
+    wait_for_outcome(&workspace, cx).await;
+
+    assert!(!moved.exists());
+    assert!(folders.destination.join("a-moved.txt").exists());
+    let offers = recorder.offers();
+    assert_eq!(offers.len(), 2);
+    let replacement = &offers[1];
+    assert!(replacement.generation > original);
+    assert_eq!(recorder.active_generation(), Some(replacement.generation));
+    let path = remaining.to_str().unwrap();
+    let uri = format!("file://{path}");
+    let gnome = format!("cut\n{uri}");
+    let expected = [
+        (GNOME_FILES, gnome.as_bytes()),
+        (URI_LIST, uri.as_bytes()),
+        (KDE_CUT_SELECTION, b"1".as_slice()),
+    ]
+    .into_iter()
+    .chain(PLAIN_TEXT.map(|mime| (mime, path.as_bytes())));
+    assert_eq!(
+        replacement.payloads.mime_types().count(),
+        3 + PLAIN_TEXT.len()
+    );
+    for (mime, bytes) in expected {
+        assert_eq!(replacement.payloads.bytes_for(mime), Some(bytes), "{mime}");
+    }
+    // The recording adapter emits cancellation for the source this offer replaced.
+    navigate(&workspace, &folders.source, cx);
+    assert!(cx.debug_bounds("cut-file-row-b-conflict.txt").is_some());
+    cx.update(|_, cx| {
+        assert!(workspace.read(cx).is_cut(&remaining, cx));
+        assert!(!workspace.read(cx).is_cut(&moved, cx));
+    });
+}
+
+#[gpui_kit::test]
+async fn fully_consumed_cut_gives_up_the_native_selection(cx: &mut TestAppContext) {
+    let folders = Folders::new();
+    let source = folders.source.join("file.txt");
+    fs::write(&source, "file").unwrap();
+    let (native, recorder) = NativeClipboard::recording();
+    let (workspace, cx) = open_with_clipboard(cx, &folders.source, Some(native));
+
+    cx.simulate_keystrokes("ctrl-a ctrl-x");
+    assert!(recorder.active_generation().is_some());
+    navigate(&workspace, &folders.destination, cx);
+    cx.simulate_keystrokes("ctrl-v");
+    wait_for_outcome(&workspace, cx).await;
+
+    assert_eq!(recorder.active_generation(), None);
+    assert_eq!(recorder.offers().len(), 1);
+    assert!(!source.exists());
+    assert!(listed(&workspace, OsStr::new("file.txt"), cx));
+    assert!(!cx.update(|_, cx| workspace.read(cx).is_cut(&source, cx)));
+}
+
+#[gpui_kit::test]
+async fn cut_completion_does_not_replace_a_foreign_selection(cx: &mut TestAppContext) {
+    let folders = Folders::new();
+    let moved = folders.source.join("a-moved.txt");
+    let remaining = folders.source.join("b-conflict.txt");
+    let conflict = folders.destination.join("b-conflict.txt");
+    let foreign = folders.source.with_file_name("foreign.txt");
+    for path in [&moved, &remaining, &conflict, &foreign] {
+        fs::write(path, "file").unwrap();
+    }
+    let (native, recorder) = NativeClipboard::recording();
+    let (workspace, cx) = open_with_clipboard(cx, &folders.source, Some(native));
+
+    cx.simulate_keystrokes("ctrl-a ctrl-x");
+    navigate(&workspace, &folders.destination, cx);
+    cx.simulate_keystrokes("ctrl-v");
+    wait_for_conflict(&workspace, &conflict, cx).await;
+    recorder.set_foreign(
+        None,
+        Some(format!("file://{}", foreign.display()).into_bytes()),
+        None,
+    );
+    cx.run_until_parked();
+    assert!(!cx.update(|_, cx| workspace.read(cx).is_cut(&remaining, cx)));
+    click(cx, "file-ops-skip");
+    wait_for_outcome(&workspace, cx).await;
+
+    assert!(!moved.exists());
+    assert!(remaining.exists());
+    assert_eq!(recorder.offers().len(), 1);
+    assert_eq!(recorder.active_generation(), None);
+    navigate(&workspace, &folders.source, cx);
+    assert!(cx.debug_bounds("cut-file-row-b-conflict.txt").is_none());
+    assert!(!cx.update(|_, cx| workspace.read(cx).is_cut(&remaining, cx)));
+    cx.simulate_keystrokes("ctrl-v");
+    let pane = cx.update(|_, cx| workspace.read(cx).active_pane(cx));
+    cx.condition(&pane, |pane, _| {
+        pane.entries()
+            .iter()
+            .any(|entry| entry.raw_name == OsStr::new("foreign.txt"))
+    })
+    .await;
+    assert!(folders.source.join("foreign.txt").exists());
+    assert!(foreign.exists());
 }
 
 #[gpui_kit::test]

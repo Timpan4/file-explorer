@@ -217,6 +217,40 @@ async fn foreign_gnome_cut_moves_and_uri_list_copies(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn delayed_foreign_pastes_keep_both_destinations(cx: &mut TestAppContext) {
+    let folders = Folders::new();
+    let second = folders.destination.with_file_name("second-destination");
+    fs::create_dir(&second).unwrap();
+    let copying = folders.write("copy.txt");
+    let (workspace, recorder, cx) = open_recorded(cx, &folders.destination);
+    recorder.set_foreign(
+        None,
+        Some(format!("file://{}", copying.display()).into_bytes()),
+        None,
+    );
+    let resume = recorder.pause_reads();
+
+    cx.simulate_keystrokes("ctrl-v");
+    cx.run_until_parked();
+    navigate(&workspace, &second, cx);
+    cx.simulate_keystrokes("ctrl-v");
+    cx.run_until_parked();
+    assert!(!folders.destination.join("copy.txt").exists());
+    assert!(!second.join("copy.txt").exists());
+    resume.send(()).unwrap();
+
+    wait_for_row(&workspace, "copy.txt", cx).await;
+    navigate(&workspace, &folders.destination, cx);
+    wait_for_row(&workspace, "copy.txt", cx).await;
+    for destination in [&folders.destination, &second] {
+        assert_eq!(
+            fs::read_to_string(destination.join("copy.txt")).unwrap(),
+            "copy.txt"
+        );
+    }
+}
+
+#[gpui_kit::test]
 async fn foreign_kde_marker_moves_only_when_its_payload_is_one(cx: &mut TestAppContext) {
     let folders = Folders::new();
     let moving = folders.write("kde-move.txt");

@@ -263,8 +263,7 @@ impl FileOpsQueue {
         self.active.take();
         self.task.take();
         if let Some(cut) = cut {
-            self.clipboard
-                .update(cx, |clipboard, _| clipboard.finish_cut(cut, &reports));
+            self.finish_cut(cut, &reports, cx);
         }
 
         let mut affected: HashSet<_> = request

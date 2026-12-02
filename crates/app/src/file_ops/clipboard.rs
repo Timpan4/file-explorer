@@ -7,6 +7,12 @@ use std::sync::Arc;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct CutGeneration(u64);
 
+pub(super) struct CutUpdate {
+    pub expected: u64,
+    pub generation: u64,
+    pub remaining: Option<Arc<Vec<PathBuf>>>,
+}
+
 #[derive(Default)]
 pub(crate) struct FileClipboard {
     contents: Option<(ClipboardMode, Arc<Vec<PathBuf>>)>,
@@ -57,21 +63,33 @@ impl FileClipboard {
         }
     }
 
-    pub(super) fn finish_cut(&mut self, cut: CutGeneration, reports: &[ItemReport]) {
+    pub(super) fn finish_cut(
+        &mut self,
+        cut: CutGeneration,
+        reports: &[ItemReport],
+    ) -> Option<CutUpdate> {
         if self.pending_cut != Some(cut) {
-            return;
+            return None;
         }
         self.pending_cut = None;
-        if let Some((ClipboardMode::Cut, paths)) = &mut self.contents {
-            let moved: HashSet<_> = reports
-                .iter()
-                .filter(|report| matches!(report.outcome, ItemOutcome::Completed { .. }))
-                .map(|report| report.source.as_path())
-                .collect();
-            Arc::make_mut(paths).retain(|path| !moved.contains(path.as_path()));
-            if paths.is_empty() {
-                self.contents = None;
-            }
+        let Some((ClipboardMode::Cut, paths)) = &mut self.contents else {
+            return None;
+        };
+        let moved: HashSet<_> = reports
+            .iter()
+            .filter(|report| matches!(report.outcome, ItemOutcome::Completed { .. }))
+            .map(|report| report.source.as_path())
+            .collect();
+        Arc::make_mut(paths).retain(|path| !moved.contains(path.as_path()));
+        let remaining = (!paths.is_empty()).then(|| paths.clone());
+        if remaining.is_none() {
+            self.contents = None;
         }
+        self.generation += 1;
+        Some(CutUpdate {
+            expected: cut.0,
+            generation: self.generation,
+            remaining,
+        })
     }
 }

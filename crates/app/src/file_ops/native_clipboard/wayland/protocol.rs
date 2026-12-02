@@ -92,6 +92,13 @@ impl Device {
             }
         }
     }
+
+    pub(super) fn clear_selection(&self) {
+        match self {
+            Self::Ext(_, device) => device.set_selection(None),
+            Self::Wlr(_, device) => device.set_selection(None),
+        }
+    }
 }
 
 pub(super) enum Offer {
@@ -170,7 +177,11 @@ macro_rules! data_control_dispatch {
         impl Dispatch<$source::$source_ty, SourceData> for State {
             fn event(state: &mut Self, source: &$source::$source_ty, event: $source::Event, data: &SourceData, _: &Connection, _: &QueueHandle<Self>) {
                 match event {
-                    $source::Event::Send { mime_type, fd } => pipe_io::serve(fd, data.payloads.clone(), mime_type),
+                    $source::Event::Send { mime_type, fd }
+                        if state.current_source == Some(data.generation) && state.pending_cut.is_none() =>
+                    {
+                        pipe_io::serve(fd, data.payloads.clone(), mime_type, &state.writers);
+                    }
                     $source::Event::Cancelled => {
                         source.destroy();
                         state.cancelled(data.generation);
