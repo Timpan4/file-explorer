@@ -116,27 +116,15 @@ impl Panel {
         self.focus_list(window, cx);
     }
 
-    /// A recessed field with a search glyph. Its width is set where the toolbar
-    /// lays it out.
-    fn filter_box(&self, cx: &mut Context<Self>) -> Div {
-        let glass = Glass::of(cx);
-        let muted = cx.theme().muted_foreground;
+    /// The filter's slot, which clears the filter on Escape. Its width and the field
+    /// itself are set where the toolbar lays it out and knows the field's focus.
+    fn filter_slot(&self, cx: &mut Context<Self>) -> Div {
         div()
             .debug_selector(|| "filter-input".into())
             .flex()
             .items_center()
             .min_w_0()
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.clear_filter(window, cx)))
-            .child(
-                Input::new(&self.filter)
-                    .small()
-                    .cleanable(true)
-                    .rounded(px(6.0))
-                    .bg(glass.hover)
-                    .border_color(glass.hairline)
-                    .text_size(CHROME_TEXT)
-                    .prefix(Icon::new(IconName::Search).xsmall().text_color(muted)),
-            )
     }
 
     pub(super) fn edit_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -287,7 +275,7 @@ impl Panel {
                 }),
             )
             .into_any_element();
-        let filter = self.filter_box(cx);
+        let filter = self.filter_slot(cx);
         let filter_state = self.filter.clone();
 
         div()
@@ -381,10 +369,28 @@ impl Panel {
                     // With no room beside the breadcrumb, a filter in use takes its
                     // place, as the typed address does; keys must reach a focused
                     // filter, and a filtered list must say so.
-                    let filtering = {
+                    let (focused, filtering) = {
                         let state = filter_state.read(cx);
-                        state.focus_handle(cx).is_focused(window) || !state.value().is_empty()
+                        let focused = state.focus_handle(cx).is_focused(window);
+                        (focused, focused || !state.value().is_empty())
                     };
+                    // A recessed field with a search glyph and an accent edge while
+                    // it has focus. The kit's own focus ring is a neutral grey.
+                    let filter = filter.child(
+                        Input::new(&filter_state)
+                            .small()
+                            .cleanable(true)
+                            .focus_bordered(false)
+                            .rounded(px(6.0))
+                            .bg(glass.hover)
+                            .border_color(if focused {
+                                glass.accent
+                            } else {
+                                glass.hairline
+                            })
+                            .text_size(CHROME_TEXT)
+                            .prefix(Icon::new(IconName::Search).xsmall().text_color(muted)),
+                    );
                     let (location, beside) = match (address, filter_width) {
                         (Some(address), width) => {
                             (address, width.map(|width| filter.flex_none().w(width)))

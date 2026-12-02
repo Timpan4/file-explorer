@@ -253,6 +253,11 @@ mod tests {
         assert!(breadcrumb_fits(&widths, px(86.0)));
         assert!(breadcrumb_fits(&widths, px(50.0)));
         assert!(!breadcrumb_fits(&widths, px(49.0)));
+        // Segments, chevrons, and the overflow menu, as laid out at each width.
+        assert_eq!(breadcrumb_width(&widths, px(238.0)), px(238.0));
+        assert_eq!(breadcrumb_width(&widths, px(130.0)), px(130.0));
+        assert_eq!(breadcrumb_width(&widths, px(129.0)), px(86.0));
+        assert_eq!(breadcrumb_width(&widths, px(50.0)), px(50.0));
     }
 
     /// Segment widths must match the laid-out labels at every panel width: the
