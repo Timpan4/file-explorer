@@ -607,6 +607,11 @@ fn a_double_click_opens_only_the_entry_both_presses_hit(cx: &mut TestAppContext)
     assert_eq!(cx.debug_bounds("file-row-beta").unwrap().center(), gamma);
     second_press(cx, gamma);
     assert_eq!(active_dir(&workspace, cx), dir.path());
+    assert_eq!(
+        selected(&workspace, cx),
+        [dir.path().join("beta")],
+        "a second press on another entry selects it"
+    );
 
     let alpha = cx.debug_bounds("file-row-alpha").unwrap().center();
     cx.simulate_click(alpha, Modifiers::none());
