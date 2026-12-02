@@ -30,7 +30,7 @@ pub fn home_dir() -> PathBuf {
 /// removable or extra mounts.
 pub fn places() -> Vec<Place> {
     let home = home_dir();
-    let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+    let mounts = std::fs::read("/proc/self/mounts").unwrap_or_default();
 
     let mut places = vec![Place {
         label: "Home".into(),
@@ -106,40 +106,58 @@ fn user_dir(contents: &str, key: &str, home: &Path) -> Option<PathBuf> {
 }
 
 /// Mount points a user browses: removable media and `/mnt`. Escapes in
-/// `/proc/self/mounts` (`\040` for space) are decoded.
-fn user_mounts(mounts: &str) -> Vec<PathBuf> {
+/// `/proc/self/mounts` (`\040` for space) are decoded. The table is read as bytes so
+/// one non-UTF-8 mount path cannot hide the others.
+fn user_mounts(mounts: &[u8]) -> Vec<PathBuf> {
     mounts
-        .lines()
-        .filter_map(|line| line.split_whitespace().nth(1))
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| {
+            line.split(u8::is_ascii_whitespace)
+                .filter(|field| !field.is_empty())
+                .nth(1)
+        })
         .map(decode_mount_path)
         .filter(|path| {
-            ["/run/media/", "/media/", "/mnt/"]
+            [&b"/run/media/"[..], b"/media/", b"/mnt/"]
                 .iter()
                 .any(|prefix| path.starts_with(prefix))
         })
-        .map(PathBuf::from)
+        .filter_map(path_from_bytes)
         .collect()
 }
 
-fn decode_mount_path(raw: &str) -> String {
-    let mut decoded = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(index) = rest.find('\\') {
-        decoded.push_str(&rest[..index]);
-        let escape = rest.get(index + 1..index + 4);
-        match escape.and_then(|digits| u8::from_str_radix(digits, 8).ok()) {
+fn decode_mount_path(raw: &[u8]) -> Vec<u8> {
+    let mut decoded = Vec::with_capacity(raw.len());
+    let mut index = 0;
+    while index < raw.len() {
+        let escape = raw
+            .get(index + 1..index + 4)
+            .filter(|_| raw[index] == b'\\')
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| u8::from_str_radix(digits, 8).ok());
+        match escape {
             Some(byte) => {
-                decoded.push(byte as char);
-                rest = &rest[index + 4..];
+                decoded.push(byte);
+                index += 4;
             }
             None => {
-                decoded.push('\\');
-                rest = &rest[index + 1..];
+                decoded.push(raw[index]);
+                index += 1;
             }
         }
     }
-    decoded.push_str(rest);
     decoded
+}
+
+#[cfg(unix)]
+fn path_from_bytes(bytes: Vec<u8>) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+}
+
+#[cfg(not(unix))]
+fn path_from_bytes(bytes: Vec<u8>) -> Option<PathBuf> {
+    String::from_utf8(bytes).ok().map(PathBuf::from)
 }
 
 /// Capacity of the filesystem holding a path, in bytes.
@@ -207,9 +225,23 @@ mod tests {
         assert_eq!(user_dir(contents, "XDG_VIDEOS_DIR", home), None);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_mount_does_not_hide_the_others() {
+        use std::os::unix::ffi::OsStrExt;
+        let mounts = b"/dev/sda1 /media/caf\xe9 vfat rw 0 0\n/dev/sdb1 /mnt/data xfs rw 0 0\n";
+        assert_eq!(
+            user_mounts(mounts),
+            vec![
+                PathBuf::from(std::ffi::OsStr::from_bytes(b"/media/caf\xe9")),
+                PathBuf::from("/mnt/data")
+            ]
+        );
+    }
+
     #[test]
     fn keeps_only_user_mounts_and_decodes_spaces() {
-        let mounts = "/dev/nvme0n1p2 / btrfs rw 0 0\nproc /proc proc rw 0 0\n/dev/sda1 /run/media/me/My\\040Drive ext4 rw 0 0\n/dev/sdb1 /mnt/data xfs rw 0 0\n";
+        let mounts = b"/dev/nvme0n1p2 / btrfs rw 0 0\nproc /proc proc rw 0 0\n/dev/sda1 /run/media/me/My\\040Drive ext4 rw 0 0\n/dev/sdb1 /mnt/data xfs rw 0 0\n";
         assert_eq!(
             user_mounts(mounts),
             vec![
