@@ -71,8 +71,8 @@ pub struct ActiveRow {
 
 /// The accent, opaque over the floating surface. The dark theme's accent is a
 /// light blue, so it is laid on at 0.6 strength: with the default theme the label
-/// then measures 5.1:1 against it, above WCAG AA (4.5:1). The light theme's accent
-/// already carries a white label at 5.2:1.
+/// then measures 5.1:1 against it, above WCAG AA (4.5:1). The light glass accent
+/// carries a white label at only 3.9:1, so the fill is a shade darker.
 pub fn active_row(cx: &App) -> ActiveRow {
     let theme = cx.theme();
     let glass = Glass::of(cx);
@@ -83,11 +83,17 @@ pub fn active_row(cx: &App) -> ActiveRow {
         }
     } else {
         ActiveRow {
-            fill: glass.accent,
+            fill: Hsla {
+                l: glass.accent.l * LIGHT_ROW_SHADE,
+                ..glass.accent
+            },
             text: theme.background,
         }
     }
 }
+
+/// Lightness kept from the light accent for the active row's fill.
+const LIGHT_ROW_SHADE: f32 = 0.85;
 
 /// The floating surface. Callers add their key context, focus tracking and content.
 ///
@@ -216,4 +222,44 @@ where
             Speed::Fast,
             cx,
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::active_row;
+    use gpui_kit::component::{Theme, ThemeMode};
+    use gpui_kit::{Hsla, TestAppContext};
+
+    /// WCAG relative luminance of an opaque color.
+    fn luminance(color: Hsla) -> f32 {
+        let rgb = color.to_rgb();
+        let linear = |channel: f32| {
+            if channel <= 0.040_45 {
+                channel / 12.92
+            } else {
+                ((channel + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b)
+    }
+
+    fn contrast(a: Hsla, b: Hsla) -> f32 {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[gpui_kit::test]
+    fn the_active_row_label_meets_aa_in_both_themes(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::init(cx);
+            for mode in [ThemeMode::Light, ThemeMode::Dark] {
+                Theme::change(mode, None, cx);
+                let row = active_row(cx);
+                assert_eq!(row.fill.a, 1.0, "{mode:?}");
+                assert_eq!(row.text.a, 1.0, "{mode:?}");
+                let ratio = contrast(row.fill, row.text);
+                assert!(ratio >= 4.5, "{mode:?}: {ratio:.2}:1");
+            }
+        });
+    }
 }
