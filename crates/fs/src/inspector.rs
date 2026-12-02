@@ -13,7 +13,9 @@ use std::time::SystemTime;
 pub struct InspectLimits {
     /// Most bytes of a text file to read and show.
     pub max_text_bytes: usize,
-    /// Largest image file, in bytes, to read for decoding.
+    /// Largest image file, in bytes, to read for decoding. Every file's first 16
+    /// bytes are read to detect its type, even when this or `max_text_bytes` is
+    /// smaller.
     pub max_image_bytes: u64,
     /// Largest decoded image, in pixels (width times height).
     pub max_image_pixels: u64,
@@ -230,9 +232,9 @@ fn preview_file(
         Err(error) => return Ok(PreviewContent::Error(format!("could not open: {error}"))),
     };
     // st_size is not trusted for how much to read: /proc and /sys files report 0.
-    let text_cap = limits.max_text_bytes.saturating_add(1);
+    // Only the signature is read before the type picks which budget applies.
     let mut buffer = Vec::new();
-    if let Err(error) = read_bounded(&mut file, &mut buffer, text_cap.max(SNIFF_LEN), cancel) {
+    if let Err(error) = read_bounded(&mut file, &mut buffer, SNIFF_LEN, cancel) {
         return read_failure(error);
     }
 
@@ -255,6 +257,10 @@ fn preview_file(
         return Ok(decode_image(buffer, format, limits.max_image_pixels));
     }
 
+    let text_cap = limits.max_text_bytes.saturating_add(1);
+    if let Err(error) = read_bounded(&mut file, &mut buffer, text_cap, cancel) {
+        return read_failure(error);
+    }
     let truncated = buffer.len() > limits.max_text_bytes;
     buffer.truncate(limits.max_text_bytes);
     if buffer.contains(&0) {
