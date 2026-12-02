@@ -9,6 +9,7 @@ ADRs capture decisions that should not change by accident during normal feature 
 - [0003: Queued file operations](0003-queued-file-operations.md). Copy, cut, paste, conflicts, no-overwrite publish, and Trash retirement.
 - [0004: Desktop process launch](0004-desktop-process-launch.md). Open With and Open in Terminal, with no shell execution.
 - [0005: Persistent bookmarks and session](0005-persistent-bookmarks-and-session.md). Bookmarks in XDG config and session state in XDG state, as versioned JSON with atomic writes.
+- [0006: Native file clipboard](0006-native-file-clipboard.md). Cross-app copy, cut, and paste through an in-process Wayland data-control source, with no helper process and no GPUI fork.
 
 ## Add an ADR before changing
 
