@@ -1,6 +1,7 @@
 //! Filesystem IO for the explorer. Every function here blocks; callers run them on a
 //! background executor and pass a cancel flag for work that can race navigation.
 
+pub mod archive;
 pub mod create_file;
 mod dir_size;
 pub mod icons;
@@ -40,6 +41,10 @@ pub type CancelFlag = std::sync::atomic::AtomicBool;
 pub enum FsError {
     Cancelled,
     Io(std::io::Error),
+    Archive {
+        path: std::path::PathBuf,
+        reason: String,
+    },
     /// The user supplied a name the filesystem would reject or misinterpret.
     InvalidName(&'static str),
     AlreadyExists(String),
@@ -51,6 +56,13 @@ impl std::fmt::Display for FsError {
         match self {
             Self::Cancelled => formatter.write_str("cancelled"),
             Self::Io(error) => write!(formatter, "{error}"),
+            Self::Archive { path, reason } => {
+                write!(
+                    formatter,
+                    "Could not open archive {}: {reason}",
+                    path.display()
+                )
+            }
             Self::InvalidName(reason) => formatter.write_str(reason),
             Self::AlreadyExists(name) => write!(formatter, "\"{name}\" already exists"),
             Self::Trash(message) => write!(formatter, "could not move to trash: {message}"),

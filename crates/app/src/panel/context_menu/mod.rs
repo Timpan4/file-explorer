@@ -39,6 +39,7 @@ struct RowTarget {
 struct Target {
     pane: EntityId,
     dir: PathBuf,
+    inside_archive: bool,
     row: Option<RowTarget>,
 }
 
@@ -146,6 +147,7 @@ impl Panel {
         let target = Rc::new(Target {
             pane: pane_id,
             dir: pane.dir().to_path_buf(),
+            inside_archive: pane.is_inside_archive(),
             row,
         });
         let focus = pane.focus.clone();
@@ -200,7 +202,8 @@ impl Panel {
         view.focus_handle(cx).focus(window, cx);
         cx.notify();
 
-        if let Some(row) = &target.row
+        if !target.inside_archive
+            && let Some(row) = &target.row
             && !row.kind.is_navigable()
         {
             let path = target.dir.join(&row.name);
@@ -346,6 +349,9 @@ impl Panel {
     }
 
     pub(super) fn new_file(&mut self, _: &NewFile, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse_archive_action("New file", cx) {
+            return;
+        }
         let pane = self.active_pane();
         let dir = pane.read(cx).dir().to_path_buf();
         let filtered = !pane.read(cx).filter().is_empty();
@@ -374,6 +380,9 @@ impl Panel {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.refuse_archive_action("Open in terminal", cx) {
+            return;
+        }
         let dir = self.active_pane().read(cx).dir().to_path_buf();
         self.run_desktop_action(DesktopLaunch::Terminal(dir), cx);
     }
@@ -389,7 +398,7 @@ impl Panel {
         .detach();
     }
 
-    fn show_action_error(&mut self, message: String, cx: &mut Context<Self>) {
+    pub(crate) fn show_action_error(&mut self, message: String, cx: &mut Context<Self>) {
         self.error = Some(message);
         cx.notify();
     }

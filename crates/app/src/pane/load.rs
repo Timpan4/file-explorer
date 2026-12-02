@@ -147,6 +147,9 @@ impl Pane {
         self.load = LoadState::Loading {
             since: Instant::now(),
         };
+        if self.is_inside_archive() {
+            self.watcher = None;
+        }
 
         let generation = self.generation;
         let cancel = self.cancel.clone();
@@ -164,17 +167,17 @@ impl Pane {
             let listing = {
                 let (dir, cancel) = (dir.clone(), cancel.clone());
                 cx.background_spawn(async move {
-                    let mut entries = fs::list_directory(&dir, &cancel)?;
+                    let (mut entries, source) = fs::archive::list_location(&dir, &cancel)?;
                     if let Some(previous) = previous {
                         Entry::carry_metadata(&previous, &mut entries);
                         Entry::carry_dir_sizes(&previous, &mut entries);
                     }
                     let projected = Projection::new(view, &entries);
-                    Ok::<_, FsError>((Arc::<[Entry]>::from(entries), projected))
+                    Ok::<_, FsError>((Arc::<[Entry]>::from(entries), projected, source))
                 })
                 .await
             };
-            let (entries, mut projected) = match listing {
+            let (entries, mut projected, source) = match listing {
                 Ok(result) => result,
                 Err(FsError::Cancelled) => return,
                 Err(error) => {
@@ -192,7 +195,16 @@ impl Pane {
                     if projected.view != pane.view {
                         return ControlFlow::Continue(pane.view.clone());
                     }
-                    pane.apply_listing(dir.clone(), entries.clone(), projected, started, cx);
+                    pane.apply_listing(
+                        Listing {
+                            dir: dir.clone(),
+                            entries: entries.clone(),
+                            archive: source.archive_path().map(Path::to_path_buf),
+                        },
+                        projected,
+                        started,
+                        cx,
+                    );
                     ControlFlow::Break(true)
                 });
                 match applied {
@@ -222,7 +234,7 @@ impl Pane {
             };
             let enriched = cx
                 .background_spawn(async move {
-                    let metadata = fs::read_metadata(&dir, &entries, &cancel)?;
+                    let metadata = source.read_metadata(&entries, &cancel)?;
                     let mut entries = entries.to_vec();
                     for (entry, metadata) in entries.iter_mut().zip(metadata) {
                         entry.metadata = metadata;
@@ -244,23 +256,25 @@ impl Pane {
 
     fn apply_listing(
         &mut self,
-        dir: PathBuf,
-        entries: Arc<[Entry]>,
+        listing: Listing,
         projected: Projection,
         started: Instant,
         cx: &mut Context<Self>,
     ) {
         self.cancel_reprojection();
-        let same_folder = self.listing.dir == dir;
+        let same_folder = self.listing.dir == listing.dir;
         self.selection = if same_folder {
-            self.selection.remap(&self.listing.entries, &entries)
+            self.selection
+                .remap(&self.listing.entries, &listing.entries)
         } else {
             Selection::default()
         };
-        if !same_folder || self.watcher.is_none() {
-            self.watch(&dir, cx);
+        if listing.archive.is_some() {
+            self.watcher = None;
+        } else if !same_folder || self.watcher.is_none() {
+            self.watch(&listing.dir, cx);
         }
-        self.listing = Listing { dir, entries };
+        self.listing = listing;
         let selected_by_name = self
             .select_after_load
             .take()
@@ -390,10 +404,17 @@ impl Pane {
         }
         self.cancel_reprojection();
         self.cancel_folder_sizes();
-        let message = format!("Cannot open {}: {error}", self.dir().display());
+        let (message, archive) = match error {
+            FsError::Archive { path, .. } => (error.to_string(), Some(path.clone())),
+            _ => (
+                format!("Cannot open {}: {error}", self.dir().display()),
+                None,
+            ),
+        };
         self.listing = Listing {
             dir: self.dir().to_path_buf(),
             entries: Arc::default(),
+            archive,
         };
         self.rows.clear();
         self.counts = Counts::default();

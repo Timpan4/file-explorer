@@ -1,5 +1,5 @@
 use super::{Panel, PanelEvent};
-use crate::pane::Pane;
+use crate::pane::{Pane, archive_action_error};
 use file_explorer_core::{TransferKind, TransferRequest};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{
@@ -14,6 +14,7 @@ use std::rc::Rc;
 struct DraggedEntries {
     source_pane: EntityId,
     paths: Vec<PathBuf>,
+    archive_source: Option<PathBuf>,
 }
 
 // GPUI takes the payload when building the row. Resolve the selection when the drag starts.
@@ -35,6 +36,10 @@ pub(crate) fn drag_row<E: StatefulInteractiveElement>(
             };
             DraggedEntries {
                 source_pane: pane.entity_id(),
+                archive_source: paths
+                    .iter()
+                    .find(|path| state.archive_contains(path))
+                    .cloned(),
                 paths,
             }
         });
@@ -83,7 +88,11 @@ impl DropTarget {
             .drag_over::<InternalDrag>({
                 let target = target.clone();
                 move |style, payload, _, cx| {
-                    if let Some(paths) = target.internal_paths(payload)
+                    if !target.archive_destination(cx)
+                        && payload
+                            .get()
+                            .is_none_or(|entries| entries.archive_source.is_none())
+                        && let Some(paths) = target.internal_paths(payload)
                         && paths.iter().any(|path| target.accepts(path))
                     {
                         target_style(style, cx)
@@ -95,7 +104,9 @@ impl DropTarget {
             .drag_over::<ExternalPaths>({
                 let target = target.clone();
                 move |style, payload, _, cx| {
-                    if external_paths(payload).any(|path| target.accepts(path)) {
+                    if !target.archive_destination(cx)
+                        && external_paths(payload).any(|path| target.accepts(path))
+                    {
                         target_style(style, cx)
                     } else {
                         style
@@ -105,6 +116,12 @@ impl DropTarget {
             .on_drop::<InternalDrag>({
                 let target = target.clone();
                 move |payload, window, cx| {
+                    let archive_source = payload
+                        .get()
+                        .and_then(|entries| entries.archive_source.as_deref());
+                    if target.refuse_archive_drop(archive_source, cx) {
+                        return;
+                    }
                     if let Some(paths) = target.internal_paths(payload) {
                         // Internal drops copy by default; Shift at release requests a move.
                         let kind = if window.modifiers().shift {
@@ -117,8 +134,35 @@ impl DropTarget {
                 }
             })
             .on_drop::<ExternalPaths>(move |payload, _, cx| {
-                target.enqueue(external_paths(payload), TransferKind::Copy, cx);
+                if !target.refuse_archive_drop(None, cx) {
+                    target.enqueue(external_paths(payload), TransferKind::Copy, cx);
+                }
             })
+    }
+
+    fn archive_destination(&self, cx: &App) -> bool {
+        self.panel.upgrade().is_some_and(|panel| {
+            panel
+                .read(cx)
+                .active_pane()
+                .read(cx)
+                .archive_contains(&self.directory)
+        })
+    }
+
+    fn refuse_archive_drop(&self, source: Option<&Path>, cx: &mut App) -> bool {
+        let archive = if self.archive_destination(cx) {
+            Some(self.directory.as_path())
+        } else {
+            source
+        };
+        let Some(path) = archive else { return false };
+        self.panel
+            .update(cx, |panel, cx| {
+                panel.show_action_error(archive_action_error("Drop", path), cx)
+            })
+            .ok();
+        true
     }
 
     fn internal_paths<'a>(&self, payload: &'a InternalDrag) -> Option<&'a [PathBuf]> {

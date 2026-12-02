@@ -62,7 +62,14 @@ impl Workspace {
     /// Opens a recursive search below the active tab's folder, or closes it if it
     /// is open.
     pub fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let root = self.active_pane(cx).read(cx).dir().to_path_buf();
+        let pane = self.active_pane(cx);
+        let pane = pane.read(cx);
+        if let Some(message) = pane.archive_action_error("Search", pane.dir()) {
+            self.active_panel()
+                .update(cx, |panel, cx| panel.show_action_error(message, cx));
+            return;
+        }
+        let root = pane.dir().to_path_buf();
         let opened = self.toggle_overlay(window, cx, move |window, cx| {
             Search::new(root, file_explorer_fs::home_dir(), window, cx)
         });

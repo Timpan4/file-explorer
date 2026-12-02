@@ -1,0 +1,204 @@
+//! Virtual, read-only directory listings backed by an archive's member headers.
+
+mod index;
+mod readers;
+
+use self::index::Index;
+use crate::{CancelFlag, FsError, list_directory, read_metadata};
+use file_explorer_core::{Entry, Metadata};
+use std::collections::VecDeque;
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+#[derive(Clone, Copy)]
+enum Format {
+    Zip,
+    Tar,
+    Gzip,
+    Xz,
+    Zstd,
+}
+
+impl Format {
+    fn of(name: &OsStr) -> Option<Self> {
+        let name = name.as_encoded_bytes();
+        let ends = |suffix: &[u8]| {
+            name.len() >= suffix.len()
+                && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        };
+        if ends(b".zip") {
+            Some(Self::Zip)
+        } else if ends(b".tar") {
+            Some(Self::Tar)
+        } else if ends(b".tar.gz") || ends(b".tgz") {
+            Some(Self::Gzip)
+        } else if ends(b".tar.xz") || ends(b".txz") {
+            Some(Self::Xz)
+        } else if ends(b".tar.zst") || ends(b".tzst") {
+            Some(Self::Zstd)
+        } else {
+            None
+        }
+    }
+}
+
+/// Matches supported archive suffixes without touching the filesystem.
+pub fn is_archive_name(name: &OsStr) -> bool {
+    Format::of(name).is_some()
+}
+
+/// Whether a path could name an archive location before filesystem resolution.
+pub fn could_be_archive(path: &Path) -> bool {
+    path.ancestors()
+        .any(|ancestor| ancestor.file_name().is_some_and(is_archive_name))
+}
+
+/// The source of a directory's first pass. The second pass reads the same archive
+/// snapshot even if the file changed or its index has since been evicted.
+pub struct ListingSource(Source);
+
+enum Source {
+    Directory(PathBuf),
+    Archive {
+        path: PathBuf,
+        index: Arc<Index>,
+        folder: usize,
+    },
+}
+
+impl ListingSource {
+    pub fn archive_path(&self) -> Option<&Path> {
+        match &self.0 {
+            Source::Directory(_) => None,
+            Source::Archive { path, .. } => Some(path),
+        }
+    }
+
+    pub fn read_metadata(
+        &self,
+        entries: &[Entry],
+        cancel: &CancelFlag,
+    ) -> Result<Vec<Option<Metadata>>, FsError> {
+        match &self.0 {
+            Source::Directory(path) => read_metadata(path, entries, cancel),
+            Source::Archive { index, folder, .. } => index.metadata(*folder, entries, cancel),
+        }
+    }
+}
+
+/// Resolves a real folder or a virtual archive path and lists its names and kinds.
+pub fn list_location(
+    path: &Path,
+    cancel: &CancelFlag,
+) -> Result<(Vec<Entry>, ListingSource), FsError> {
+    check_cancel(cancel)?;
+    let Some((key, format)) = resolve(path) else {
+        return Ok((
+            list_directory(path, cancel)?,
+            ListingSource(Source::Directory(path.to_path_buf())),
+        ));
+    };
+    let inner = path
+        .strip_prefix(&key.path)
+        .map_err(|error| key.error(error))?;
+    let index = CACHE.index(&key, format, cancel)?;
+    let folder = index.folder(inner).ok_or_else(|| {
+        key.error(format!(
+            "{} is not a folder in the archive",
+            inner.display()
+        ))
+    })?;
+    let entries = index.list(folder, cancel)?;
+    Ok((
+        entries,
+        ListingSource(Source::Archive {
+            path: key.path,
+            index,
+            folder,
+        }),
+    ))
+}
+
+fn resolve(path: &Path) -> Option<(Key, Format)> {
+    if !could_be_archive(path) || path.is_dir() {
+        return None;
+    }
+    path.ancestors().find_map(|ancestor| {
+        let format = Format::of(ancestor.file_name()?)?;
+        let stat = fs::metadata(ancestor).ok()?;
+        stat.is_file().then(|| {
+            (
+                Key {
+                    path: ancestor.to_path_buf(),
+                    len: stat.len(),
+                    modified: stat.modified().ok(),
+                },
+                format,
+            )
+        })
+    })
+}
+
+pub(super) fn check_cancel(cancel: &CancelFlag) -> Result<(), FsError> {
+    if cancel.load(Ordering::Relaxed) {
+        Err(FsError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Key {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl Key {
+    fn error(&self, reason: impl std::fmt::Display) -> FsError {
+        FsError::Archive {
+            path: self.path.clone(),
+            reason: reason.to_string(),
+        }
+    }
+}
+
+static CACHE: Cache = Cache(Mutex::new(VecDeque::new()));
+
+struct Cache(Mutex<VecDeque<(Key, Arc<Index>)>>);
+
+impl Cache {
+    fn index(&self, key: &Key, format: Format, cancel: &CancelFlag) -> Result<Arc<Index>, FsError> {
+        check_cancel(cancel)?;
+        if let Some(index) = self.take_cached(key) {
+            return Ok(index);
+        }
+        let result = readers::read(&key.path, format, cancel);
+        check_cancel(cancel)?;
+        let index = Arc::new(result.map_err(|error| key.error(error))?);
+        if let Ok(mut cache) = self.0.lock() {
+            cache.retain(|(old, _)| old.path != key.path);
+            cache.push_back((key.clone(), index.clone()));
+            if cache.len() > 4 {
+                cache.pop_front();
+            }
+        }
+        Ok(index)
+    }
+
+    fn take_cached(&self, key: &Key) -> Option<Arc<Index>> {
+        let mut cache = self.0.lock().ok()?;
+        let position = cache.iter().position(|(cached, _)| cached == key)?;
+        let item = cache.remove(position)?;
+        let index = item.1.clone();
+        cache.push_back(item);
+        Some(index)
+    }
+}
+
+#[cfg(test)]
+mod tests;
