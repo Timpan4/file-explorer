@@ -141,6 +141,19 @@ fn refuses_member_actions_before_dispatch(cx: &mut TestAppContext) {
             assert!(!workspace.overlay_open());
         });
     }
+    keys(cx, "ctrl-a f2");
+    workspace.read_with(cx, |workspace, cx| {
+        let expected = format!(
+            "Batch rename is not available inside an archive: {}",
+            archive.display()
+        );
+        assert_eq!(
+            workspace.active_panel().read(cx).action_error(),
+            Some(expected.as_str())
+        );
+        assert!(!workspace.overlay_open());
+    });
+    keys(cx, "escape end");
     keys(cx, "enter");
     workspace.read_with(cx, |workspace, cx| {
         let expected = format!(

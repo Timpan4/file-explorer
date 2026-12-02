@@ -107,6 +107,15 @@ impl Workspace {
             return;
         }
         let pane = self.active_pane(cx);
+        let blocked = {
+            let active = pane.read(cx);
+            active.archive_action_error("Batch rename", active.dir())
+        };
+        if let Some(message) = blocked {
+            self.active_panel()
+                .update(cx, |panel, cx| panel.show_action_error(message, cx));
+            return;
+        }
         let active = pane.read(cx);
         if active.is_showing_previous_folder() {
             return;
