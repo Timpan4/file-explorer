@@ -44,6 +44,19 @@ impl Columns {
         }
         columns
     }
+
+    fn max_drag_width(self, width: Pixels, column: DetailColumn) -> Option<i64> {
+        let dragged = match column {
+            DetailColumn::Modified => self.modified,
+            DetailColumn::Type => self.kind,
+            DetailColumn::Size => self.size,
+        }?;
+        let occupied = self.modified.unwrap_or_default()
+            + self.kind.unwrap_or_default()
+            + self.size.unwrap_or_default();
+        let available = f32::from(width) - ROW_CHROME_WIDTH - NAME_MIN_WIDTH - occupied;
+        Some((dragged + available).floor() as i64)
+    }
 }
 
 /// Each panel tracks its own pointer gesture against the shared workspace widths.
@@ -52,6 +65,7 @@ pub(crate) struct HeaderResize {
     pub(crate) widths: Entity<ColumnWidths>,
     press: Rc<Cell<Option<Press>>>,
     panel: EntityId,
+    list_width: Pixels,
 }
 
 impl HeaderResize {
@@ -60,6 +74,14 @@ impl HeaderResize {
             widths,
             press: Rc::default(),
             panel,
+            list_width: px(0.0),
+        }
+    }
+
+    pub(crate) fn at_width(&self, list_width: Pixels) -> Self {
+        Self {
+            list_width,
+            ..self.clone()
         }
     }
 
@@ -127,11 +149,16 @@ impl HeaderResize {
     }
 
     fn drag_to(&self, column: DetailColumn, x: Pixels, cx: &mut App) {
-        if let Some(press) = self.press.get() {
-            // Name absorbs the change, so the fixed column's right edge stays put.
-            let width = f32::from(press.width) + f32::from(press.x - x);
-            self.set_width(column, width.round() as i64, cx);
-        }
+        let Some(press) = self.press.get() else {
+            return;
+        };
+        let columns = Columns::fit(self.list_width, *self.widths.read(cx));
+        let Some(limit) = columns.max_drag_width(self.list_width, column) else {
+            return;
+        };
+        // Name absorbs the change, so the fixed column's right edge stays put.
+        let width = f32::from(press.width) + f32::from(press.x - x);
+        self.set_width(column, (width.round() as i64).min(limit), cx);
     }
 
     fn set_width(&self, column: DetailColumn, width: i64, cx: &mut App) {

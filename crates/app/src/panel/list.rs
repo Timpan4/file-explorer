@@ -307,7 +307,8 @@ impl Panel {
                 match view_mode {
                     ViewMode::Details => {
                         let columns = Columns::fit(size.width, *header_resize.widths.read(cx));
-                        list.child(file_list::header(&pane, columns, &header_resize, cx))
+                        let resize = header_resize.at_width(size.width);
+                        list.child(file_list::header(&pane, columns, &resize, cx))
                             .child(
                                 body.child(file_list::body(&pane, columns, interactions, cx))
                                     .vertical_scrollbar(&scroll),
