@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize, de, de::DeserializeOwned};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, RandomState};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -350,19 +350,32 @@ fn read_state<D: DeserializeOwned, T>(
     path: &Path,
     decode: fn(D) -> io::Result<(T, usize)>,
 ) -> io::Result<Option<(T, usize)>> {
-    let bytes = match path.symlink_metadata() {
-        Ok(metadata) if metadata.is_file() => fs::read(path)?,
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "expected a regular file",
-            ));
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+    let Some(mut file) = open_store(path)? else {
+        return Ok(None);
     };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
     let stored: Versioned<D> = serde_json::from_slice(&bytes)?;
     decode(stored.data).map(Some)
+}
+
+/// Opens the store without following a symlink or blocking on a FIFO, and checks
+/// the open descriptor, so a swap after any earlier check cannot redirect the read.
+fn open_store(path: &Path) -> io::Result<Option<File>> {
+    use rustix::fs::{Mode, OFlags};
+    use rustix::io::Errno;
+    let not_regular = || io::Error::new(io::ErrorKind::InvalidData, "expected a regular file");
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = match rustix::fs::open(path, flags, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(Errno::NOENT) => return Ok(None),
+        Err(Errno::LOOP) => return Err(not_regular()),
+        Err(error) => return Err(error.into()),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(not_regular());
+    }
+    Ok(Some(file))
 }
 
 fn load<D: DeserializeOwned, T: Default>(
@@ -749,6 +762,26 @@ mod tests {
                 assert_eq!(load_session(&locations).value, Some(snapshot.clone()));
             }
         }
+    }
+
+    #[test]
+    fn special_or_linked_stores_are_refused_without_blocking() {
+        use rustix::fs::{CWD, FileType, Mode, mknodat};
+        let root = tempdir().unwrap();
+        let locations = locations(root.path());
+        fs::create_dir(&locations.config_dir).unwrap();
+        let path = locations.config_dir.join(BOOKMARKS_FILE);
+        // No writer exists, so a blocking open would hang this test.
+        mknodat(CWD, &path, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).unwrap();
+        let warning = load_bookmarks(&locations).warning.unwrap();
+        assert!(warning.contains("expected a regular file"), "{warning}");
+
+        fs::remove_file(&path).unwrap();
+        let real = root.path().join("real.json");
+        fs::write(&real, br#"{"schema_version": 1, "bookmarks": []}"#).unwrap();
+        std::os::unix::fs::symlink(&real, &path).unwrap();
+        let warning = load_bookmarks(&locations).warning.unwrap();
+        assert!(warning.contains("expected a regular file"), "{warning}");
     }
 
     #[test]
