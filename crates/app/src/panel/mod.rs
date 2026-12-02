@@ -224,13 +224,57 @@ impl Panel {
         &self.thumbnails
     }
 
-    fn file_operation(&self, cx: &mut Context<Self>, command: impl FnOnce(&Pane) -> FileCommand) {
+    /// The error currently shown in the panel's status bar.
+    pub fn action_error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    fn file_operation(
+        &mut self,
+        cx: &mut Context<Self>,
+        command: impl FnOnce(&Pane) -> FileCommand,
+    ) {
         let command = command(self.active_pane().read(cx));
         self.emit_file_command(command, cx);
     }
 
-    fn emit_file_command(&self, command: FileCommand, cx: &mut Context<Self>) {
+    fn emit_file_command(&mut self, command: FileCommand, cx: &mut Context<Self>) {
+        use crate::file_ops::ClipboardMode;
+        use file_explorer_core::TransferKind;
+
+        let (action, paths) = match &command {
+            FileCommand::Capture(ClipboardMode::Copy, paths) => ("Copy", paths.as_slice()),
+            FileCommand::Capture(ClipboardMode::Cut, paths) => ("Cut", paths.as_slice()),
+            FileCommand::Paste(dir) => ("Paste", std::slice::from_ref(dir)),
+            FileCommand::Transfer(kind, paths) => {
+                let action = match kind {
+                    TransferKind::Trash => "Move to trash",
+                    TransferKind::Duplicate => "Duplicate",
+                    TransferKind::Copy => "Copy",
+                    TransferKind::Move => "Move",
+                };
+                (action, paths.as_slice())
+            }
+        };
+        let pane = self.active_pane().read(cx);
+        if let Some(message) = paths
+            .iter()
+            .find_map(|path| pane.archive_action_error(action, path))
+        {
+            self.show_action_error(message, cx);
+            return;
+        }
         cx.emit(PanelEvent::FileOperation(command));
+    }
+
+    fn refuse_archive_action(&mut self, action: &str, cx: &mut Context<Self>) -> bool {
+        let pane = self.active_pane().read(cx);
+        if let Some(message) = pane.archive_action_error(action, pane.dir()) {
+            self.show_action_error(message, cx);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn navigate(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -273,6 +317,9 @@ impl Panel {
     }
 
     fn new_folder(&mut self, _: &NewFolder, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse_archive_action("New folder", cx) {
+            return;
+        }
         let task = self
             .active_pane()
             .update(cx, |pane, cx| pane.new_folder(window, cx));

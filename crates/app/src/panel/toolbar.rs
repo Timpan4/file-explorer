@@ -154,7 +154,7 @@ impl Panel {
             InputEvent::PressEnter { .. } => {
                 let typed = input.read(cx).value().to_string();
                 let target = expand_home(typed.trim());
-                if target.is_dir() {
+                if file_explorer_fs::archive::could_be_archive(&target) || target.is_dir() {
                     self.editing_address = false;
                     self.navigate(target, window, cx);
                 } else {

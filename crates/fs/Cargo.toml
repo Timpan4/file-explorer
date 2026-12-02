@@ -8,16 +8,23 @@ description = "Filesystem IO for the explorer: listing, metadata, places, and fi
 
 [dependencies]
 file-explorer-core.workspace = true
+flate2 = "1.1.9"
 globset = "0.4.22"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+lzma-rust2 = { version = "=0.25.0", default-features = false, features = ["std", "xz"] }
 ron = "0.12.3"
+ruzstd = "0.9.1"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
 trash = "5.4.0"
 notify = { version = "9.0.0", default-features = false }
+tar = { version = "0.4.46", default-features = false }
+time = "0.3.47"
+zip = { version = "=9.6.1", default-features = false, features = ["deflate-flate2", "time"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.6", features = ["fs"] }
 
 [dev-dependencies]
+lzma-rust2 = { version = "=0.25.0", default-features = false, features = ["encoder"] }
 tempfile = "3"

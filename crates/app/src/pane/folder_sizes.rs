@@ -51,6 +51,7 @@ impl Pane {
 
     pub(super) fn start_folder_sizes(&mut self, cx: &mut Context<Self>) {
         if !self.show_folder_sizes()
+            || self.is_inside_archive()
             || self.in_flight
             || self.size_pass.is_some()
             || self.counts.folders == 0

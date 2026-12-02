@@ -116,6 +116,12 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(message) =
+            self.archive_action_error("Rename", &self.listing.dir.join(&raw_name))
+        {
+            cx.emit(PaneEvent::Failed(message));
+            return;
+        }
         if self.is_showing_previous_folder() {
             return;
         }

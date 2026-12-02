@@ -156,5 +156,19 @@ pub(super) fn menu_items(target: &Target, apps: Vec<OpenWithApp>) -> Vec<Item> {
             item("toggle-bookmark", "Toggle bookmark", 5, Run::ToggleBookmark).hint(ToggleBookmark),
         ]);
     }
+    if target.inside_archive {
+        items.retain(|item| {
+            matches!(
+                item.action,
+                Some(
+                    Run::Open
+                        | Run::OpenInNewTab
+                        | Run::OpenInOtherPanel
+                        | Run::Properties
+                        | Run::CopyPath
+                )
+            )
+        });
+    }
     items
 }

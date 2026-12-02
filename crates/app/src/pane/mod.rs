@@ -2,7 +2,8 @@
 //! the background load that keeps it current.
 
 use crate::desktop_actions::{self, DesktopLaunch};
-use file_explorer_core::{Entry, History, Selection, SortField, SortSpec, View};
+use file_explorer_core::{Entry, EntryKind, History, Selection, SortField, SortSpec, View};
+use file_explorer_fs::archive::{could_be_archive, is_archive_name};
 use futures::lock::Mutex;
 use gpui_kit::{
     AnyWindowHandle, Context, EventEmitter, FocusHandle, ScrollStrategy, Task, TaskExt as _,
@@ -35,6 +36,7 @@ pub enum LoadState {
 struct Listing {
     dir: PathBuf,
     entries: Arc<[Entry]>,
+    archive: Option<PathBuf>,
 }
 
 mod create_file;
@@ -112,6 +114,13 @@ impl gpui_kit::Global for ReprojectThreshold {}
 
 impl EventEmitter<PaneEvent> for Pane {}
 
+impl Drop for Pane {
+    fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 impl Pane {
     pub fn new(dir: PathBuf, cx: &mut Context<Self>) -> Self {
         let mut pane = Self::new_deferred(dir, cx);
@@ -125,6 +134,7 @@ impl Pane {
             listing: Listing {
                 dir,
                 entries: Arc::default(),
+                archive: None,
             },
             rows: Vec::new(),
             view: View::default(),
@@ -224,6 +234,34 @@ impl Pane {
         self.listing.dir != self.dir()
     }
 
+    pub(crate) fn is_inside_archive(&self) -> bool {
+        if self.is_deferred()
+            || self.is_showing_previous_folder()
+            || matches!(self.load, LoadState::Loading { .. }) && self.listing.entries.is_empty()
+        {
+            could_be_archive(self.dir())
+        } else {
+            self.listing.archive.is_some()
+        }
+    }
+
+    pub(crate) fn listing_is_archive(&self) -> bool {
+        self.listing.archive.is_some()
+    }
+
+    pub(crate) fn archive_contains(&self, path: &Path) -> bool {
+        self.listing
+            .archive
+            .as_ref()
+            .is_some_and(|root| path.starts_with(root))
+            || path.starts_with(self.dir()) && self.is_inside_archive()
+    }
+
+    pub(crate) fn archive_action_error(&self, action: &str, path: &Path) -> Option<String> {
+        self.archive_contains(path)
+            .then(|| archive_action_error(action, path))
+    }
+
     pub fn entry_path(&self, entry: u32) -> PathBuf {
         self.listing
             .dir
@@ -242,6 +280,12 @@ impl Pane {
     pub fn active_target_path(&self) -> Option<PathBuf> {
         let position = self.selection.cursor_position(&self.rows)?;
         Some(self.entry_path(self.rows[position]))
+    }
+
+    pub(crate) fn active_archive_entry(&self) -> Option<&Entry> {
+        self.listing.archive.as_ref()?;
+        let position = self.selection.cursor_position(&self.rows)?;
+        Some(&self.listing.entries[self.rows[position] as usize])
     }
 
     /// Increases whenever anything this pane renders changes: listing, metadata,
@@ -313,15 +357,23 @@ impl Pane {
         self.load(cx);
     }
 
-    /// Opens the entry at display position `position`: folders navigate, files go
-    /// to the system default application.
+    /// Opens the entry at display position `position`.
     pub fn open_row(&mut self, position: usize, cx: &mut Context<Self>) {
         let Some(&entry) = self.rows.get(position) else {
             return;
         };
         let path = self.entry_path(entry);
-        if self.listing.entries[entry as usize].kind.is_navigable() {
+        let entry = &self.listing.entries[entry as usize];
+        let archive_file = self.listing.archive.is_none()
+            && matches!(entry.kind, EntryKind::File | EntryKind::Symlink)
+            && is_archive_name(&entry.raw_name);
+        if entry.kind.is_navigable() || archive_file {
             self.navigate(path, cx);
+        } else if self.listing.archive.is_some() {
+            cx.emit(PaneEvent::Failed(format!(
+                "Opening files inside an archive is not supported yet: {}",
+                path.display()
+            )));
         } else {
             desktop_actions::launch(DesktopLaunch::Default(path), cx).detach_and_log_err(cx);
         }
@@ -438,4 +490,11 @@ impl Pane {
             self.load(cx);
         }
     }
+}
+
+pub(crate) fn archive_action_error(action: &str, path: &Path) -> String {
+    format!(
+        "{action} is not available inside an archive: {}",
+        path.display()
+    )
 }

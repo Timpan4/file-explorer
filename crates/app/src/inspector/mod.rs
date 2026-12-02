@@ -12,7 +12,7 @@ use crate::motion::{self, Enter, Speed};
 use crate::overlay::ROW_TEXT;
 use crate::pane::Pane;
 use crate::panel::{BAR_HEIGHT, CHROME_TEXT};
-use file_explorer_core::EntryKind;
+use file_explorer_core::{Entry, EntryKind};
 use file_explorer_fs::{
     CancelFlag, FileInspection, FsError, InspectKind, InspectLimits, PreviewContent, inspect,
 };
@@ -80,7 +80,7 @@ struct Snapshot {
 struct Details {
     kind: InspectKind,
     kind_label: SharedString,
-    size: u64,
+    size: Option<u64>,
     mode: Option<u32>,
     uid: Option<u32>,
     gid: Option<u32>,
@@ -91,6 +91,7 @@ struct Details {
 }
 
 enum Preview {
+    PropertiesOnly,
     Text {
         text: SharedString,
         truncated: bool,
@@ -105,6 +106,31 @@ enum Preview {
 }
 
 impl Snapshot {
+    fn from_archive_entry(path: PathBuf, entry: &Entry) -> Self {
+        let kind = match entry.kind {
+            EntryKind::File => InspectKind::File,
+            EntryKind::Directory => InspectKind::Directory,
+            EntryKind::Symlink | EntryKind::SymlinkToDirectory => InspectKind::Symlink,
+            EntryKind::Other => InspectKind::Other,
+        };
+        Self {
+            details: Some(Details {
+                kind,
+                kind_label: kind_label(kind, &path),
+                size: entry.metadata.map(|metadata| metadata.size),
+                mode: None,
+                uid: None,
+                gid: None,
+                modified: entry.metadata.and_then(|metadata| metadata.modified),
+                accessed: None,
+                created: None,
+                symlink_target: None,
+            }),
+            path,
+            preview: Preview::PropertiesOnly,
+        }
+    }
+
     /// Runs on the background executor: copies text into a shared string and wraps
     /// pixels in a GPUI image so the UI thread only swaps a pointer.
     fn from_inspection(inspection: FileInspection) -> Self {
@@ -150,7 +176,7 @@ impl Snapshot {
             details: Some(Details {
                 kind: inspection.kind,
                 kind_label: kind_label(inspection.kind, &inspection.path),
-                size: inspection.size,
+                size: Some(inspection.size),
                 mode: inspection.mode,
                 uid: inspection.uid,
                 gid: inspection.gid,
@@ -269,6 +295,12 @@ impl Inspector {
         if target == self.target {
             return;
         }
+        let archive_snapshot = match &target {
+            Target::One(request) => state
+                .active_archive_entry()
+                .map(|entry| Snapshot::from_archive_entry(request.path.clone(), entry)),
+            _ => None,
+        };
         self.cancel_load();
         // A reload of the same path keeps its snapshot visible until the new one lands.
         let keep = matches!(
@@ -280,7 +312,9 @@ impl Inspector {
             self.replace_snapshot(None, cx);
         }
         self.target = target;
-        if let Target::One(request) = &self.target {
+        if let Some(snapshot) = archive_snapshot {
+            self.replace_snapshot(Some(snapshot), cx);
+        } else if let Target::One(request) = &self.target {
             self.start_load(request.clone(), cx);
         }
         cx.notify();
@@ -424,6 +458,7 @@ impl Inspector {
             .filter(|snapshot| snapshot.path == path)
             .map(|snapshot| &snapshot.preview);
         match preview {
+            Some(Preview::PropertiesOnly) => frame,
             Some(Preview::Image {
                 image,
                 width,
@@ -457,7 +492,10 @@ impl Inspector {
         let theme = cx.theme();
         let mut rows = vec![("Kind", details.kind_label.clone())];
         if details.kind != InspectKind::Directory {
-            rows.push(("Size", size_label(details.size).into()));
+            let size = details
+                .size
+                .map_or_else(|| "—".into(), |size| size_label(size).into());
+            rows.push(("Size", size));
         }
         if let Some(mode) = details.mode {
             rows.push(("Permissions", format!("{mode:04o}  {}", rwx(mode)).into()));

@@ -1,0 +1,239 @@
+use super::*;
+use file_explorer_core::EntryKind;
+use std::io::{Cursor, Write as _};
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, UNIX_EPOCH};
+
+const BODY: &[u8] = b"hello";
+const DATE: u64 = 1_700_000_000;
+
+fn write_zip() -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .last_modified_time(zip::DateTime::from_date_and_time(2023, 11, 14, 22, 13, 20).unwrap());
+    for name in [
+        "dir/./inner//file.txt",
+        "../escape",
+        "/absolute",
+        "C:\\outside",
+        "nul\0name",
+    ] {
+        zip.start_file(name, options).unwrap();
+        zip.write_all(BODY).unwrap();
+    }
+    zip.add_symlink("link", "dir", options).unwrap();
+    zip.start_file("link/unreachable", options).unwrap();
+    zip.write_all(BODY).unwrap();
+    zip.finish().unwrap().into_inner()
+}
+
+fn write_tar() -> Vec<u8> {
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o644);
+    header.set_size(BODY.len() as u64);
+    header.set_mtime(DATE);
+    header.set_entry_type(tar::EntryType::Regular);
+    tar.append_data(&mut header, "dir/inner/file.txt", BODY)
+        .unwrap();
+
+    // append_data rejects traversal paths before writing. Set the header bytes
+    // directly to simulate what an archive from an untrusted source can contain.
+    let bytes = header.as_mut_bytes();
+    bytes[..100].fill(0);
+    bytes[..9].copy_from_slice(b"../escape");
+    header.set_cksum();
+    tar.append(&header, BODY).unwrap();
+
+    header.set_size(0);
+    header.set_entry_type(tar::EntryType::Symlink);
+    tar.append_link(&mut header, "link", "dir").unwrap();
+    header.set_entry_type(tar::EntryType::Link);
+    tar.append_link(&mut header, "hardlink", "dir/inner/file.txt")
+        .unwrap();
+    header.set_entry_type(tar::EntryType::Fifo);
+    tar.append_data(&mut header, "fifo", &[][..]).unwrap();
+    header.set_entry_type(tar::EntryType::Char);
+    header.set_device_major(1).unwrap();
+    header.set_device_minor(3).unwrap();
+    tar.append_data(&mut header, "device", &[][..]).unwrap();
+    tar.into_inner().unwrap()
+}
+
+fn gzip(tar: &[u8]) -> Vec<u8> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(tar).unwrap();
+    encoder.finish().unwrap()
+}
+
+fn xz(tar: &[u8]) -> Vec<u8> {
+    let mut encoder =
+        lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::default()).unwrap();
+    encoder.write_all(tar).unwrap();
+    encoder.finish().unwrap()
+}
+
+fn zstd(tar: &[u8]) -> Vec<u8> {
+    use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+    // An ordinary tar stream can span multiple zstd frames.
+    let mut compressed = compress_to_vec(&tar[..717], CompressionLevel::Fastest);
+    compressed.extend(compress_to_vec(&tar[717..], CompressionLevel::Fastest));
+    compressed
+}
+
+#[test]
+fn lists_supported_formats_and_aliases_in_two_passes() {
+    let temp = tempfile::tempdir().unwrap();
+    let tar = write_tar();
+    let gz = gzip(&tar);
+    let xz = xz(&tar);
+    let zst = zstd(&tar);
+    let cancel = AtomicBool::new(false);
+    for (name, bytes) in [
+        ("fixture.ZIP", write_zip().as_slice()),
+        ("fixture.tar", tar.as_slice()),
+        ("fixture.tar.gz", gz.as_slice()),
+        ("fixture.tgz", gz.as_slice()),
+        ("fixture.tar.xz", xz.as_slice()),
+        ("fixture.txz", xz.as_slice()),
+        ("fixture.tar.zst", zst.as_slice()),
+        ("fixture.tzst", zst.as_slice()),
+    ] {
+        let path = temp.path().join(name);
+        fs::write(&path, bytes).unwrap();
+        let (root, source) = list_location(&path, &cancel).unwrap();
+        assert_eq!(source.archive_path(), Some(path.as_path()));
+        assert_eq!(
+            root.iter().find(|e| e.name == "dir").unwrap().kind,
+            EntryKind::Directory
+        );
+        assert_eq!(
+            root.iter().find(|e| e.name == "link").unwrap().kind,
+            EntryKind::Symlink
+        );
+        assert_eq!(root.len(), if name.ends_with("ZIP") { 2 } else { 5 });
+        if !name.ends_with("ZIP") {
+            for name in ["device", "fifo", "hardlink"] {
+                assert_eq!(
+                    root.iter().find(|e| e.name == name).unwrap().kind,
+                    EntryKind::File
+                );
+            }
+        }
+        assert!(matches!(
+            list_location(&path.join("link"), &cancel),
+            Err(FsError::Archive { .. })
+        ));
+        assert!(matches!(
+            list_location(&path.join("dir/../dir"), &cancel),
+            Err(FsError::Archive { .. })
+        ));
+
+        let (entries, source) = list_location(&path.join("dir/inner"), &cancel).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "file.txt");
+        assert_eq!(entries[0].kind, EntryKind::File);
+        assert!(entries[0].metadata.is_none());
+        let metadata = source.read_metadata(&entries, &cancel).unwrap()[0].unwrap();
+        assert_eq!(metadata.size, BODY.len() as u64);
+        assert_eq!(
+            metadata.modified,
+            UNIX_EPOCH.checked_add(Duration::from_secs(DATE))
+        );
+    }
+}
+
+#[test]
+fn reports_corrupt_archives_and_respects_cancellation() {
+    let temp = tempfile::tempdir().unwrap();
+    let cancel = AtomicBool::new(false);
+    for name in [
+        "broken.zip",
+        "broken.tar",
+        "broken.tar.gz",
+        "broken.tar.xz",
+        "broken.tar.zst",
+    ] {
+        let path = temp.path().join(name);
+        fs::write(&path, b"wrong format").unwrap();
+        let Err(error) = list_location(&path, &cancel) else {
+            panic!("opened {name}");
+        };
+        assert!(
+            error
+                .to_string()
+                .starts_with(&format!("Could not open archive {}:", path.display()))
+        );
+    }
+
+    let path = temp.path().join("archive.tar");
+    fs::write(&path, write_tar()).unwrap();
+    let (_, source) = list_location(&path, &cancel).unwrap();
+    cancel.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        list_location(&path, &cancel),
+        Err(FsError::Cancelled)
+    ));
+    let entries = [Entry::new("dir", EntryKind::Directory)];
+    assert!(matches!(
+        source.read_metadata(&entries, &cancel),
+        Err(FsError::Cancelled)
+    ));
+    assert!(readers::read(&path, Format::Tar, &cancel).is_err());
+}
+
+#[test]
+fn archive_suffix_does_not_make_a_real_directory_virtual() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("photos.zip");
+    fs::create_dir(&dir).unwrap();
+    let (entries, source) = list_location(&dir, &AtomicBool::new(false)).unwrap();
+    assert!(entries.is_empty());
+    assert!(source.archive_path().is_none());
+}
+
+#[test]
+fn caches_across_folders_invalidates_changed_files_and_evicts_lru() {
+    let temp = tempfile::tempdir().unwrap();
+    let cancel = AtomicBool::new(false);
+    let tar = write_tar();
+    let path = temp.path().join("fixture.tar");
+    let inner = path.join("dir/inner");
+    fs::write(&path, &tar).unwrap();
+    let cache = Cache(Mutex::new(VecDeque::new()));
+    let (key, format) = resolve(&path).unwrap();
+    let (inner_key, inner_format) = resolve(&inner).unwrap();
+    let root_index = cache.index(&key, format, &cancel).unwrap();
+    let inner_index = cache.index(&inner_key, inner_format, &cancel).unwrap();
+    assert!(Arc::ptr_eq(&root_index, &inner_index));
+
+    // The metadata pass still uses its first-pass snapshot after replacement.
+    let (entries, nested) = list_location(&inner, &cancel).unwrap();
+    fs::write(&path, b"replacement").unwrap();
+    assert!(matches!(
+        list_location(&path, &cancel),
+        Err(FsError::Archive { .. })
+    ));
+    assert_eq!(
+        nested.read_metadata(&entries, &cancel).unwrap()[0]
+            .unwrap()
+            .size,
+        5
+    );
+
+    let mut keys = Vec::new();
+    for number in 0..5 {
+        let path = temp.path().join(format!("{number}.tar"));
+        fs::write(&path, &tar).unwrap();
+        let (key, format) = resolve(&path).unwrap();
+        if number == 4 {
+            assert!(cache.take_cached(&keys[0]).is_some());
+        }
+        cache.index(&key, format, &cancel).unwrap();
+        keys.push(key);
+    }
+    assert!(cache.take_cached(&keys[0]).is_some());
+    assert!(cache.take_cached(&keys[1]).is_none());
+    assert!(cache.take_cached(&keys[4]).is_some());
+}
