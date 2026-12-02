@@ -19,19 +19,29 @@ The task named two options. A third came up during the research and is compared 
 
 | | A. Extend GPUI's platform layer | B. `wl-copy` / `wl-paste` helper | C. In-process data-control client |
 | --- | --- | --- | --- |
-| How | Vendor `gpui-pre-linux` under `[patch.crates-io]` and teach its Wayland and X11 clipboards file formats | Spawn `wl-copy --type <mime>` on copy and `wl-paste --type <mime>` on paste | Use the `wl-clipboard-rs` library to own the selection through `ext-data-control-v1` or `wlr-data-control-unstable-v1` |
-| Code carried | A fork of a 17,600-line crate, re-ported on every `gpui-kit` bump | About 150 lines plus a process surface | About 200 lines plus one crate whose Wayland dependencies are already in `Cargo.lock` |
-| Formats per copy | Any | One MIME type per `wl-copy` process (plus its text aliases), so `text/uri-list` and the GNOME format cannot be offered together | Any (`copy_multi`) |
+| How | Vendor `gpui-pre-linux` under `[patch.crates-io]` and teach its Wayland and X11 clipboards file formats | Spawn `wl-copy --type <mime>` on copy and `wl-paste --type <mime>` on paste | Own the selection through `ext-data-control-v1`, or `wlr-data-control-unstable-v1` where only that exists, from one client thread in the app |
+| Code carried | A fork of a 17,600-line crate, re-ported on every `gpui-kit` bump | About 150 lines plus a process surface | About 400 lines on `wayland-client`, `wayland-protocols` (`staging`), and `wayland-protocols-wlr`, which GPUI already builds with those features. No new crate |
+| Formats per copy | Any | One MIME type per `wl-copy` process (plus its text aliases), so `text/uri-list` and the GNOME format cannot be offered together | Any |
 | Process execution | None | Yes. A new ADR 0004 surface, and a long-lived child that serves the selection | None |
 | Dependency on the host | None | `wl-clipboard` must be installed. It is not installed on the reference machine | The compositor must expose data-control |
 | Detects losing the selection | Yes, inside GPUI | Only by watching the child exit | Yes. The source is cancelled and the serving call returns |
 | Compositors | Every Wayland and X11 session GPUI supports | Wayland | Wayland compositors with data-control: COSMIC, KDE, and wlroots-based. Not GNOME Mutter, not X11 |
 
-Measured on the reference machine (COSMIC 1.12, cosmic-comp 1.12.0): a client with no special permissions bound the data-control manager through `wl-clipboard-rs 0.9.5` and listed the current selection's MIME types. The library starts no process: without `foreground`, it serves from a thread it spawns (`copy::copy_internal`).
+Measured on the reference machine (COSMIC 1.12, cosmic-comp 1.12.0): a client with no special permissions bound the data-control manager and listed the current selection's MIME types.
+
+The `wl-clipboard-rs` library was the first candidate for option C and was rejected. It opens a new connection per copy and flushes the selection request from the serving thread, so two quick copies can reach the compositor out of order and the older one can win. Its paste makes blocking round trips with no deadline. Writing the client directly on the crates GPUI already links fixes both.
 
 ## Decision
 
-Use option C, the in-process data-control client. It has the least code, adds no process surface, offers both formats in one selection, and reports when another app takes the selection. Option A stays the path if GPUI gains file clipboard support upstream, at which point this adapter goes away.
+Use option C, the in-process data-control client. It has the least code, adds no process surface or crate, offers both formats in one selection, and reports when another app takes the selection. Option A stays the path if GPUI gains file clipboard support upstream, at which point this adapter goes away.
+
+### Client
+
+- One dedicated thread owns one Wayland connection, its event queue, and the data-control device for the default seat. It takes commands over a channel, woken through a pipe or eventfd polled alongside the Wayland socket, so it never blocks on anything but `poll`.
+- Offers are created and set on that one connection, in command order, so the compositor sees them in the order the user copied.
+- The thread tracks the current selection from `selection` and `data_offer` events, so it always knows the offered MIME types without a round trip.
+- A paste read asks the current offer to write into a pipe, flushes, closes the write end, and reads the other end with a deadline on a worker thread. A source that never writes costs one timed-out read, never a stuck thread.
+- A `cancelled` event on the app's own source means another client took the selection.
 
 ### Formats
 
@@ -45,7 +55,7 @@ Use option C, the in-process data-control client. It has the least code, adds no
 ### Ownership and the in-app clipboard
 
 - The in-app clipboard from ADR 0003 stays the source of truth while this app owns the selection.
-- Each Copy or Cut takes the selection with a new source served on a dedicated thread. When another client takes the selection, the source is cancelled, the thread ends, and it reports back with the clipboard generation it served. If that generation is still current, the in-app clipboard is cleared. A paste after the user copied in another app therefore never moves the old paths.
+- Each Copy or Cut takes the selection with a new source tagged with the clipboard generation. When another client takes the selection, that source is cancelled and the client thread reports the generation. If it is still current, the in-app clipboard is cleared. A paste after the user copied in another app therefore never moves the old paths.
 - Paste checks the in-app clipboard first, while this app owns the selection. Otherwise it reads the native selection on a background thread: `x-special/gnome-copied-files` first, then `text/uri-list`. `cut` becomes a queued move, and `copy` or a URI list becomes a queued copy. All conflict, staging, and Trash rules from ADR 0003 apply unchanged.
 - A read gives up after a short timeout. Its result carries a request generation, and a stale result is dropped.
 
@@ -59,5 +69,5 @@ Use option C, the in-process data-control client. It has the least code, adds no
 
 - Cross-app copy and paste works on COSMIC, KDE, and wlroots compositors. GNOME and X11 sessions keep in-app copy and paste only until GPUI supports file formats or a later ADR adds another backend.
 - When the app exits, the selection ends with it unless a clipboard manager keeps a copy. Other Wayland apps behave the same way.
-- One background thread lives per owned selection. It ends when another client takes the selection.
-- `wl-clipboard-rs` joins `crates/app` on Linux. Its Wayland crates are the ones GPUI already links.
+- One client thread lives for the app's lifetime when data-control is available.
+- `crates/app` depends directly on `wayland-client`, `wayland-protocols`, and `wayland-protocols-wlr` on Linux, at the versions and features GPUI already uses.
