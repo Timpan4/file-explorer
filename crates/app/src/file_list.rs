@@ -375,7 +375,10 @@ pub(crate) fn bind_entry(
             let pane = pane_for_click.clone();
             move |event, _window, cx| {
                 let modifiers = event.modifiers;
-                if preserve_on_drag && !modifiers.control && !modifiers.shift {
+                // The second press of a double click keeps the cursor the first one set.
+                if event.click_count >= 2
+                    || preserve_on_drag && !modifiers.control && !modifiers.shift
+                {
                     return;
                 }
                 pane.update(cx, |pane, cx| {
@@ -387,16 +390,20 @@ pub(crate) fn bind_entry(
             cx.stop_propagation();
             open_context_menu(position, event, window, cx);
         })
-        .on_click(move |event: &ClickEvent, _window, cx| {
-            if preserve_on_drag
-                && let ClickEvent::Mouse(click) = event
-                && !click.down.modifiers.control
-                && !click.down.modifiers.shift
-            {
-                pane_for_click.update(cx, |pane, cx| pane.click_row(position, false, false, cx));
-            }
-            if event.click_count() >= 2 {
-                pane_for_click.update(cx, |pane, cx| pane.open_row(position, cx));
+        .on_click({
+            let path = path.clone();
+            move |event: &ClickEvent, _window, cx| {
+                if event.click_count() >= 2 {
+                    pane_for_click
+                        .update(cx, |pane, cx| pane.open_double_clicked(position, &path, cx));
+                } else if preserve_on_drag
+                    && let ClickEvent::Mouse(click) = event
+                    && !click.down.modifiers.control
+                    && !click.down.modifiers.shift
+                {
+                    pane_for_click
+                        .update(cx, |pane, cx| pane.click_row(position, false, false, cx));
+                }
             }
         })
         .when(!state.is_showing_previous_folder(), |el| {
