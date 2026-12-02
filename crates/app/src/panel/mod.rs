@@ -183,7 +183,7 @@ impl Panel {
         match mode {
             ViewMode::Details => {
                 self.thumbnails
-                    .update(cx, |thumbnails, _| thumbnails.cancel());
+                    .update(cx, |thumbnails, cx| thumbnails.cancel(cx));
                 // `Pane` keeps its own handle in step with the cursor only while
                 // details shows, so bring it back to the cursor.
                 let pane = self.active_pane().read(cx);

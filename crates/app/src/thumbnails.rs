@@ -91,10 +91,24 @@ impl Thumbnails {
         });
     }
 
-    /// Stops every running request, for example when the grid closes.
-    pub fn cancel(&mut self) {
+    /// Stops every running request, for example when the grid closes. No tile is
+    /// visible then, so the cache shrinks back to [`CAPACITY`].
+    pub fn cancel(&mut self, cx: &mut App) {
         self.cancel_requests();
         self.scope = None;
+        self.visible = 0;
+        self.trim(cx);
+    }
+
+    /// Evicts the least recently used results beyond what the visible tiles need.
+    /// The grid calls it after touching the keys of its current frame, so a smaller
+    /// viewport than before gives back what it no longer shows.
+    pub(crate) fn trim(&mut self, cx: &mut App) {
+        while self.entries.len() > CAPACITY.max(self.visible) {
+            if let Some((_, Some(image))) = self.entries.pop_front() {
+                release_image(image, cx);
+            }
+        }
     }
 
     fn cancel_requests(&mut self) {
@@ -164,11 +178,7 @@ impl Thumbnails {
             Err(_) => None,
         };
         self.entries.push_back((key, image));
-        while self.entries.len() > CAPACITY.max(self.visible) {
-            if let Some((_, Some(image))) = self.entries.pop_front() {
-                release_image(image, cx);
-            }
-        }
+        self.trim(cx);
         cx.notify();
     }
 
@@ -196,4 +206,49 @@ impl Drop for Thumbnails {
 /// update that window is absent from the app's window list.
 fn release_image(image: Arc<RenderImage>, cx: &mut App) {
     cx.defer(move |cx| cx.drop_image(image, None));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CAPACITY, Thumbnails};
+    use file_explorer_fs::thumbnails::ThumbnailKey;
+    use gpui_kit::{AppContext as _, TestAppContext};
+    use std::path::Path;
+
+    fn key(index: usize) -> ThumbnailKey {
+        ThumbnailKey {
+            path: Path::new("/pictures").join(format!("{index}.png")),
+            modified: None,
+            size: 0,
+            max_edge: 64,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_cache_shrinks_when_fewer_tiles_show(cx: &mut TestAppContext) {
+        let thumbnails = cx.new(Thumbnails::new);
+        let wide = CAPACITY + 40;
+        cx.update(|cx| {
+            thumbnails.update(cx, |thumbnails, cx| {
+                thumbnails.enter(Path::new("/pictures"), 64, wide);
+                thumbnails
+                    .entries
+                    .extend((0..wide).map(|index| (key(index), None)));
+                thumbnails.trim(cx);
+                assert_eq!(thumbnails.entries.len(), wide);
+
+                // A smaller viewport: the visible keys are touched, then trimmed.
+                thumbnails.enter(Path::new("/pictures"), 64, 10);
+                for index in wide - 10..wide {
+                    thumbnails.cached(&key(index));
+                }
+                thumbnails.trim(cx);
+                assert_eq!(thumbnails.entries.len(), CAPACITY);
+                assert!(thumbnails.cached(&key(wide - 1)).is_some());
+
+                thumbnails.cancel(cx);
+                assert_eq!(thumbnails.entries.len(), CAPACITY);
+            })
+        });
+    }
 }
