@@ -109,6 +109,27 @@ fn new_file_selects_the_numbered_file_and_focuses_inline_rename(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
+fn new_folder_clears_the_filter_so_its_rename_shows(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("alpha")).unwrap();
+    let (workspace, cx) = open(cx, dir.path());
+    keys(cx, "ctrl-f z");
+    keys(cx, "ctrl-shift-n");
+
+    let new_folder = dir.path().join("New folder");
+    assert!(new_folder.is_dir());
+    assert_eq!(selected(&workspace, cx), [new_folder]);
+    cx.update(|window, cx| {
+        let pane = workspace.read(cx).active_pane(cx);
+        let pane = pane.read(cx);
+        assert!(pane.filter().is_empty());
+        assert_eq!(pane.renaming(), Some("New folder"));
+        let input: &Entity<InputState> = pane.rename_input("New folder").unwrap();
+        assert!(input.focus_handle(cx).is_focused(window));
+    });
+}
+
+#[gpui_kit::test]
 fn row_and_empty_space_menus_keep_their_own_targets(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let alpha = dir.path().join("alpha");

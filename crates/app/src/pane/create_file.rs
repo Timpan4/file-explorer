@@ -11,7 +11,6 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<String, FsError>> {
-        self.set_filter("", cx);
         self.create_entry(fs::create_file, window, cx)
     }
 
@@ -21,6 +20,8 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<String, FsError>> {
+        // The new entry must be visible for its inline rename to show.
+        self.set_filter("", cx);
         let dir = self.dir().to_path_buf();
         let window = window.window_handle();
         cx.spawn(async move |this, cx| {
