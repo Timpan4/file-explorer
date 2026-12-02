@@ -152,3 +152,26 @@ fn size_sort_orders_a_newly_opened_folder(cx: &mut TestAppContext) {
 
     assert_eq!(view(cx, &workspace).0, ["small", "medium", "big"]);
 }
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn the_address_bar_reopens_a_folder_whose_name_is_not_utf8(cx: &mut TestAppContext) {
+    use std::os::unix::ffi::OsStringExt as _;
+    let root = tempfile::tempdir().unwrap();
+    let dir = root
+        .path()
+        .join(std::ffi::OsString::from_vec(b"bad\xff".to_vec()));
+    std::fs::create_dir(&dir).unwrap();
+    // What the address bar's text reads back as.
+    std::fs::create_dir(root.path().join("bad\u{FFFD}")).unwrap();
+
+    let (window, workspace) = open(cx, &dir);
+    press(cx, window, "ctrl-l");
+    press(cx, window, "enter");
+    assert_eq!(current_dir(cx, &workspace), dir);
+    cx.update_window(window, |_, window, cx| {
+        let pane = workspace.read(cx).active_pane(cx);
+        assert!(pane.read(cx).focus.is_focused(window), "the address closed");
+    })
+    .unwrap();
+}

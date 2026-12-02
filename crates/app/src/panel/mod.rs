@@ -13,7 +13,7 @@ use gpui_kit::component::input::InputState;
 use gpui_kit::{
     AppContext as _, Context, Corners, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
     IntoElement, ParentElement as _, Pixels, Rems, Render, SharedString, Styled as _, Subscription,
-    Window, div,
+    Task, Window, div,
 };
 use list::GridState;
 use std::path::PathBuf;
@@ -68,6 +68,10 @@ pub struct Panel {
     address: Entity<InputState>,
     /// The toolbar shows a clickable breadcrumb until the user asks to type a path.
     editing_address: bool,
+    /// The address bar's prefilled text and the folder it was made from.
+    address_origin: Option<(String, PathBuf)>,
+    /// Checks that a typed address is a folder, off the UI thread.
+    address_check: Option<Task<()>>,
     filter: Entity<InputState>,
     /// Last failed action, shown in the bottom bar until the next navigation.
     error: Option<String>,
@@ -126,6 +130,8 @@ impl Panel {
             active: 0,
             address,
             editing_address: false,
+            address_origin: None,
+            address_check: None,
             filter,
             error: None,
             context_menu: None,
