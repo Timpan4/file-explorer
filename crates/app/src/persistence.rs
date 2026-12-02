@@ -117,39 +117,15 @@ impl Persistence {
         cx.on_app_quit({
             let writers = writers.clone();
             move |cx| {
-                let (bookmarks, session, warnings) = writers.update(cx, |this, cx| {
+                let (bookmarks, session) = writers.update(cx, |this, cx| {
                     this.flush_session(cx);
-                    let bookmarks = this.bookmarks.queue.clone();
-                    let session = this.session.queue.clone();
-                    // No window may be left to show a failed final save.
-                    let warnings = move || {
-                        for warning in [last_warning(&bookmarks), last_warning(&session)]
-                            .into_iter()
-                            .flatten()
-                        {
-                            eprintln!("file-explorer: {warning}");
-                        }
-                    };
                     (
-                        this.bookmarks.task.clone(),
-                        this.session.task.clone(),
-                        warnings,
+                        finish_and_report(&this.bookmarks),
+                        finish_and_report(&this.session),
                     )
                 });
                 async move {
-                    futures::join!(
-                        async {
-                            if let Some(task) = bookmarks {
-                                task.await;
-                            }
-                        },
-                        async {
-                            if let Some(task) = session {
-                                task.await;
-                            }
-                        },
-                    );
-                    warnings();
+                    futures::join!(bookmarks, session);
                 }
             }
         })
@@ -212,6 +188,22 @@ type WriteTask = Shared<Task<()>>;
 /// The error of the last save, if it failed.
 fn last_warning<T>(queue: &Mutex<Queue<T>>) -> Option<String> {
     queue.lock().expect("writer queue lock").warning.clone()
+}
+
+/// Waits for `writer`'s final save and prints its failure, since no window may be
+/// left to show it. Each writer reports on its own, so one that outlives the quit
+/// timeout cannot silence the other.
+fn finish_and_report<T>(writer: &Writer<T>) -> impl Future<Output = ()> + use<T> {
+    let task = writer.task.clone();
+    let queue = writer.queue.clone();
+    async move {
+        if let Some(task) = task {
+            task.await;
+        }
+        if let Some(warning) = last_warning(&queue) {
+            eprintln!("file-explorer: {warning}");
+        }
+    }
 }
 
 struct Writer<T> {
