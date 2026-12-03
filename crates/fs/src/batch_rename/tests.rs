@@ -1,5 +1,16 @@
 use super::*;
 use file_explorer_core::batch_rename::{Row, Status};
+use std::time::{Duration, UNIX_EPOCH};
+
+fn listed_identities(dir: &Path) -> HashMap<OsString, Identity> {
+    let cancel = CancelFlag::default();
+    let mut entries = crate::list_directory(dir, &cancel).unwrap();
+    crate::listing::populate_metadata(dir, &mut entries, &cancel).unwrap();
+    entries
+        .into_iter()
+        .map(|entry| (entry.raw_name, entry.identity.unwrap()))
+        .collect()
+}
 
 fn setup(pairs: &[(&str, &str)]) -> (tempfile::TempDir, Snapshot, Plan) {
     let dir = tempfile::tempdir().unwrap();
@@ -14,11 +25,7 @@ fn setup(pairs: &[(&str, &str)]) -> (tempfile::TempDir, Snapshot, Plan) {
             }
         })
         .collect();
-    let snapshot = Snapshot::capture(
-        dir.path(),
-        &rows.iter().map(|row| row.old.clone()).collect::<Vec<_>>(),
-    )
-    .unwrap();
+    let snapshot = Snapshot::capture(dir.path(), &listed_identities(dir.path())).unwrap();
     (dir, snapshot, Plan::from_preview(&rows).unwrap())
 }
 
@@ -149,6 +156,23 @@ fn undo_refuses_if_a_renamed_entry_has_changed() {
 }
 
 #[test]
+fn forward_validates_unchanged_sources_and_undo_omits_them() {
+    let (dir, snapshot, plan) = setup(&[("a", "x"), ("keep", "keep")]);
+    let keep = dir.path().join("keep");
+    let aside = dir.path().join("aside");
+    fs::rename(&keep, &aside).unwrap();
+    assert!(snapshot.apply(&plan, &CancelFlag::default()).is_err());
+    fs::rename(aside, &keep).unwrap();
+
+    let undo = snapshot.apply(&plan, &CancelFlag::default()).unwrap();
+    assert_eq!(undo.plan().renames().len(), 1);
+    assert_eq!(undo.identities.len(), 1);
+    fs::remove_file(keep).unwrap();
+    undo.execute(&CancelFlag::default()).unwrap();
+    assert_names(dir.path(), &[("a", "a")]);
+}
+
+#[test]
 fn a_source_swapped_between_check_and_rename_is_left_at_the_new_name() {
     let (dir, snapshot, plan) = setup(&[("a", "x"), ("b", "y")]);
     let error = execute(
@@ -268,7 +292,18 @@ fn statx_identity_requires_the_inode_field_even_when_birth_time_is_reported() {
     stat.stx_mask = StatxFlags::INO.bits();
     assert_eq!(
         identity_from_statx(stat),
-        Some(identity(&file.metadata().unwrap()))
+        Some(Identity {
+            birth: None,
+            ..identity_from_metadata(&file.metadata().unwrap())
+        })
+    );
+}
+
+#[test]
+fn a_statx_birth_time_before_the_epoch_uses_nanoseconds() {
+    assert_eq!(
+        statx_time(-1, 123),
+        Some(UNIX_EPOCH - Duration::from_nanos(999_999_877)),
     );
 }
 
@@ -277,8 +312,7 @@ fn undo_refuses_a_matching_inode_with_a_different_birth_time() {
     let (dir, snapshot, plan) = setup(&[("a", "x"), ("b", "y")]);
     let mut undo = snapshot.apply(&plan, &CancelFlag::default()).unwrap();
     let identity = undo.identities.get_mut(OsStr::new("y")).unwrap();
-    let (seconds, nanos) = identity.birth.unwrap_or_default();
-    identity.birth = Some((seconds, (nanos + 1) % 1_000_000_000));
+    identity.birth = Some(identity.birth.unwrap_or(UNIX_EPOCH) + Duration::from_nanos(1));
 
     let error = undo.execute(&CancelFlag::default()).unwrap_err();
     assert!(error.to_string().contains("/y changed"));
@@ -288,17 +322,26 @@ fn undo_refuses_a_matching_inode_with_a_different_birth_time() {
 #[test]
 fn renames_symlinks_without_following_them() {
     let dir = tempfile::tempdir().unwrap();
-    std::os::unix::fs::symlink("missing", dir.path().join("link")).unwrap();
-    let snapshot = Snapshot::capture(dir.path(), &["link".into()]).unwrap();
-    let plan = Plan::from_preview(&[Row {
-        old: "link".into(),
-        new: Some("new".into()),
+    fs::write(dir.path().join("target"), "target").unwrap();
+    std::os::unix::fs::symlink("target", dir.path().join("link")).unwrap();
+    std::os::unix::fs::symlink("missing", dir.path().join("broken")).unwrap();
+    let mut expected = listed_identities(dir.path());
+    let target = expected.remove(OsStr::new("target")).unwrap();
+    assert_ne!(expected[OsStr::new("link")].ino, target.ino);
+    let snapshot = Snapshot::capture(dir.path(), &expected).unwrap();
+    let rows = [("link", "new-link"), ("broken", "new-broken")].map(|(old, new)| Row {
+        old: old.into(),
+        new: Some(new.into()),
         status: Status::Renamed,
-    }])
-    .unwrap();
+    });
+    let plan = Plan::from_preview(&rows).unwrap();
     snapshot.apply(&plan, &CancelFlag::default()).unwrap();
     assert_eq!(
-        fs::read_link(dir.path().join("new")).unwrap(),
+        fs::read_link(dir.path().join("new-link")).unwrap(),
+        Path::new("target")
+    );
+    assert_eq!(
+        fs::read_link(dir.path().join("new-broken")).unwrap(),
         Path::new("missing")
     );
 }

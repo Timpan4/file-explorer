@@ -6,13 +6,15 @@ use super::Event;
 use crate::pane::{LoadState, Pane};
 use file_explorer_core::{
     Entry,
-    batch_rename::{self, Case, Plan, Row, Rule, Status},
+    batch_rename::{self, Case, EntryIdentity, Plan, Row, Rule, Status},
 };
 use file_explorer_fs::batch_rename::{Error, Listing, Snapshot};
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::*;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -24,7 +26,9 @@ const CASES: [(&str, Case); 4] = [
 ];
 
 pub(super) struct Dialog {
+    dir: PathBuf,
     sources: Arc<[Entry]>,
+    expected: Arc<HashMap<OsString, EntryIdentity>>,
     template: Entity<InputState>,
     find: Entity<InputState>,
     replace: Entity<InputState>,
@@ -50,7 +54,11 @@ pub(super) struct Dialog {
     running: bool,
     error: Option<String>,
     _subscriptions: Vec<Subscription>,
-    _capture: Task<()>,
+}
+
+enum Checked {
+    Captured(Snapshot),
+    Observed(Listing),
 }
 
 #[derive(Default)]
@@ -69,7 +77,7 @@ impl Preview {
         };
         for row in &mut preview.rows {
             if listing.changed.contains(&row.old) {
-                row.status = Status::Invalid("Entry changed since the dialog opened".into());
+                row.status = Status::Invalid("Entry changed since it was listed".into());
             } else if !counter_valid {
                 row.status = Status::Invalid("Counter start must be a whole number".into());
                 row.new = None;
@@ -146,25 +154,30 @@ impl Dialog {
                 &mut loading,
                 matches!(pane.load_state(), LoadState::Loading { .. }),
             );
-            if was_loading
-                && matches!(pane.load_state(), LoadState::Ready { .. })
-                && pane.dir() == watched_dir
-            {
+            if pane.dir() != watched_dir || pane.is_showing_previous_folder() {
+                return;
+            }
+            if !dialog.has_details() {
+                dialog.fill_identities(pane.entries());
+                if dialog.has_details() {
+                    dialog.recheck(false, cx);
+                }
+            } else if was_loading && matches!(pane.load_state(), LoadState::Ready { .. }) {
                 dialog.recheck(false, cx);
             }
         }));
-        let names: Vec<_> = sources.iter().map(|entry| entry.raw_name.clone()).collect();
-        let capture = cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { Snapshot::capture(&dir, &names) })
-                .await;
-            this.update(cx, |dialog, cx| {
-                dialog.captured(result, cx);
+        let expected = sources
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .identity
+                    .map(|identity| (entry.raw_name.clone(), identity))
             })
-            .ok();
-        });
-        Self {
+            .collect();
+        let mut dialog = Self {
+            dir,
             sources: sources.into(),
+            expected: Arc::new(expected),
             template,
             find,
             replace,
@@ -190,23 +203,30 @@ impl Dialog {
             running: false,
             error: None,
             _subscriptions: subscriptions,
-            _capture: capture,
-        }
+        };
+        dialog.recheck(false, cx);
+        dialog
     }
 
-    fn captured(&mut self, result: Result<Snapshot, Error>, cx: &mut Context<Self>) {
-        let pending = self.recheck_pending.take();
-        match result {
-            Ok(snapshot) => {
-                self.snapshot = Some(Arc::new(snapshot));
-                if let Some(manual) = pending {
-                    self.recheck(manual, cx);
-                    return;
-                }
+    fn has_details(&self) -> bool {
+        self.expected.len() == self.sources.len()
+    }
+
+    fn fill_identities(&mut self, entries: &[Entry]) {
+        let missing: HashSet<_> = self
+            .sources
+            .iter()
+            .map(|entry| entry.raw_name.as_os_str())
+            .filter(|&name| !self.expected.contains_key(name))
+            .collect();
+        let expected = Arc::make_mut(&mut self.expected);
+        for entry in entries {
+            if let Some(identity) = entry.identity
+                && missing.contains(entry.raw_name.as_os_str())
+            {
+                expected.insert(entry.raw_name.clone(), identity);
             }
-            Err(error) => self.error = Some(error.to_string()),
         }
-        self.rebuild_preview(cx);
     }
 
     fn update_inputs(&mut self, cx: &mut Context<Self>) {
@@ -272,48 +292,62 @@ impl Dialog {
     }
 
     fn can_recheck(&self) -> bool {
-        !self.running && self.snapshot.is_some()
+        !self.running && self.has_details()
     }
 
     fn recheck(&mut self, manual: bool, cx: &mut Context<Self>) {
-        if self.running {
+        if !self.can_recheck() {
             return;
         }
-        let Some(snapshot) = self
-            .snapshot
-            .as_ref()
-            .filter(|_| self.recheck_task.is_none())
-            .cloned()
-        else {
+        if self.recheck_task.is_some() {
             self.recheck_pending = Some(manual || self.recheck_pending.unwrap_or(false));
             return;
-        };
+        }
+        let snapshot = self.snapshot.clone();
+        let dir = self.dir.clone();
+        let expected = self.expected.clone();
         self.recheck_task = Some(cx.spawn(async move |this, cx| {
-            let result = cx.background_spawn(async move { snapshot.observe() }).await;
+            let result = cx
+                .background_spawn(async move {
+                    if let Some(snapshot) = snapshot {
+                        snapshot.observe().map(Checked::Observed)
+                    } else {
+                        Snapshot::capture(&dir, &expected).map(Checked::Captured)
+                    }
+                })
+                .await;
             this.update(cx, |dialog, cx| {
-                dialog.recheck_task = None;
-                if let Some(pending_manual) = dialog.recheck_pending.take() {
-                    dialog.recheck(manual || pending_manual, cx);
-                    return;
-                }
-                match result {
-                    Ok(listing) => {
-                        dialog.recheck_error = None;
-                        if manual {
-                            dialog.error = None;
-                        }
-                        dialog.updated_listing = Some(Arc::new(listing));
-                        dialog.rebuild_preview(cx);
-                    }
-                    Err(error) => {
-                        dialog.recheck_error = Some(error.to_string());
-                        cx.notify();
-                    }
-                }
+                dialog.rechecked(result, manual, cx);
             })
             .ok();
         }));
         cx.notify();
+    }
+
+    fn rechecked(&mut self, result: Result<Checked, Error>, manual: bool, cx: &mut Context<Self>) {
+        self.recheck_task = None;
+        let pending = self.recheck_pending.take();
+        match result {
+            Ok(Checked::Captured(snapshot)) => self.snapshot = Some(Arc::new(snapshot)),
+            Ok(Checked::Observed(listing)) if pending.is_none() => {
+                self.updated_listing = Some(Arc::new(listing));
+            }
+            Err(error) if pending.is_none() => {
+                self.recheck_error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+            _ => {}
+        }
+        if let Some(pending_manual) = pending {
+            self.recheck(manual || pending_manual, cx);
+            return;
+        }
+        self.recheck_error = None;
+        if manual {
+            self.error = None;
+        }
+        self.rebuild_preview(cx);
     }
 
     fn can_apply(&self) -> bool {
@@ -363,6 +397,10 @@ impl Dialog {
 
     fn tab(&self, backwards: bool, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
+        if self.running {
+            window.focus(&self.cancel_focus, cx);
+            return;
+        }
         let first = self.template.read(cx).focus_handle(cx);
         let last = if self.can_apply() {
             &self.apply_focus

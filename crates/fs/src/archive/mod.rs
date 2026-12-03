@@ -94,6 +94,25 @@ impl ListingSource {
             Source::Archive { index, folder, .. } => index.metadata(*folder, entries, cancel),
         }
     }
+
+    /// Fills display metadata and identities for the entries of this listing.
+    pub fn populate_metadata(
+        &self,
+        entries: &mut [Entry],
+        cancel: &CancelFlag,
+    ) -> Result<(), FsError> {
+        match &self.0 {
+            Source::Directory(path) => crate::listing::populate_metadata(path, entries, cancel),
+            Source::Archive { .. } => {
+                let metadata = self.read_metadata(entries, cancel)?;
+                for (entry, metadata) in entries.iter_mut().zip(metadata) {
+                    entry.metadata = metadata;
+                    entry.identity = None;
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 /// Resolves a real folder or a virtual archive path and lists its names and kinds.

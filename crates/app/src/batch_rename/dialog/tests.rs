@@ -1,21 +1,16 @@
+use super::Checked;
 use crate::{Workspace, pane::LiveRefresh};
+use file_explorer_core::batch_rename::{Plan, Row, Status};
 use file_explorer_fs::batch_rename::Snapshot;
 use gpui_kit::{AppContext as _, Keystroke, Task, TestAppContext, base::Root};
 use std::fs;
 
 #[gpui_kit::test]
-fn reload_finishing_before_capture_rechecks_the_stale_listing(cx: &mut TestAppContext) {
+fn escape_on_an_empty_selection_discards_a_pending_batch_restore(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
-    for name in ["a", "b", "new-2"] {
-        fs::write(folder.path().join(name), name).unwrap();
-    }
-    let snapshot = Snapshot::capture(folder.path(), &["a".into(), "b".into()]).unwrap();
-    assert!(
-        snapshot
-            .listing
-            .names
-            .contains(std::ffi::OsStr::new("new-2"))
-    );
+    let old = folder.path().join("old");
+    let new = folder.path().join("new");
+    fs::write(&old, "").unwrap();
     cx.update(|cx| {
         crate::init(cx);
         cx.set_global(LiveRefresh(false));
@@ -30,13 +25,76 @@ fn reload_finishing_before_capture_rechecks_the_stale_listing(cx: &mut TestAppCo
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
 
+    cx.simulate_keystrokes("down");
+    let plan = Plan::from_preview(&[Row {
+        old: "old".into(),
+        new: Some("new".into()),
+        status: Status::Renamed,
+    }])
+    .unwrap();
+    let (refresh, pane) = cx.update(|_, cx| {
+        let workspace = workspace.read(cx);
+        let pane = workspace.active_pane(cx);
+        assert_eq!(pane.read(cx).selected_paths(), std::slice::from_ref(&old));
+        (workspace.batch_refresh(folder.path(), &plan, cx), pane)
+    });
+
+    // Let a pane refresh see the renamed file before the worker delivers its restore.
+    fs::rename(old, new).unwrap();
+    cx.update(|_, cx| pane.update(cx, |pane, cx| pane.refresh(cx)));
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| pane.read(cx).selected_paths().is_empty()));
+    cx.simulate_keystrokes("escape");
+    cx.update(|_, cx| refresh.applied(cx));
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| pane.read(cx).selected_paths().is_empty()));
+}
+
+#[gpui_kit::test]
+fn reload_finishing_before_capture_rechecks_the_stale_listing(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    for name in ["a", "b", "new-2"] {
+        fs::write(folder.path().join(name), name).unwrap();
+    }
+    cx.update(|cx| {
+        crate::init(cx);
+        cx.set_global(LiveRefresh(false));
+    });
+    let mut workspace = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| Workspace::new(folder.path().to_owned(), window, cx));
+        workspace = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let workspace = workspace.unwrap();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let expected = cx.update(|_, cx| {
+        workspace
+            .read(cx)
+            .active_pane(cx)
+            .read(cx)
+            .entries()
+            .iter()
+            .filter(|entry| entry.name == "a" || entry.name == "b")
+            .map(|entry| (entry.raw_name.clone(), entry.identity.unwrap()))
+            .collect()
+    });
+    let snapshot = Snapshot::capture(folder.path(), &expected).unwrap();
+    assert!(
+        snapshot
+            .listing
+            .names
+            .contains(std::ffi::OsStr::new("new-2"))
+    );
+
     cx.simulate_keystrokes("down shift-down");
     let dialog = cx.update(|window, cx| {
         window.dispatch_keystroke(Keystroke::parse("f2").unwrap(), cx);
         let dialog = workspace.read(cx).batch_dialog().unwrap();
         // Hold the real, pre-refresh snapshot here and deliver it after the pane's
         // Ready notification, independently of the executor's scheduling order.
-        dialog.update(cx, |dialog, _| dialog._capture = Task::ready(()));
+        dialog.update(cx, |dialog, _| dialog.recheck_task = Some(Task::ready(())));
         dialog
     });
     cx.simulate_input("new-{n}");
@@ -46,7 +104,11 @@ fn reload_finishing_before_capture_rechecks_the_stale_listing(cx: &mut TestAppCo
         pane.update(cx, |pane, cx| pane.refresh(cx));
     });
     cx.run_until_parked();
-    cx.update(|_, cx| dialog.update(cx, |dialog, cx| dialog.captured(Ok(snapshot), cx)));
+    cx.update(|_, cx| {
+        dialog.update(cx, |dialog, cx| {
+            dialog.rechecked(Ok(Checked::Captured(snapshot)), false, cx)
+        });
+    });
     cx.run_until_parked();
 
     cx.simulate_keystrokes("enter");

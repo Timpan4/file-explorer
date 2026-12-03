@@ -4,12 +4,28 @@ use file_explorer::{
     Workspace,
     pane::{LoadState, Pane},
 };
+use file_explorer_core::batch_rename::Rule;
 use gpui_kit::base::{Root, test_support::texts};
-use gpui_kit::{AppContext as _, Entity, KeyUpEvent, Keystroke, TestAppContext, VisualTestContext};
+use gpui_kit::{
+    AppContext as _, Entity, KeyUpEvent, Keystroke, TestAppContext, VisualTestContext, px, size,
+};
 use std::fs;
 use std::path::Path;
 
 fn open<'a>(
+    cx: &'a mut TestAppContext,
+    names: &[&str],
+) -> (
+    tempfile::TempDir,
+    Entity<Workspace>,
+    &'a mut VisualTestContext,
+) {
+    let (folder, workspace, cx) = open_before_listing(cx, names);
+    cx.run_until_parked();
+    (folder, workspace, cx)
+}
+
+fn open_before_listing<'a>(
     cx: &'a mut TestAppContext,
     names: &[&str],
 ) -> (
@@ -26,13 +42,13 @@ fn open<'a>(
         cx.set_global(file_explorer::pane::LiveRefresh(false));
     });
     let mut workspace = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
+    let window = cx.open_window(size(px(1100.), px(720.)), |window, cx| {
         let view = cx.new(|cx| Workspace::new(folder.path().to_owned(), window, cx));
         workspace = Some(view.clone());
         Root::new(view, window, cx)
     });
+    let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
     cx.update(|window, _| window.activate_window());
-    cx.run_until_parked();
     (folder, workspace.unwrap(), cx)
 }
 
@@ -183,6 +199,144 @@ fn undo_after_an_outside_rename_names_the_changed_entry(cx: &mut TestAppContext)
     assert_contents(folder.path(), &[("moved", "b"), ("new-1", "a")]);
     assert!(painted(cx, "new-2"));
     assert!(painted(cx, "Undo batch rename"));
+}
+
+#[gpui_kit::test]
+fn undo_ignores_a_deleted_unchanged_selection(cx: &mut TestAppContext) {
+    let (folder, _, cx) = open(cx, &["a1.txt", "a2.txt", "b.txt"]);
+    keys(cx, "down shift-down shift-down f2 tab tab");
+    type_text(cx, "a");
+    keys(cx, "tab");
+    type_text(cx, "z");
+    assert!(painted(cx, "2 of 3 names will change"));
+    keys(cx, "enter");
+    fs::remove_file(folder.path().join("b.txt")).unwrap();
+    keys(cx, "ctrl-z");
+    assert_contents(folder.path(), &[("a1.txt", "a1.txt"), ("a2.txt", "a2.txt")]);
+}
+
+#[gpui_kit::test]
+fn replacing_a_listed_entry_on_open_blocks_apply(cx: &mut TestAppContext) {
+    let (folder, workspace, cx) = open(cx, &["a.txt", "b.txt"]);
+    keys(cx, "down shift-down");
+    cx.update(|window, cx| {
+        window.dispatch_keystroke(Keystroke::parse("f2").unwrap(), cx);
+        fs::rename(folder.path().join("a.txt"), folder.path().join("aside")).unwrap();
+        fs::write(folder.path().join("a.txt"), "replacement").unwrap();
+    });
+    type_text(cx, "new-{n}");
+    keys(cx, "enter");
+    assert_contents(
+        folder.path(),
+        &[
+            ("a.txt", "replacement"),
+            ("aside", "a.txt"),
+            ("b.txt", "b.txt"),
+        ],
+    );
+    assert!(painted(cx, "Entry changed since it was listed"));
+    assert!(cx.update(|_, cx| workspace.read(cx).overlay_open()));
+}
+
+#[gpui_kit::test]
+fn applying_waits_for_the_panes_metadata_pass(cx: &mut TestAppContext) {
+    let (folder, workspace, cx) = open_before_listing(cx, &["a.txt", "b.txt"]);
+    let pane = cx.update(|_, cx| workspace.read(cx).active_pane(cx));
+    while cx.update(|_, cx| pane.read(cx).entries().is_empty()) {
+        assert!(cx.executor().tick(), "the first listing pass should finish");
+    }
+    cx.update(|window, cx| {
+        assert!(
+            pane.read(cx)
+                .entries()
+                .iter()
+                .all(|entry| entry.identity.is_none())
+        );
+        pane.update(cx, |pane, cx| pane.select_all(cx));
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_batch_rename(
+                Rule {
+                    template: "new-{n}".into(),
+                    ..Rule::default()
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    assert!(painted(cx, "Waiting for file details"));
+    cx.update(|window, cx| window.dispatch_keystroke(Keystroke::parse("enter").unwrap(), cx));
+    assert_contents(folder.path(), &[("a.txt", "a.txt"), ("b.txt", "b.txt")]);
+    cx.run_until_parked();
+    assert!(painted(cx, "2 of 2 names will change"));
+    keys(cx, "enter");
+    assert_contents(
+        folder.path(),
+        &[("new-1.txt", "a.txt"), ("new-2.txt", "b.txt")],
+    );
+}
+
+fn retry_initial_capture(cx: &mut TestAppContext, manual: bool) {
+    let (folder, workspace, cx) = open(cx, &["a", "b"]);
+    let holding = tempfile::tempdir().unwrap();
+    let moved = holding.path().join("moved");
+    keys(cx, "down shift-down");
+    cx.update(|window, cx| {
+        window.dispatch_keystroke(Keystroke::parse("f2").unwrap(), cx);
+        fs::rename(folder.path(), &moved).unwrap();
+    });
+    type_text(cx, "new-{n}");
+    assert!(painted(cx, "Cannot read folder"));
+    fs::rename(&moved, folder.path()).unwrap();
+
+    keys(cx, "enter");
+    assert_contents(folder.path(), &[("a", "a"), ("b", "b")]);
+    if manual {
+        keys(cx, "shift-tab shift-tab enter");
+    } else {
+        cx.update(|_, cx| {
+            let pane = workspace.read(cx).active_pane(cx);
+            pane.update(cx, |pane, cx| pane.refresh(cx));
+        });
+        cx.run_until_parked();
+    }
+    assert!(painted(cx, "2 of 2 names will change"));
+    if manual {
+        keys(cx, "tab tab tab");
+    }
+    keys(cx, "enter");
+    assert_contents(folder.path(), &[("new-1", "a"), ("new-2", "b")]);
+}
+
+#[gpui_kit::test]
+fn recheck_retries_a_failed_initial_capture(cx: &mut TestAppContext) {
+    retry_initial_capture(cx, true);
+}
+
+#[gpui_kit::test]
+fn pane_reload_retries_a_failed_initial_capture(cx: &mut TestAppContext) {
+    retry_initial_capture(cx, false);
+}
+
+#[gpui_kit::test]
+fn tab_and_shift_tab_keep_cancel_focused_during_apply(cx: &mut TestAppContext) {
+    let (_folder, _workspace, cx) = open(cx, &["a", "b"]);
+    keys(cx, "down shift-down f2");
+    type_text(cx, "new-{n}");
+    assert!(painted(cx, "2 of 2 names will change"));
+    let template = cx.update(|window, cx| window.focused(cx).unwrap());
+    cx.update(|window, cx| {
+        window.dispatch_keystroke(Keystroke::parse("enter").unwrap(), cx);
+    });
+    let cancel = cx.update(|window, cx| window.focused(cx).unwrap());
+    assert_ne!(cancel, template);
+    for key in ["tab", "shift-tab"] {
+        cx.update(|window, cx| {
+            window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
+            assert!(cancel.is_focused(window), "{key} moved focus off Cancel");
+        });
+    }
+    cx.run_until_parked();
 }
 
 #[gpui_kit::test]

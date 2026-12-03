@@ -1,6 +1,7 @@
 //! Pure batch rename preview and dependency ordering.
 
 use crate::Entry;
+pub use crate::entry::EntryIdentity;
 use regex::{NoExpand, Regex, RegexBuilder};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -331,10 +332,12 @@ impl Plan {
             .count()
     }
 
+    /// Builds the undo plan from the entries that will move.
     pub fn inverse(&self) -> Self {
         Self(
             self.0
                 .iter()
+                .filter(|rename| rename.old != rename.new)
                 .map(|rename| Rename {
                     old: rename.new.clone(),
                     new: rename.old.clone(),

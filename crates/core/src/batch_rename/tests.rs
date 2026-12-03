@@ -66,11 +66,11 @@ fn dependencies_use_one_temporary_sibling_only_for_cycles() {
 }
 
 #[test]
-fn inverse_preserves_dependencies_and_unchanged_sources() {
+fn inverse_preserves_dependencies_and_omits_unchanged_sources() {
     let original = plan(&[("a", "b"), ("b", "c"), ("d", "d")]);
     let inverse = original.inverse();
     assert_eq!(inverse.changed_count(), 2);
-    assert_eq!(inverse.inverse().renames(), original.renames());
+    assert_eq!(inverse.inverse().renames(), &original.renames()[..2]);
     check_order(&inverse, &[("b", "a"), ("c", "b")]);
 }
 

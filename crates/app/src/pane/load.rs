@@ -238,11 +238,8 @@ impl Pane {
             };
             let enriched = cx
                 .background_spawn(async move {
-                    let metadata = source.read_metadata(&entries, &cancel)?;
                     let mut entries = entries.to_vec();
-                    for (entry, metadata) in entries.iter_mut().zip(metadata) {
-                        entry.metadata = metadata;
-                    }
+                    source.populate_metadata(&mut entries, &cancel)?;
                     let projected = view
                         .orders_by_metadata()
                         .then(|| Projection::new(view, &entries));
