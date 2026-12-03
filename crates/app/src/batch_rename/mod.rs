@@ -129,19 +129,23 @@ impl Workspace {
         if sources.len() < 2 {
             return;
         }
-        let Some(expected) = sources
-            .iter()
-            .map(|entry| Some((entry.raw_name.clone(), entry.identity?)))
-            .collect::<Option<_>>()
-        else {
-            self.active_panel().update(cx, |panel, cx| {
-                panel.show_action_error(
-                    "Batch rename: file details are still loading. Try again in a moment.".into(),
-                    cx,
-                );
-            });
+        if let Some(missing) = sources.iter().find(|entry| entry.identity.is_none()) {
+            let message = if active.is_loading() {
+                "Batch rename: file details are still loading. Try again in a moment.".into()
+            } else {
+                format!(
+                    "Batch rename: couldn't read details for {}. Refresh (F5) and try again.",
+                    missing.raw_name.display()
+                )
+            };
+            self.active_panel()
+                .update(cx, |panel, cx| panel.show_action_error(message, cx));
             return;
-        };
+        }
+        let expected = sources
+            .iter()
+            .filter_map(|entry| Some((entry.raw_name.clone(), entry.identity?)))
+            .collect();
         let dir = active.dir().to_owned();
         let view =
             cx.new(|cx| Dialog::new(dir.clone(), sources, expected, rule, &pane, window, cx));

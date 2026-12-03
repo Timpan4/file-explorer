@@ -224,6 +224,11 @@ impl Pane {
         &self.load
     }
 
+    /// A listing or its metadata pass is still running.
+    pub fn is_loading(&self) -> bool {
+        self.in_flight
+    }
+
     pub fn show_hidden(&self) -> bool {
         self.view.show_hidden
     }

@@ -237,6 +237,31 @@ fn replacing_a_listed_entry_on_open_blocks_apply(cx: &mut TestAppContext) {
     assert!(cx.update(|_, cx| workspace.read(cx).overlay_open()));
 }
 
+// Selection is by name until the dialog opens, as everywhere in the pane: a
+// refresh carries it to whatever now holds the name. The dialog binds the
+// identities it is opened with (ADR 0007).
+#[gpui_kit::test]
+fn selection_follows_a_name_across_refresh_until_the_dialog_opens(cx: &mut TestAppContext) {
+    let (folder, workspace, cx) = open(cx, &["a.txt", "b.txt"]);
+    keys(cx, "down shift-down");
+    fs::rename(folder.path().join("a.txt"), folder.path().join("aside")).unwrap();
+    fs::write(folder.path().join("a.txt"), "replacement").unwrap();
+    keys(cx, "f5");
+    assert_eq!(selected(&workspace, cx), ["a.txt", "b.txt"]);
+    keys(cx, "f2");
+    type_text(cx, "new-{n}");
+    assert!(painted(cx, "2 of 2 names will change"));
+    keys(cx, "enter");
+    assert_contents(
+        folder.path(),
+        &[
+            ("aside", "a.txt"),
+            ("new-1.txt", "replacement"),
+            ("new-2.txt", "b.txt"),
+        ],
+    );
+}
+
 fn select_before_metadata(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
     let pane = cx.update(|_, cx| workspace.read(cx).active_pane(cx));
     while cx.update(|_, cx| pane.read(cx).entries().is_empty()) {
@@ -268,6 +293,18 @@ fn f2_refuses_batch_rename_while_metadata_is_pending(cx: &mut TestAppContext) {
     cx.update(|window, cx| window.dispatch_keystroke(Keystroke::parse("f2").unwrap(), cx));
     assert!(!cx.update(|_, cx| workspace.read(cx).overlay_open()));
     assert!(painted(cx, "file details are still loading"));
+}
+
+#[gpui_kit::test]
+fn f2_names_an_entry_whose_details_could_not_be_read(cx: &mut TestAppContext) {
+    let (folder, workspace, cx) = open_before_listing(cx, &["a.txt", "b.txt"]);
+    select_before_metadata(&workspace, cx);
+    fs::remove_file(folder.path().join("a.txt")).unwrap();
+    cx.run_until_parked();
+    keys(cx, "f2");
+    assert!(!cx.update(|_, cx| workspace.read(cx).overlay_open()));
+    assert!(painted(cx, "couldn't read details for"));
+    assert!(painted(cx, "Refresh (F5) and try again"));
 }
 
 #[gpui_kit::test]
