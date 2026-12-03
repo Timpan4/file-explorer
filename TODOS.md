@@ -28,9 +28,20 @@ Design: [ADR 0003](docs/decisions/0003-queued-file-operations.md). Core, fs, app
 - [ ] Batch rename undo covers only the last batch and lasts until exit ([ADR 0007](docs/decisions/0007-batch-rename.md)).
 - [ ] Unchecked checkboxes are faint on the dark theme (the GPUI Kit default).
 - [ ] A tab restored inside an archive whose inner folder no longer exists opens on a load error. Fall back to the deepest folder that still exists inside the archive (`crates/app/src/persistence.rs`).
-- [ ] Archive indexes cap the entry count but not the decoded bytes read while indexing compressed TARs. Add a decoded-byte budget.
 - [ ] Archive tests do not assert that a cache hit skips the reader. Add a reader dispatch counter.
 - [ ] In the context menu, Right Arrow pressed in the same frame as the Down that scrolled Open With into view sees the old layout and moves the search caret instead of opening the submenu.
+- [ ] With live refresh off, a pane that enters a folder while a batch rename undo runs can keep the pre-undo listing until F5. Refresh every pane showing the folder when the undo completes.
+- [ ] The Wayland adapter reports an offer as made once it is queued, not once it is published. Resolve outstanding offers when the client thread exits, so a startup failure falls back cleanly.
+- [ ] Folder sizes don't update when a file deep inside a subfolder changes, because the live watcher is not recursive. F5 recomputes them.
+- [ ] Pasting or dropping an archive member path from another app fails in the transfer worker instead of showing the read-only error. Check archive ancestry at the transfer boundary, and let a drop target bind to the listing that produced it.
+- [ ] Batch rename treats names byte for byte, so on a case-insensitive (casefold) folder a case-only rename previews as valid and then fails without replacing anything. Detect name equivalence and use a temporary hop.
+- [ ] A refresh carries the old folder size to a different folder that replaced it under the same name, until the walk reaches it.
+- [ ] Archive indexing has no policy for conflicting records, such as a path listed as both a file and a folder.
+- [ ] The non-Unix folder-size walk follows a replaced link and counts hard links twice. Fix it before the Windows port enables folder sizes.
+- [ ] Archive errors flatten the parser or IO error into text. Keep the source error for `Error::source`.
+- [ ] Context menu search leaves workspace bindings such as F5 and Ctrl+Shift+P active underneath.
+- [ ] A column drag whose panel narrows mid-drag can commit a width that hides the dragged column.
+- [ ] The screenshot example selects batch-rename rows before a background filter projection lands (folders of 500 or more entries).
 
 ## Desktop actions
 
