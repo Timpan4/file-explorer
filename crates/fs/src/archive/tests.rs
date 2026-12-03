@@ -378,7 +378,7 @@ fn oversized_tar_extension_bodies_are_rejected() {
         };
         assert_eq!(
             reason,
-            format!("TAR extension body limit of {limit} bytes exceeded")
+            format!("TAR header record limit of {limit} bytes exceeded")
         );
     }
 }

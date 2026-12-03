@@ -203,14 +203,15 @@ fn decoded<R: Read>(inner: R, cancel: &CancelFlag, limit: u64) -> DecodedReader<
 }
 
 const BLOCK: u64 = 512;
-// GNU long names and links and PAX records are buffered whole by the parser.
-// Real ones are a few kilobytes.
+// The parser holds header records in memory: GNU long names and links, PAX
+// records, and GNU sparse maps. Real ones are a few kilobytes. A sparse map
+// past this limit (tens of thousands of regions in one file) is refused too.
 const RECORD_LIMIT: u64 = 1024 * 1024;
 
 /// Feeds the tar parser through `entries_with_seek`, which skips every member
 /// body with a forward seek before it reads the next header. Every read
-/// between two seeks is therefore a header or an extension record that the
-/// parser buffers, and a bound on those reads bounds its memory.
+/// between two seeks is therefore a header record that the parser holds, and
+/// a bound on those reads bounds its memory.
 struct TarStream<'a, R> {
     inner: R,
     cancel: &'a CancelFlag,
@@ -256,7 +257,7 @@ impl<R: Read> Read for TarStream<'_, R> {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "TAR extension body limit of {} bytes exceeded",
+                    "TAR header record limit of {} bytes exceeded",
                     self.record_limit
                 ),
             ));
