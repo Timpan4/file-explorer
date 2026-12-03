@@ -16,7 +16,7 @@ const ROW_HEIGHT: f32 = 26.0;
 
 impl Dialog {
     fn summary(&self) -> (String, bool) {
-        if let Some(error) = &self.error {
+        if let Some(error) = self.recheck_error.as_ref().or(self.error.as_ref()) {
             (error.clone(), true)
         } else if self.running {
             ("Renaming…".into(), false)

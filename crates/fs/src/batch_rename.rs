@@ -279,20 +279,32 @@ fn identity_at(
     flags: rustix::fs::AtFlags,
     metadata: impl FnOnce() -> io::Result<Metadata>,
 ) -> io::Result<Identity> {
-    use rustix::fs::{StatxFlags, makedev, statx};
+    use rustix::fs::{StatxFlags, statx};
     use rustix::io::Errno;
 
-    match statx(dir, name, flags, StatxFlags::INO | StatxFlags::BTIME) {
-        Ok(stat) => Ok(Identity {
-            dev: makedev(stat.stx_dev_major, stat.stx_dev_minor),
-            ino: stat.stx_ino,
-            birth: StatxFlags::from_bits_retain(stat.stx_mask)
-                .contains(StatxFlags::BTIME)
-                .then_some((stat.stx_btime.tv_sec, stat.stx_btime.tv_nsec)),
-        }),
-        Err(Errno::NOSYS | Errno::OPNOTSUPP) => metadata().map(|metadata| identity(&metadata)),
-        Err(error) => Err(error.into()),
+    let statx_identity = match statx(dir, name, flags, StatxFlags::INO | StatxFlags::BTIME) {
+        Ok(stat) => identity_from_statx(stat),
+        Err(Errno::NOSYS | Errno::OPNOTSUPP) => None,
+        Err(error) => return Err(error.into()),
+    };
+    statx_identity.map_or_else(|| metadata().map(|metadata| identity(&metadata)), Ok)
+}
+
+#[cfg(target_os = "linux")]
+fn identity_from_statx(stat: rustix::fs::Statx) -> Option<Identity> {
+    use rustix::fs::{StatxFlags, makedev};
+
+    let mask = StatxFlags::from_bits_retain(stat.stx_mask);
+    if !mask.contains(StatxFlags::INO) {
+        return None;
     }
+    Some(Identity {
+        dev: makedev(stat.stx_dev_major, stat.stx_dev_minor),
+        ino: stat.stx_ino,
+        birth: mask
+            .contains(StatxFlags::BTIME)
+            .then_some((stat.stx_btime.tv_sec, stat.stx_btime.tv_nsec)),
+    })
 }
 
 #[cfg(test)]
@@ -342,10 +354,11 @@ impl<'a> Move<'a> {
         rename_noreplace(&from, &to).map_err(|error| error.to_string())?;
         #[cfg(test)]
         on_rename(RenamePhase::After, &from, &to);
+        let unverified = "Move completed. Destination verification failed, so this move was left in place without rollback";
         match folder.entry_identity(self.to) {
             Ok(actual) if actual == self.identity => Ok(()),
-            Ok(_) => Err("entry changed during rename".into()),
-            Err(error) => Err(format!("entry changed during rename: {error}")),
+            Ok(_) => Err(unverified.into()),
+            Err(error) => Err(format!("{unverified}: {error}")),
         }
     }
 }

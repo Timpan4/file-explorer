@@ -1,6 +1,9 @@
 //! Drive the batch rename dialog and list through the real Workspace keymap.
 
-use file_explorer::{Workspace, pane::LoadState};
+use file_explorer::{
+    Workspace,
+    pane::{LoadState, Pane},
+};
 use gpui_kit::base::{Root, test_support::texts};
 use gpui_kit::{AppContext as _, Entity, KeyUpEvent, Keystroke, TestAppContext, VisualTestContext};
 use std::fs;
@@ -225,24 +228,109 @@ fn a_deleted_sibling_clears_the_conflict_after_recheck_and_pane_reload(cx: &mut 
 }
 
 #[gpui_kit::test]
-fn undo_reload_keeps_a_selection_made_after_the_reload_started(cx: &mut TestAppContext) {
-    let (folder, workspace, cx) = open(cx, &["a", "b", "z-keep"]);
+fn a_failed_recheck_blocks_apply_until_validation_succeeds(cx: &mut TestAppContext) {
+    let (folder, workspace, cx) = open(cx, &["a", "b"]);
     keys(cx, "down shift-down f2");
     type_text(cx, "new-{n}");
-    keys(cx, "enter");
-    assert_eq!(selected(&workspace, cx), ["new-1", "new-2"]);
+    keys(cx, "shift-tab shift-tab shift-tab enter");
+    assert!(painted(cx, "2 of 2 names will change"));
+    keys(cx, "tab tab tab");
 
+    let holding = tempfile::tempdir().unwrap();
+    let moved = holding.path().join("moved");
+    fs::rename(folder.path(), &moved).unwrap();
+    keys(cx, "shift-tab shift-tab shift-tab enter");
+    assert!(painted(cx, "Cannot read folder"));
+
+    fs::rename(&moved, folder.path()).unwrap();
+    keys(cx, "tab tab enter");
+    assert!(cx.update(|_, cx| workspace.read(cx).overlay_open()));
+    assert_contents(folder.path(), &[("a", "a"), ("b", "b")]);
+
+    keys(cx, "ctrl-a");
+    type_text(cx, "later-{n}");
+    assert!(painted(cx, "Cannot read folder"));
+    keys(cx, "enter");
+    assert_contents(folder.path(), &[("a", "a"), ("b", "b")]);
+    keys(cx, "shift-tab shift-tab enter");
+    assert!(painted(cx, "2 of 2 names will change"));
+    keys(cx, "tab tab enter");
+    assert_contents(folder.path(), &[("later-1", "a"), ("later-2", "b")]);
+}
+
+fn start_undo_reload(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<Pane> {
     let pane = cx.update(|_, cx| workspace.read(cx).active_pane(cx));
     cx.update(|window, cx| window.dispatch_keystroke(Keystroke::parse("ctrl-z").unwrap(), cx));
     while !cx.update(|_, cx| matches!(pane.read(cx).load_state(), LoadState::Loading { .. })) {
         assert!(cx.executor().tick(), "undo should start a pane reload");
     }
+    pane
+}
+
+fn rename_first_two(cx: &mut VisualTestContext) {
+    keys(cx, "down shift-down f2");
+    type_text(cx, "new-{n}");
+    keys(cx, "enter");
+}
+
+#[gpui_kit::test]
+fn undo_reload_keeps_a_selection_made_after_the_reload_started(cx: &mut TestAppContext) {
+    let (folder, workspace, cx) = open(cx, &["a", "b", "z-keep"]);
+    rename_first_two(cx);
+    assert_eq!(selected(&workspace, cx), ["new-1", "new-2"]);
+
+    start_undo_reload(&workspace, cx);
     assert_contents(
         folder.path(),
         &[("a", "a"), ("b", "b"), ("z-keep", "z-keep")],
     );
     keys(cx, "end");
     assert_eq!(selected(&workspace, cx), ["z-keep"]);
+}
+
+#[gpui_kit::test]
+fn undo_reload_preserves_an_immediate_same_folder_reveal(cx: &mut TestAppContext) {
+    let (folder, workspace, cx) = open(cx, &["a", "b", "z-keep"]);
+    rename_first_two(cx);
+    assert_eq!(selected(&workspace, cx), ["new-1", "new-2"]);
+
+    let pane = start_undo_reload(&workspace, cx);
+    cx.update(|_, cx| {
+        pane.update(cx, |pane, cx| {
+            assert!(pane.entries().iter().any(|entry| entry.name == "z-keep"));
+            pane.reveal_path(folder.path().join("z-keep"), cx);
+        });
+    });
+    assert_eq!(selected(&workspace, cx), ["z-keep"]);
+    cx.run_until_parked();
+    assert_eq!(selected(&workspace, cx), ["z-keep"]);
+    assert_contents(
+        folder.path(),
+        &[("a", "a"), ("b", "b"), ("z-keep", "z-keep")],
+    );
+}
+
+#[gpui_kit::test]
+fn undo_reload_maps_the_selection_after_a_no_op_row_click(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, MouseDownEvent};
+
+    let (folder, workspace, cx) = open(cx, &["a", "b"]);
+    rename_first_two(cx);
+    keys(cx, "home");
+    assert_eq!(selected(&workspace, cx), ["new-1"]);
+    let position = cx.debug_bounds("file-row-new-1").unwrap().center();
+
+    start_undo_reload(&workspace, cx);
+    cx.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position,
+        modifiers: Modifiers::none(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    cx.run_until_parked();
+    assert_eq!(selected(&workspace, cx), ["a"]);
+    assert_contents(folder.path(), &[("a", "a"), ("b", "b")]);
 }
 
 #[gpui_kit::test]
