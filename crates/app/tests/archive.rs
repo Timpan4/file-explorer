@@ -316,6 +316,7 @@ fn folder_sizes_leave_archive_folders_blank_instead_of_pending(cx: &mut TestAppC
     let (workspace, cx) = open(cx, dir.path());
     keys(cx, "down enter ctrl-shift-s");
     assert_eq!(paths(&workspace, cx).0, dir.path().join(Format::Zip.name()));
+    workspace.read_with(cx, |workspace, _| assert!(workspace.show_folder_sizes()));
     assert!(cx.debug_bounds("size-cell-docs=").is_some());
     assert!(cx.debug_bounds("size-cell-docs=…").is_none());
 }
