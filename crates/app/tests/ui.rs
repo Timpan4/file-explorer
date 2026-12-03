@@ -205,4 +205,7 @@ fn a_reopened_address_bar_ignores_the_check_of_an_abandoned_edit(cx: &mut TestAp
     cx.run_until_parked();
 
     assert_eq!(current_dir(cx, &workspace), root.path());
+    act(cx, &["enter"], None);
+    cx.run_until_parked();
+    assert_eq!(current_dir(cx, &workspace), target);
 }

@@ -447,8 +447,8 @@ impl Search {
         } else {
             (IconName::File, quiet)
         };
-        let id = ElementId::from(Arc::<Path>::from(candidate.raw_path.as_path()));
-        overlay::row(id, highlighted, cx)
+        let path = Arc::<Path>::from(candidate.raw_path.as_path());
+        overlay::row(ElementId::from(path.clone()), highlighted, cx)
             .child(Icon::new(icon).small().flex_none().text_color(icon_color))
             .child(
                 div()
@@ -467,8 +467,8 @@ impl Search {
                     .child(candidate.parent_rel.clone()),
             )
             .on_click({
-                let (path, is_dir) = (candidate.raw_path.clone(), candidate.is_dir);
-                cx.listener(move |this, _, _, cx| this.click_hit(path.clone(), is_dir, cx))
+                let is_dir = candidate.is_dir;
+                cx.listener(move |this, _, _, cx| this.click_hit(path.to_path_buf(), is_dir, cx))
             })
             .into_any_element()
     }

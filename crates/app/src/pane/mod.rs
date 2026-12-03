@@ -410,7 +410,8 @@ impl Pane {
     /// The second press of a double click on the row rendered for `path`. Opens it
     /// only when the first press left the cursor on that same entry, so a listing
     /// that changed between the presses cannot open a different one. Otherwise the
-    /// press selects like a single click, since its mouse-down did not.
+    /// press selects like a single click, since its mouse-down did not. A row drawn
+    /// for an entry no longer at `position` does nothing.
     pub fn open_double_clicked(
         &mut self,
         position: usize,
@@ -422,7 +423,10 @@ impl Pane {
         let Some(&entry) = self.rows.get(position) else {
             return;
         };
-        if self.selection.cursor() == Some(entry) && self.entry_path(entry) == path {
+        if self.entry_path(entry) != path {
+            return;
+        }
+        if self.selection.cursor() == Some(entry) {
             self.open_row(position, cx);
         } else {
             self.click_row(position, control, shift, cx);

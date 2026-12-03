@@ -621,3 +621,28 @@ fn a_double_click_opens_only_the_entry_both_presses_hit(cx: &mut TestAppContext)
     second_press(cx, alpha);
     assert_eq!(active_dir(&workspace, cx), dir.path().join("alpha"));
 }
+
+#[gpui_kit::test]
+fn a_second_press_on_a_row_drawn_for_another_entry_does_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["alpha", "gamma"] {
+        std::fs::create_dir(dir.path().join(name)).unwrap();
+    }
+    let (workspace, cx) = open(cx, dir.path());
+    let gamma = dir.path().join("gamma");
+    let at = row(cx, "file-row-gamma");
+    cx.simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+
+    // A handler still drawn for gamma at alpha's position.
+    cx.update(|_, cx| {
+        let pane = workspace.read(cx).active_pane(cx);
+        pane.update(cx, |pane, cx| {
+            pane.open_double_clicked(0, &gamma, true, false, cx)
+        });
+    });
+    cx.run_until_parked();
+
+    assert_eq!(active_dir(&workspace, cx), dir.path());
+    assert_eq!(selected(&workspace, cx), [gamma]);
+}
