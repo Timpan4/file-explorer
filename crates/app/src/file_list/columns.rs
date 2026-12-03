@@ -130,9 +130,15 @@ impl HeaderResize {
                     press.press.set(None);
                     press.set_width(column, column.default_width().into(), cx);
                 } else {
-                    press.press.set(Some(Press {
+                    let widths = *press.widths.read(cx);
+                    // Fixed at mouse-down, so a column reappearing mid-drag cannot
+                    // make the starting width unreachable.
+                    let limit = Columns::fit(press.list_width, widths)
+                        .max_drag_width(press.list_width, column);
+                    press.press.set(limit.map(|limit| Press {
                         x: event.position.x,
-                        width: press.widths.read(cx).width(column),
+                        width: widths.width(column),
+                        limit,
                     }));
                 }
             })
@@ -152,13 +158,9 @@ impl HeaderResize {
         let Some(press) = self.press.get() else {
             return;
         };
-        let columns = Columns::fit(self.list_width, *self.widths.read(cx));
-        let Some(limit) = columns.max_drag_width(self.list_width, column) else {
-            return;
-        };
         // Name absorbs the change, so the fixed column's right edge stays put.
         let width = f32::from(press.width) + f32::from(press.x - x);
-        self.set_width(column, (width.round() as i64).min(limit), cx);
+        self.set_width(column, (width.round() as i64).min(press.limit), cx);
     }
 
     fn set_width(&self, column: DetailColumn, width: i64, cx: &mut App) {
@@ -180,6 +182,7 @@ pub(crate) fn update_widths(current: &Entity<ColumnWidths>, widths: ColumnWidths
 struct Press {
     x: Pixels,
     width: u16,
+    limit: i64,
 }
 
 struct ResizeDrag {

@@ -122,6 +122,25 @@ fn widening_type_at_the_fit_threshold_keeps_its_handle_visible(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+fn dragging_back_restores_the_start_width_after_a_hidden_column_reappears(cx: &mut TestAppContext) {
+    let (_dir, _, window) = open(cx);
+    resize(window, 960.0);
+    let initial_name_width = bounds(window, "col-name").size.width;
+    let chrome_and_columns = 960.0 - f32::from(initial_name_width);
+    // Seven pixels short of keeping Type, so Type starts hidden.
+    resize(window, chrome_and_columns + 233.0);
+    assert!(window.debug_bounds("col-type").is_none());
+    let size_width = bounds(window, "col-size").size.width;
+
+    let start = start_drag(window, "resize-col-size");
+    drag_to(window, start, 20.0);
+    assert!(window.debug_bounds("col-type").is_some());
+    let end = drag_to(window, start, 0.0);
+    window.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    assert_eq!(bounds(window, "col-size").size.width, size_width);
+}
+
+#[gpui_kit::test]
 fn wider_modified_column_still_drops_type_then_size_then_modified(cx: &mut TestAppContext) {
     let (_dir, _, window) = open(cx);
     let start = start_drag(window, "resize-col-modified");
