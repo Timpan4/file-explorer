@@ -92,7 +92,7 @@ impl EventEmitter<Finished> for FileOpsQueue {}
 impl FileOpsQueue {
     pub(crate) fn new(clipboard: Entity<FileClipboard>, cx: &mut Context<Self>) -> Self {
         Self {
-            native: NativePaste::attach(&clipboard, cx),
+            native: NativePaste::attach(cx),
             clipboard,
             pending: VecDeque::new(),
             active: None,

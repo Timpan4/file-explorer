@@ -40,7 +40,7 @@ Use option C, the in-process data-control client. It has the least code, adds no
 - One dedicated thread owns one Wayland connection, its event queue, and the data-control device for the default seat. It takes commands over a channel, woken through a pipe or eventfd polled alongside the Wayland socket, so it never blocks on anything but `poll`.
 - Offers are created and set on that one connection, in command order, so the compositor sees them in the order the user copied.
 - The thread tracks the current selection from `selection` and `data_offer` events, so it always knows the offered MIME types without a round trip.
-- A paste read asks the current offer to write into a pipe, flushes, closes the write end, and reads the other end with a deadline on a worker thread. A source that never writes costs one timed-out read, never a stuck thread.
+- A paste read asks the current offer to write into a pipe, flushes, closes the write end, and reads the other end on a worker thread. One deadline covers both the reply from the Wayland thread and the pipe read. The Wayland thread skips abandoned read requests.
 - A `cancelled` event on the app's own source means another client took the selection.
 
 ### Formats
@@ -57,14 +57,16 @@ Use option C, the in-process data-control client. It has the least code, adds no
 
 - The in-app clipboard from ADR 0003 stays the source of truth while this app owns the selection.
 - Each Copy or Cut takes the selection with a new source tagged with the clipboard generation. When another client takes the selection, that source is cancelled and the client thread reports the generation. If it is still current, the in-app clipboard is cleared. A paste after the user copied in another app therefore never moves the old paths.
-- When a paste of a cut finishes, the paths that moved leave the in-app clipboard. The client updates the payload of the matching Wayland source in place and keeps its generation. Later `send` requests get only the remaining paths. A spent cut closes the request's file descriptor without writing. Updating the payload leaves the compositor's selection untouched, so it cannot overwrite another client's selection. The offered MIME types are fixed when the source is created. A write already in flight finishes with the old payload.
+- The UI and Wayland thread share a payload slot for each source generation. When the UI accepts an in-app cut paste, it empties the slot synchronously before dispatching the move. Each `send` takes a snapshot from the slot and closes its file descriptor without writing if the slot is empty. A write already in flight finishes with its snapshot.
+- When the move finishes, the paths that moved leave the in-app clipboard. The UI restores only the remaining paths to the matching slot. A spent cut leaves the slot empty. The generation, offered MIME types, and compositor selection stay the same throughout.
 - Paste checks the in-app clipboard first, while this app owns the selection. Otherwise it reads the native selection on a background thread: `x-special/gnome-copied-files` first, then `text/uri-list`. `cut` in the GNOME format, or a URI list offered together with `application/x-kde-cutselection` whose payload is `1`, becomes a queued move. Anything else becomes a queued copy. All conflict, staging, and Trash rules from ADR 0003 apply unchanged.
 - A read gives up after a short timeout. Follow-up MIME reads are tied to the selection that supplied the initial payload. Reads and writes to other clients run on dedicated threads, never on the shared background executor, and the number of writes served at once is bounded. A request over the bound is closed at once.
-- Each Paste of foreign files either queues its transfer or reports why it could not. Reads can run concurrently, and their results are dispatched in request order. A finished read waits for earlier requests to finish or fail.
+- Paste requests dispatch transfers in request order. Foreign reads can run concurrently. A finished foreign read or a ready in-app transfer waits for earlier paste requests to dispatch or report a failure. The file-operation queue shows read failures and skipped-entry warnings if the initiating tab has closed.
 
 ### Routing and isolation
 
 - The adapter is a GPUI global, the same pattern as `DesktopLauncher` (ADR 0004) and `Locations` (ADR 0005). Only `crates/app/src/main.rs` installs the Wayland adapter.
+- The binary opens one Workspace. Tabs and split panels share its queue and clipboard. That queue receives selection loss for the generations it offers.
 - With no global installed, Copy, Cut, and Paste use the in-app clipboard only. Tests and the headless screenshot example therefore never touch the live session clipboard. Tests that exercise the native path install a recording fake.
 - The Wayland adapter is compiled only on Linux. If data-control is missing (GNOME Mutter, X11, or a compositor that hides it), the adapter reports itself unavailable once, logs it, and the app falls back to the in-app clipboard with no error on every copy.
 

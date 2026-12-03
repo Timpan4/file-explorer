@@ -46,7 +46,7 @@ pub(super) fn remaining(deadline: Instant) -> io::Result<Timespec> {
     Timespec::try_from(wait).map_err(io::Error::other)
 }
 
-fn timeout() -> io::Error {
+pub(super) fn timeout() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "clipboard transfer timed out")
 }
 

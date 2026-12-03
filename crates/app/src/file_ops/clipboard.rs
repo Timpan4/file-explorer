@@ -7,6 +7,12 @@ use std::sync::Arc;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct CutGeneration(u64);
 
+impl CutGeneration {
+    pub(super) fn get(self) -> u64 {
+        self.0
+    }
+}
+
 pub(super) struct CutUpdate {
     pub generation: u64,
     pub remaining: Option<Arc<Vec<PathBuf>>>,
