@@ -250,14 +250,20 @@ fn run(state: &mut State, wake: &OwnedFd, commands: mpsc::Receiver<Command>) -> 
             PollFd::new(wake, PollFlags::IN),
         ];
         match poll(&mut fds, timeout.as_ref()) {
+            Ok(0) if state.ready => {
+                // The compositor did not confirm ownership in time. Stop serving the
+                // old cut, which may name moved paths, and treat it as lost rather
+                // than ending the client.
+                if let Some(cut) = state.pending_cut.take() {
+                    state.current_source = None;
+                    state.ownership.report_lost(cut.update.generation);
+                }
+                continue;
+            }
             Ok(0) => {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    if state.ready {
-                        "Wayland clipboard ownership check timed out"
-                    } else {
-                        "Wayland clipboard setup timed out"
-                    },
+                    "Wayland clipboard setup timed out",
                 ));
             }
             Ok(_) => {}
