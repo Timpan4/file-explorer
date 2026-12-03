@@ -1,11 +1,9 @@
-use super::{Mime, MimeTypes, State, pipe_io};
+use super::{Mime, MimeTypes, State};
 use file_explorer_core::clipboard_formats::{
-    ClipboardMode, ClipboardPayloads, GNOME_FILES, KDE_CUT_SELECTION, URI_LIST, encode,
+    ClipboardPayloads, GNOME_FILES, KDE_CUT_SELECTION, URI_LIST,
 };
 use std::io;
 use std::os::fd::BorrowedFd;
-use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use wayland_client::globals::Global;
 use wayland_client::protocol::{wl_registry, wl_seat};
@@ -64,39 +62,26 @@ impl Device {
 
     pub(super) fn offer(
         &self,
-        mode: ClipboardMode,
-        paths: &[PathBuf],
+        payloads: &ClipboardPayloads,
         generation: u64,
         handle: &QueueHandle<State>,
     ) {
-        let data = SourceData {
-            generation,
-            payloads: Arc::new(encode(mode, paths)),
-        };
-        let payloads = data.payloads.clone();
         let mimes = payloads.mime_types();
         match self {
             Self::Ext(manager, device) => {
-                let source = manager.create_data_source(handle, data);
+                let source = manager.create_data_source(handle, generation);
                 for mime in mimes {
                     source.offer(mime.into());
                 }
                 device.set_selection(Some(&source));
             }
             Self::Wlr(manager, device) => {
-                let source = manager.create_data_source(handle, data);
+                let source = manager.create_data_source(handle, generation);
                 for mime in mimes {
                     source.offer(mime.into());
                 }
                 device.set_selection(Some(&source));
             }
-        }
-    }
-
-    pub(super) fn clear_selection(&self) {
-        match self {
-            Self::Ext(_, device) => device.set_selection(None),
-            Self::Wlr(_, device) => device.set_selection(None),
         }
     }
 }
@@ -134,11 +119,6 @@ impl Offer {
     }
 }
 
-struct SourceData {
-    generation: u64,
-    payloads: Arc<ClipboardPayloads>,
-}
-
 // Both protocols use the same event sequence and object lifetimes.
 macro_rules! data_control_dispatch {
     ($variant:ident, $device:ident::$device_ty:ident, $offer:ident::$offer_ty:ident, $source:ident::$source_ty:ident) => {
@@ -174,17 +154,13 @@ macro_rules! data_control_dispatch {
             }
         }
 
-        impl Dispatch<$source::$source_ty, SourceData> for State {
-            fn event(state: &mut Self, source: &$source::$source_ty, event: $source::Event, data: &SourceData, _: &Connection, _: &QueueHandle<Self>) {
+        impl Dispatch<$source::$source_ty, u64> for State {
+            fn event(state: &mut Self, source: &$source::$source_ty, event: $source::Event, generation: &u64, _: &Connection, _: &QueueHandle<Self>) {
                 match event {
-                    $source::Event::Send { mime_type, fd }
-                        if state.current_source == Some(data.generation) && state.pending_cut.is_none() =>
-                    {
-                        pipe_io::serve(fd, data.payloads.clone(), mime_type, &state.writers);
-                    }
+                    $source::Event::Send { mime_type, fd } => state.serve(*generation, mime_type, fd),
                     $source::Event::Cancelled => {
                         source.destroy();
-                        state.cancelled(data.generation);
+                        state.cancelled(*generation);
                     }
                     _ => {}
                 }
