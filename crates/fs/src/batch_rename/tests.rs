@@ -308,6 +308,26 @@ fn a_statx_birth_time_before_the_epoch_uses_nanoseconds() {
 }
 
 #[test]
+fn capture_keeps_birth_time_when_the_listing_has_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let name = OsStr::new("a");
+    fs::write(dir.path().join(name), "a").unwrap();
+    let actual = Folder::open(dir.path())
+        .unwrap()
+        .entry_identity(name)
+        .unwrap();
+    if actual.birth.is_none() {
+        // Birth time is optional on Linux and depends on the fixture's filesystem.
+        return;
+    }
+    let mut listed = listed_identities(dir.path());
+    listed.get_mut(name).unwrap().birth = None;
+
+    let snapshot = Snapshot::capture(dir.path(), &listed).unwrap();
+    assert_eq!(snapshot.identities[name], actual);
+}
+
+#[test]
 fn undo_refuses_a_matching_inode_with_a_different_birth_time() {
     let (dir, snapshot, plan) = setup(&[("a", "x"), ("b", "y")]);
     let mut undo = snapshot.apply(&plan, &CancelFlag::default()).unwrap();
