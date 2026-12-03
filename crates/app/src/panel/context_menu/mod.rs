@@ -296,7 +296,7 @@ impl Panel {
                 }
             }
             MenuAction::BatchRename => {
-                if position.is_some() {
+                if selection.is_some() {
                     self.focus_list(window, cx);
                     window.dispatch_action(Box::new(OpenBatchRename), cx);
                 }

@@ -107,7 +107,7 @@ impl SearchMenu {
             items.iter().position(|item| item.id() == id)
         });
         self.items = items;
-        self.reproject(self.query.trim().is_empty(), cx);
+        self.reproject(true, cx);
     }
 
     fn reproject(&mut self, keep_highlight: bool, cx: &mut Context<Self>) {
@@ -168,19 +168,26 @@ impl SearchMenu {
         cx.notify();
     }
 
-    fn open_submenu(&mut self, cx: &mut Context<Self>) {
-        let Some(index) = self.active else { return };
+    fn open_submenu(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(index) = self.active else {
+            return false;
+        };
         if !matches!(self.items[index].group, Group::SubmenuTrigger(_))
             || self.submenu_active.is_some()
+            || self.visible_active_bounds().is_none()
         {
-            return;
+            return false;
         }
-        self.submenu_active = self.rows.submenu.iter().find_map(|row| match *row {
+        let Some(first) = self.rows.submenu.iter().find_map(|row| match *row {
             Row::Item(index) if self.items[index].spec().enabled => Some(index),
             _ => None,
-        });
+        }) else {
+            return false;
+        };
+        self.submenu_active = Some(first);
         self.submenu_scroll.scroll_to_item(0);
         cx.notify();
+        true
     }
 
     fn hover(&mut self, index: usize, in_submenu: bool, cx: &mut Context<Self>) {
@@ -242,19 +249,27 @@ impl SearchMenu {
             .occlude()
     }
 
-    fn submenu_anchor(&self) -> Option<Bounds<Pixels>> {
-        self.submenu_active?;
+    fn visible_active_bounds(&self) -> Option<Bounds<Pixels>> {
         let i = self.active_position(&self.rows.main, self.active)?;
         let mut bounds = self.scroll.bounds_for_item(i)?;
-        bounds.origin.y += self.scroll.offset().y;
-        Some(bounds)
+        // GPUI clamps the new offset in prepaint, after the scroll event.
+        bounds.origin.y += self
+            .scroll
+            .offset()
+            .y
+            .clamp(-self.scroll.max_offset().y, px(0.0));
+        let viewport = self.scroll.bounds();
+        (bounds.bottom() > viewport.top() && bounds.top() < viewport.bottom()).then_some(bounds)
     }
 }
 
 impl Render for SearchMenu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let size = window.viewport_size();
-        let submenu = self.submenu_anchor().map(|target| {
+        let anchor = self
+            .submenu_active
+            .and_then(|_| self.visible_active_bounds());
+        let submenu = anchor.map(|target| {
             anchored()
                 .attach(target, Anchor::TopRight)
                 .snap_to_window_with_margin(px(MARGIN))
@@ -281,9 +296,8 @@ impl Render for SearchMenu {
                 menu.step(true, cx);
             }))
             .capture_action(cx.listener(|menu, _: &MoveRight, _, cx| {
-                if menu.query.trim().is_empty() {
+                if menu.open_submenu(cx) {
                     cx.stop_propagation();
-                    menu.open_submenu(cx);
                 }
             }))
             .capture_action(cx.listener(|menu, _: &MoveLeft, _, cx| {

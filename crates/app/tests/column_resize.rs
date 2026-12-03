@@ -103,6 +103,25 @@ fn size_handle_resizes_live_and_double_click_resets_without_sorting(cx: &mut Tes
 }
 
 #[gpui_kit::test]
+fn widening_type_at_the_fit_threshold_keeps_its_handle_visible(cx: &mut TestAppContext) {
+    let (_dir, _, window) = open(cx);
+    resize(window, 960.0);
+    let initial_name_width = bounds(window, "col-name").size.width;
+    let chrome_and_columns = 960.0 - f32::from(initial_name_width);
+    // Name's header includes 40px of padding on top of its 200px content minimum.
+    resize(window, chrome_and_columns + 243.0);
+    assert_eq!(bounds(window, "col-type").size.width, px(120.0));
+
+    let start = start_drag(window, "resize-col-type");
+    drag_to(window, start, -42.0);
+    assert_eq!(bounds(window, "col-type").size.width, px(123.0));
+    bounds(window, "resize-col-type");
+    let end = drag_to(window, start, 20.0);
+    window.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    assert_eq!(bounds(window, "col-type").size.width, px(100.0));
+}
+
+#[gpui_kit::test]
 fn wider_modified_column_still_drops_type_then_size_then_modified(cx: &mut TestAppContext) {
     let (_dir, _, window) = open(cx);
     let start = start_drag(window, "resize-col-modified");

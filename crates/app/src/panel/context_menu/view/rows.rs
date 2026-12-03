@@ -85,6 +85,14 @@ impl SearchMenu {
             .max_h(height)
             .overflow_y_scroll()
             .track_scroll(scroll)
+            .when(!in_submenu, |list| {
+                list.on_scroll(cx.listener(|menu, _, _, cx| {
+                    if menu.submenu_active.is_some() && menu.visible_active_bounds().is_none() {
+                        menu.submenu_active = None;
+                        cx.notify();
+                    }
+                }))
+            })
             .children(children)
     }
 
