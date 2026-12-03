@@ -1,4 +1,4 @@
-use super::index::Separators;
+use super::index::{Separators, safe_member_path, skip_member};
 use super::{Format, Index};
 use crate::CancelFlag;
 use file_explorer_core::{EntryKind, Metadata};
@@ -11,36 +11,72 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, UNIX_EPOCH};
 
+const READ_CHUNK: usize = 1024 * 1024;
+const ENTRY_LIMIT: usize = 1_000_000;
+// A streaming decoder must visit every TAR body to find the next header. Allow
+// multi-gigabyte backups while bounding the work one browse can do.
+const DECODED_LIMIT: u64 = 16 * 1024 * 1024 * 1024;
+
+pub(super) struct Limits {
+    pub entries: usize,
+    pub decoded_bytes: u64,
+}
+
 pub(super) fn read(
     file: File,
     path: &Path,
     format: Format,
     cancel: &CancelFlag,
 ) -> io::Result<Index> {
+    read_with_limits(
+        file,
+        path,
+        format,
+        cancel,
+        Limits {
+            entries: ENTRY_LIMIT,
+            decoded_bytes: DECODED_LIMIT,
+        },
+    )
+}
+
+pub(super) fn read_with_limits(
+    file: File,
+    path: &Path,
+    format: Format,
+    cancel: &CancelFlag,
+    limits: Limits,
+) -> io::Result<Index> {
     let file = CancelReader {
         inner: BufReader::new(file),
         cancel,
     };
     match format {
-        Format::Zip => read_zip(file, path),
-        Format::Tar => read_tar(file, path, cancel),
-        Format::Gzip => read_tar(MultiGzDecoder::new(file), path, cancel),
-        Format::Xz => read_tar(
+        Format::Zip => read_zip(file, path, limits.entries),
+        Format::Tar => read_tar(file, path, cancel, limits.entries),
+        Format::Gzip => read_compressed_tar(MultiGzDecoder::new(file), path, cancel, limits),
+        Format::Xz => read_compressed_tar(
             XzReader::new_mem_limit(file, true, 256 * 1024),
             path,
             cancel,
+            limits,
         ),
         Format::Zstd => {
             let frame = StreamingDecoder::new(BufReader::new(file)).map_err(io::Error::other)?;
-            read_tar(ZstdReader(Some(frame)), path, cancel)
+            read_compressed_tar(ZstdReader(Some(frame)), path, cancel, limits)
         }
     }
 }
 
-fn read_zip<R: Read + Seek>(file: CancelReader<'_, R>, path: &Path) -> io::Result<Index> {
+fn read_zip<R: Read + Seek>(
+    file: CancelReader<'_, R>,
+    path: &Path,
+    entry_limit: usize,
+) -> io::Result<Index> {
     let cancel = file.cancel;
     let archive = zip::ZipArchive::new(file)?;
-    let mut index = Index::new();
+    let mut index = Index::new(entry_limit);
+    index.check_entry_count(archive.len())?;
     for number in 0..archive.len() {
         cancellation_error(cancel)?;
         let member = archive.by_index_data(number)?;
@@ -56,7 +92,8 @@ fn read_zip<R: Read + Seek>(file: CancelReader<'_, R>, path: &Path) -> io::Resul
             .and_then(|date| time::PrimitiveDateTime::try_from(date).ok())
             .map(|date| date.assume_utc().into());
         // The extra Unicode name must not hide an unsafe raw name.
-        if !super::index::safe_member_path(member.name_raw(), path) {
+        if !safe_member_path(member.name_raw(), Separators::SlashOrBackslash) {
+            skip_member(member.name_raw(), path);
             continue;
         }
         let name = member.name()?;
@@ -69,21 +106,37 @@ fn read_zip<R: Read + Seek>(file: CancelReader<'_, R>, path: &Path) -> io::Resul
                 modified,
             },
             path,
-        );
+        )?;
     }
     Ok(index)
 }
 
-fn read_tar(reader: impl Read, path: &Path, cancel: &CancelFlag) -> io::Result<Index> {
-    let mut reader = CancelReader {
-        inner: reader,
+fn read_compressed_tar(
+    decoder: impl Read,
+    path: &Path,
+    cancel: &CancelFlag,
+    limits: Limits,
+) -> io::Result<Index> {
+    let reader = DecodedReader {
+        inner: decoder,
         cancel,
+        limit: limits.decoded_bytes,
+        remaining: limits.decoded_bytes,
     };
+    read_tar(reader, path, cancel, limits.entries)
+}
+
+fn read_tar(
+    mut reader: impl Read,
+    path: &Path,
+    cancel: &CancelFlag,
+    entry_limit: usize,
+) -> io::Result<Index> {
     // A tar stream needs at least one header or end-of-archive block.
     let mut first = [0; 512];
     reader.read_exact(&mut first)?;
     let mut archive = tar::Archive::new(first.as_slice().chain(reader));
-    let mut index = Index::new();
+    let mut index = Index::new(entry_limit);
     for member in archive.entries()? {
         cancellation_error(cancel)?;
         let member = member?;
@@ -108,12 +161,40 @@ fn read_tar(reader: impl Read, path: &Path, cancel: &CancelFlag) -> io::Result<I
                 modified,
             },
             path,
-        );
+        )?;
     }
     // The tar iterator stops at the terminator. Finish reading to validate the
     // compression stream's trailer, including checksums.
     io::copy(&mut archive.into_inner(), &mut io::sink())?;
     Ok(index)
+}
+
+struct DecodedReader<'a, R> {
+    inner: R,
+    cancel: &'a CancelFlag,
+    limit: u64,
+    remaining: u64,
+}
+
+impl<R: Read> Read for DecodedReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        cancellation_error(self.cancel)?;
+        // Probe one byte past the budget to allow a stream ending exactly at it.
+        let probe = self.remaining.saturating_add(1);
+        let request = buf
+            .len()
+            .min(READ_CHUNK)
+            .min(usize::try_from(probe).unwrap_or(usize::MAX));
+        let count = self.inner.read(&mut buf[..request])?;
+        if count as u64 > self.remaining {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("decoded byte limit of {} bytes exceeded", self.limit),
+            ));
+        }
+        self.remaining -= count as u64;
+        Ok(count)
+    }
 }
 
 struct ZstdReader<R: BufRead>(Option<StreamingDecoder<R, FrameDecoder>>);
@@ -174,5 +255,35 @@ fn cancellation_error(cancel: &CancelFlag) -> io::Result<()> {
         Err(io::Error::other("cancelled"))
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoded_reads_check_cancellation_between_bounded_chunks() {
+        struct FirstReadCancels<'a>(&'a CancelFlag);
+
+        impl Read for FirstReadCancels<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                assert!(buf.len() <= READ_CHUNK);
+                assert!(!self.0.swap(true, Ordering::Relaxed));
+                buf.fill(0);
+                Ok(buf.len())
+            }
+        }
+
+        let cancel = CancelFlag::default();
+        let mut reader = DecodedReader {
+            inner: FirstReadCancels(&cancel),
+            cancel: &cancel,
+            limit: DECODED_LIMIT,
+            remaining: DECODED_LIMIT,
+        };
+        let mut buf = vec![0; READ_CHUNK + 1];
+        assert_eq!(reader.read(&mut buf).unwrap(), READ_CHUNK);
+        assert_eq!(reader.read(&mut buf).unwrap_err().to_string(), "cancelled");
     }
 }

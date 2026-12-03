@@ -207,6 +207,135 @@ fn archive_suffix_does_not_make_a_real_directory_virtual() {
     assert!(source.archive_path().is_none());
 }
 
+#[cfg(unix)]
+#[test]
+fn fifo_replacing_resolved_archive_is_refused_without_blocking() {
+    use rustix::fs::{CWD, Mode, mkfifoat};
+    use std::{sync::mpsc, thread};
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("archive.tar");
+    fs::write(&path, write_tar()).unwrap();
+    let (key, format) = resolve(&path).unwrap();
+    fs::rename(&path, temp.path().join("original.tar")).unwrap();
+    mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+
+    let (send, receive) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let cache = Cache(Mutex::new(VecDeque::new()));
+        send.send(cache.index(&key, format, &CancelFlag::default()).err())
+            .ok();
+    });
+    let result = receive
+        .recv_timeout(Duration::from_secs(2))
+        .expect("opening a replaced archive blocked on its FIFO");
+    worker.join().unwrap();
+    assert!(matches!(
+        result,
+        Some(FsError::Archive { path: rejected, reason })
+            if rejected == path && reason.contains("regular file")
+    ));
+}
+
+#[test]
+fn cancelled_empty_archive_index_requests_fail() {
+    let index = Index::new(0);
+    let folder = index.folder(Path::new("")).unwrap();
+    let cancel = CancelFlag::new(true);
+    let rows = index.list(folder, &cancel);
+    let metadata = index.metadata(folder, &[], &cancel);
+    assert!(matches!(
+        (rows, metadata),
+        (Err(FsError::Cancelled), Err(FsError::Cancelled))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn opens_regular_archives_through_symlinks() {
+    let temp = tempfile::tempdir().unwrap();
+    let original = temp.path().join("original.tar");
+    let link = temp.path().join("link.tar");
+    fs::write(&original, tar_with(&["readme.txt"])).unwrap();
+    std::os::unix::fs::symlink(original, &link).unwrap();
+    let (entries, source) = list_location(&link, &CancelFlag::default()).unwrap();
+    assert_eq!(source.archive_path(), Some(link.as_path()));
+    assert_eq!(entries[0].name, "readme.txt");
+}
+
+#[test]
+fn compressed_tar_readers_enforce_the_decoded_budget() {
+    let temp = tempfile::tempdir().unwrap();
+    let tar = tar_with(&["readme.txt"]);
+    for (name, format, bytes) in [
+        ("one.tar.gz", Format::Gzip, gzip(&tar)),
+        ("one.tar.xz", Format::Xz, xz(&tar)),
+        ("one.tar.zst", Format::Zstd, zstd(&tar)),
+    ] {
+        let path = temp.path().join(name);
+        fs::write(&path, bytes).unwrap();
+        let read = |decoded_bytes| {
+            readers::read_with_limits(
+                fs::File::open(&path).unwrap(),
+                &path,
+                format,
+                &CancelFlag::default(),
+                readers::Limits {
+                    entries: 1,
+                    decoded_bytes,
+                },
+            )
+        };
+        assert!(read(tar.len() as u64).is_ok(), "{name}");
+        for limit in [512, tar.len() as u64 - 1] {
+            let Err(error) = read(limit) else {
+                panic!("{name} exceeded {limit} decoded bytes");
+            };
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert_eq!(
+                error.to_string(),
+                format!("decoded byte limit of {limit} bytes exceeded")
+            );
+        }
+    }
+}
+
+#[test]
+fn archive_entry_budget_counts_members_and_implicit_directories() {
+    let temp = tempfile::tempdir().unwrap();
+    for (name, format, bytes, minimum) in [
+        ("nested.tar", Format::Tar, tar_with(&["dir/file.txt"]), 2),
+        ("repeated.tar", Format::Tar, tar_with(&["name", "name"]), 2),
+        ("unsafe.tar", Format::Tar, tar_with(&["../escape", "ok"]), 2),
+        ("nested.zip", Format::Zip, write_zip(), 7),
+    ] {
+        let path = temp.path().join(name);
+        fs::write(&path, bytes).unwrap();
+        let read = |entries| {
+            readers::read_with_limits(
+                fs::File::open(&path).unwrap(),
+                &path,
+                format,
+                &CancelFlag::default(),
+                readers::Limits {
+                    entries,
+                    decoded_bytes: u64::MAX,
+                },
+            )
+        };
+        assert!(read(minimum).is_ok(), "{name}");
+        let limit = minimum - 1;
+        let Err(error) = read(limit) else {
+            panic!("{name} exceeded {limit} archive entries");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            error.to_string(),
+            format!("entry limit of {limit} exceeded")
+        );
+    }
+}
+
 #[test]
 fn caches_across_folders_invalidates_changed_files_and_evicts_lru() {
     let temp = tempfile::tempdir().unwrap();
@@ -260,7 +389,10 @@ fn tar_with(names: &[&str]) -> Vec<u8> {
         header.set_size(BODY.len() as u64);
         header.set_mtime(DATE);
         header.set_entry_type(tar::EntryType::Regular);
-        tar.append_data(&mut header, name, BODY).unwrap();
+        // Keep the stored spelling even on platforms where tar's builder normalizes it.
+        header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
+        header.set_cksum();
+        tar.append(&header, BODY).unwrap();
     }
     tar.into_inner().unwrap()
 }
@@ -270,7 +402,11 @@ fn tar_with(names: &[&str]) -> Vec<u8> {
 fn tar_names_keep_literal_backslashes() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("names.tar");
-    fs::write(&path, tar_with(&["literal\\name.txt", "dir/file.txt"])).unwrap();
+    fs::write(
+        &path,
+        tar_with(&["literal\\name.txt", "\\notes.txt", "dir/file.txt"]),
+    )
+    .unwrap();
     let cancel = AtomicBool::new(false);
     let (entries, _) = list_location(&path, &cancel).unwrap();
     let mut names: Vec<_> = entries
@@ -281,10 +417,32 @@ fn tar_names_keep_literal_backslashes() {
     assert_eq!(
         names,
         [
+            ("\\notes.txt".to_string(), EntryKind::File),
             ("dir".to_string(), EntryKind::Directory),
             ("literal\\name.txt".to_string(), EntryKind::File),
         ]
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn tar_skips_members_that_are_not_single_native_components() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("names.tar");
+    fs::write(
+        &path,
+        tar_with(&[
+            "literal\\name",
+            "dir/C:drive",
+            "\\notes.txt",
+            "trailing\\",
+            "ok",
+        ]),
+    )
+    .unwrap();
+    let (entries, _) = list_location(&path, &CancelFlag::default()).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, "ok");
 }
 
 #[test]

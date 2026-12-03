@@ -203,6 +203,7 @@ impl Pane {
                             dir: dir.clone(),
                             entries: entries.clone(),
                             archive: source.archive_path().map(Path::to_path_buf),
+                            resolved: true,
                         },
                         projected,
                         started,
@@ -427,6 +428,7 @@ impl Pane {
             dir: self.dir().to_path_buf(),
             entries: Arc::default(),
             archive,
+            resolved: true,
         };
         self.rows.clear();
         self.counts = Counts::default();
