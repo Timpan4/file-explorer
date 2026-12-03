@@ -13,7 +13,7 @@ use gpui_kit::component::IndexPath;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -99,6 +99,7 @@ impl Dialog {
     pub fn new(
         dir: PathBuf,
         sources: Vec<Entry>,
+        expected: HashMap<OsString, EntryIdentity>,
         rule: Rule,
         pane: &Entity<Pane>,
         window: &mut Window,
@@ -157,23 +158,10 @@ impl Dialog {
             if pane.dir() != watched_dir || pane.is_showing_previous_folder() {
                 return;
             }
-            if !dialog.has_details() {
-                dialog.fill_identities(pane.entries());
-                if dialog.has_details() {
-                    dialog.recheck(false, cx);
-                }
-            } else if was_loading && matches!(pane.load_state(), LoadState::Ready { .. }) {
+            if was_loading && matches!(pane.load_state(), LoadState::Ready { .. }) {
                 dialog.recheck(false, cx);
             }
         }));
-        let expected = sources
-            .iter()
-            .filter_map(|entry| {
-                entry
-                    .identity
-                    .map(|identity| (entry.raw_name.clone(), identity))
-            })
-            .collect();
         let mut dialog = Self {
             dir,
             sources: sources.into(),
@@ -206,27 +194,6 @@ impl Dialog {
         };
         dialog.recheck(false, cx);
         dialog
-    }
-
-    fn has_details(&self) -> bool {
-        self.expected.len() == self.sources.len()
-    }
-
-    fn fill_identities(&mut self, entries: &[Entry]) {
-        let missing: HashSet<_> = self
-            .sources
-            .iter()
-            .map(|entry| entry.raw_name.as_os_str())
-            .filter(|&name| !self.expected.contains_key(name))
-            .collect();
-        let expected = Arc::make_mut(&mut self.expected);
-        for entry in entries {
-            if let Some(identity) = entry.identity
-                && missing.contains(entry.raw_name.as_os_str())
-            {
-                expected.insert(entry.raw_name.clone(), identity);
-            }
-        }
     }
 
     fn update_inputs(&mut self, cx: &mut Context<Self>) {
@@ -292,7 +259,7 @@ impl Dialog {
     }
 
     fn can_recheck(&self) -> bool {
-        !self.running && self.has_details()
+        !self.running
     }
 
     fn recheck(&mut self, manual: bool, cx: &mut Context<Self>) {
