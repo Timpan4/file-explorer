@@ -111,6 +111,10 @@ impl FileOpsQueue {
 
     pub fn is_busy(&self) -> bool {
         self.active.is_some()
+            || self
+                .native
+                .as_ref()
+                .is_some_and(NativePaste::has_pending_pastes)
     }
 
     pub fn conflict(&self) -> Option<&Path> {
@@ -126,11 +130,11 @@ impl FileOpsQueue {
     }
 
     fn start_next(&mut self, cx: &mut Context<Self>) {
-        if self.is_busy() {
+        if self.active.is_some() {
             return;
         }
         let Some(Job { request, cut }) = self.pending.pop_front() else {
-            self.close_requested = false;
+            self.clear_close_request_if_idle();
             return;
         };
         let request = Arc::new(request);
@@ -335,8 +339,14 @@ impl FileOpsQueue {
         true
     }
 
+    fn clear_close_request_if_idle(&mut self) {
+        if !self.is_busy() {
+            self.close_requested = false;
+        }
+    }
+
     pub(crate) fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_busy() || self.summary != TransferSummary::default() {
+        if self.active.is_some() || self.summary != TransferSummary::default() {
             window.focus(&self.focus, cx);
         }
     }
