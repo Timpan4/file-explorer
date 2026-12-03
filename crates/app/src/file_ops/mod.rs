@@ -534,7 +534,9 @@ impl Render for FileOpsQueue {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let glass = Glass::of(cx);
-        let idle = self.active.is_none() && self.summary == TransferSummary::default();
+        let idle = self.active.is_none()
+            && self.summary == TransferSummary::default()
+            && !self.close_requested;
         if idle {
             return div().into_any_element();
         }
@@ -581,6 +583,15 @@ impl Render for FileOpsQueue {
                     .bg(glass.content)
                     .map(|bar| match &self.active {
                         Some(job) => bar.child(self.active_strip(job, cx)),
+                        // A close vetoed by a paste that is still reading the
+                        // clipboard has no job to describe yet.
+                        None if self.close_requested => bar.child(
+                            div()
+                                .debug_selector(|| "file-ops-close-waiting".into())
+                                .child(
+                                    "A paste is waiting for the clipboard. Wait before closing.",
+                                ),
+                        ),
                         None => bar.child(self.outcome_strip(cx)),
                     }),
             );

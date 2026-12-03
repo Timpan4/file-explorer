@@ -383,6 +383,8 @@ async fn window_close_waits_for_a_local_paste_behind_a_foreign_read(cx: &mut Tes
     );
     let queue = cx.update(|_, cx| workspace.read(cx).file_operations().clone());
     assert!(cx.update(|_, cx| queue.read(cx).is_busy()));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("file-ops-close-waiting").is_some());
 
     resume.send(()).unwrap();
     wait_for_row(&workspace, "local.txt", cx).await;
