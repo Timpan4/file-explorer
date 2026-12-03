@@ -87,8 +87,11 @@ impl SearchMenu {
             .track_scroll(scroll)
             .when(!in_submenu, |list| {
                 list.on_scroll(cx.listener(|menu, _, _, cx| {
-                    if menu.submenu_active.is_some() && menu.visible_active_bounds().is_none() {
-                        menu.submenu_active = None;
+                    // The flyout anchors to the trigger, so any scroll moves it.
+                    if menu.submenu_active.is_some() {
+                        if menu.visible_active_bounds().is_none() {
+                            menu.submenu_active = None;
+                        }
                         cx.notify();
                     }
                 }))
