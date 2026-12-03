@@ -303,8 +303,21 @@ fn f2_names_an_entry_whose_details_could_not_be_read(cx: &mut TestAppContext) {
     cx.run_until_parked();
     keys(cx, "f2");
     assert!(!cx.update(|_, cx| workspace.read(cx).overlay_open()));
-    assert!(painted(cx, "couldn't read details for"));
+    assert!(painted(cx, "a.txt changed or couldn't be read"));
     assert!(painted(cx, "Refresh (F5) and try again"));
+}
+
+#[gpui_kit::test]
+fn a_folder_replacing_a_listed_file_needs_a_refresh_before_batch_rename(cx: &mut TestAppContext) {
+    let (folder, workspace, cx) = open_before_listing(cx, &["a.txt", "b.txt"]);
+    select_before_metadata(&workspace, cx);
+    fs::remove_file(folder.path().join("a.txt")).unwrap();
+    fs::create_dir(folder.path().join("a.txt")).unwrap();
+    cx.run_until_parked();
+    keys(cx, "f2");
+    assert!(!cx.update(|_, cx| workspace.read(cx).overlay_open()));
+    assert!(painted(cx, "a.txt changed or couldn't be read"));
+    assert!(folder.path().join("a.txt").is_dir());
 }
 
 #[gpui_kit::test]

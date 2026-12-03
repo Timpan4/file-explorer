@@ -134,7 +134,7 @@ impl Workspace {
                 "Batch rename: file details are still loading. Try again in a moment.".into()
             } else {
                 format!(
-                    "Batch rename: couldn't read details for {}. Refresh (F5) and try again.",
+                    "Batch rename: {} changed or couldn't be read. Refresh (F5) and try again.",
                     missing.raw_name.display()
                 )
             };
