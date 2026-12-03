@@ -196,7 +196,9 @@ fn parse_options() -> Options {
             "--hover-at" => {
                 let coordinates = value();
                 let (x, y) = coordinates.split_once(',').expect(usage);
-                options.hover_at = Some((x.parse().expect(usage), y.parse().expect(usage)));
+                let (x, y): (f32, f32) = (x.parse().expect(usage), y.parse().expect(usage));
+                assert!(x.is_finite() && y.is_finite(), "{usage}");
+                options.hover_at = Some((x, y));
             }
             "--lock" => options.lock = true,
             "--glass" => options.glass = true,
