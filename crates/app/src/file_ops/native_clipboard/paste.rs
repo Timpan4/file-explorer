@@ -15,6 +15,7 @@ pub(in crate::file_ops) struct NativePaste {
     ownership: Arc<Ownership>,
     offered: Option<Source>,
     pastes: mpsc::UnboundedSender<Paste>,
+    pending_pastes: usize,
     _paste_listener: Task<()>,
     _loss_listener: Option<Task<()>>,
 }
@@ -38,7 +39,10 @@ impl NativePaste {
         let paste_listener = cx.spawn(async move |queue, cx| {
             while let Some(paste) = pending.next().await {
                 let dispatched = match paste {
-                    Paste::Local(job) => queue.update(cx, |queue, cx| queue.push(job, cx)),
+                    Paste::Local(job) => queue.update(cx, |queue, cx| {
+                        queue.push(job, cx);
+                        queue.finish_paste_dispatch(cx);
+                    }),
                     Paste::Foreign {
                         destination,
                         pane,
@@ -46,7 +50,8 @@ impl NativePaste {
                     } => {
                         let result = task.await;
                         queue.update(cx, |queue, cx| {
-                            queue.paste_foreign(destination, pane, result, cx)
+                            queue.paste_foreign(destination, pane, result, cx);
+                            queue.finish_paste_dispatch(cx);
                         })
                     }
                 };
@@ -72,9 +77,21 @@ impl NativePaste {
             ownership,
             offered: None,
             pastes,
+            pending_pastes: 0,
             _paste_listener: paste_listener,
             _loss_listener: loss_listener,
         })
+    }
+
+    pub(in crate::file_ops) fn has_pending_pastes(&self) -> bool {
+        self.pending_pastes > 0
+    }
+
+    fn queue_paste(&mut self, paste: Paste, cx: &mut Context<FileOpsQueue>) {
+        if self.pastes.unbounded_send(paste).is_ok() {
+            self.pending_pastes += 1;
+            cx.notify();
+        }
     }
 
     fn source(&self, generation: u64) -> Option<&Source> {
@@ -133,13 +150,13 @@ impl FileOpsQueue {
                     },
                     cut,
                 };
-                if let Some(native) = &self.native {
+                if let Some(native) = &mut self.native {
                     if let Some(cut) = cut
                         && let Some(source) = native.source(cut.get())
                     {
                         source.set_payloads(None);
                     }
-                    native.pastes.unbounded_send(Paste::Local(job)).ok();
+                    native.queue_paste(Paste::Local(job), cx);
                 } else {
                     self.push(job, cx);
                 }
@@ -156,14 +173,23 @@ impl FileOpsQueue {
         let adapter = native.adapter.clone();
         // The background read starts independently of the listener's ordered wait.
         let task = cx.background_spawn(async move { read_files(adapter.as_ref()).await });
-        native
-            .pastes
-            .unbounded_send(Paste::Foreign {
+        native.queue_paste(
+            Paste::Foreign {
                 destination,
                 pane,
                 task,
-            })
-            .ok();
+            },
+            cx,
+        );
+    }
+
+    fn finish_paste_dispatch(&mut self, cx: &mut Context<Self>) {
+        // Keep the paste busy until its transfer or read failure has been handed off.
+        if let Some(native) = &mut self.native {
+            native.pending_pastes -= 1;
+        }
+        self.clear_close_request_if_idle();
+        cx.notify();
     }
 
     pub(in crate::file_ops) fn finish_cut(

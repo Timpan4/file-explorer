@@ -4,7 +4,10 @@ use file_explorer::pane::{LiveRefresh, PaneEvent};
 use file_explorer::{ClipboardRecorder, NativeClipboard, Workspace};
 use file_explorer_core::clipboard_formats::KDE_CUT_SELECTION;
 use gpui_kit::base::Root;
-use gpui_kit::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+use gpui_kit::{
+    AppContext as _, Decorations, Entity, Modifiers, TestAppContext, Tiling, VisualTestContext, px,
+    size,
+};
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::fs;
@@ -274,7 +277,7 @@ async fn foreign_cut_pastes_dispatch_in_request_order(cx: &mut TestAppContext) {
     resume_second.send(()).unwrap();
     cx.run_until_parked();
     cx.update(|_, cx| {
-        assert!(!workspace.read(cx).file_operations().read(cx).is_busy());
+        assert!(workspace.read(cx).file_operations().read(cx).is_busy());
     });
     assert!(cx.debug_bounds("file-ops-outcome").is_none());
     assert!(moving.exists());
@@ -322,7 +325,7 @@ async fn local_paste_waits_for_an_earlier_foreign_read(cx: &mut TestAppContext) 
     cx.run_until_parked();
 
     let queue = cx.update(|_, cx| workspace.read(cx).file_operations().clone());
-    assert!(!cx.update(|_, cx| queue.read(cx).is_busy()));
+    assert!(cx.update(|_, cx| queue.read(cx).is_busy()));
     assert!(!target.exists());
 
     resume.send(()).unwrap();
@@ -338,6 +341,57 @@ async fn local_paste_waits_for_an_earlier_foreign_read(cx: &mut TestAppContext) 
         "file.txt"
     );
     assert!(local.exists());
+}
+
+#[gpui_kit::test]
+async fn window_close_waits_for_a_local_paste_behind_a_foreign_read(cx: &mut TestAppContext) {
+    let folders = Folders::new();
+    folders.write("local.txt");
+    let (workspace, recorder, cx) = open_recorded(cx, &folders.destination);
+    let handle = cx.update(|window, _| window.window_handle());
+    cx.cx.simulate_window_decorations_change(
+        handle,
+        Decorations::Client {
+            tiling: Tiling::default(),
+        },
+    );
+    cx.update(|window, _| window.refresh());
+    recorder.set_foreign(
+        None,
+        Some(b"https://example.test/remote.txt".to_vec()),
+        None,
+    );
+    let resume = recorder.pause_reads();
+
+    cx.simulate_keystrokes("ctrl-v");
+    cx.run_until_parked();
+    navigate(&workspace, &folders.source, cx);
+    wait_for_row(&workspace, "local.txt", cx).await;
+    cx.simulate_keystrokes("ctrl-a ctrl-c");
+    navigate(&workspace, &folders.destination, cx);
+    cx.simulate_keystrokes("ctrl-v");
+    cx.run_until_parked();
+    let target = folders.destination.join("local.txt");
+    assert!(!target.exists());
+
+    let close = cx.debug_bounds("window-close").expect("close control");
+    cx.simulate_click(close.center(), Modifiers::none());
+    assert_eq!(
+        cx.cx.update(|cx| cx.windows().len()),
+        1,
+        "the window must stay open while an accepted paste waits for dispatch"
+    );
+    let queue = cx.update(|_, cx| workspace.read(cx).file_operations().clone());
+    assert!(cx.update(|_, cx| queue.read(cx).is_busy()));
+
+    resume.send(()).unwrap();
+    wait_for_row(&workspace, "local.txt", cx).await;
+    cx.condition(&queue, |queue, _| !queue.is_busy()).await;
+    assert_eq!(fs::read_to_string(&target).unwrap(), "local.txt");
+
+    let close = cx.debug_bounds("window-close").expect("close control");
+    cx.simulate_click(close.center(), Modifiers::none());
+    assert!(cx.cx.update(|cx| cx.windows().is_empty()));
 }
 
 #[gpui_kit::test]
@@ -458,6 +512,7 @@ async fn foreign_remote_only_paste_reports_no_local_files(cx: &mut TestAppContex
         )]
     );
     assert_eq!(fs::read_dir(&folders.destination).unwrap().count(), 0);
+    assert!(!cx.update(|_, cx| workspace.read(cx).file_operations().read(cx).is_busy()));
     assert!(cx.debug_bounds("file-ops-outcome").is_none());
 }
 
