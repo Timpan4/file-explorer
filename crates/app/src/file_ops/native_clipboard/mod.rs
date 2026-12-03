@@ -174,12 +174,17 @@ pub struct ClipboardRecorder {
 #[derive(Default)]
 struct Recording {
     offers: Vec<RecordedOffer>,
-    active_generation: Option<u64>,
+    active: Option<RecordedSource>,
     gnome: Option<Vec<u8>>,
     uri_list: Option<Vec<u8>>,
     kde_cut: Option<Vec<u8>>,
     selection: u64,
     read_gate: Option<Shared<oneshot::Receiver<()>>>,
+}
+
+struct RecordedSource {
+    generation: u64,
+    payloads: Option<ClipboardPayloads>,
 }
 
 impl ClipboardRecorder {
@@ -193,8 +198,12 @@ impl ClipboardRecorder {
 
     pub fn lose_selection(&self, generation: u64) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.active_generation == Some(generation) {
-            state.active_generation = None;
+        if state
+            .active
+            .as_ref()
+            .is_some_and(|source| source.generation == generation)
+        {
+            state.active = None;
         }
         self.ownership.report_lost(generation);
     }
@@ -203,7 +212,19 @@ impl ClipboardRecorder {
         self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .active_generation
+            .active
+            .as_ref()
+            .map(|source| source.generation)
+    }
+
+    pub fn active_payloads(&self) -> Option<ClipboardPayloads> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .active
+            .as_ref()?
+            .payloads
+            .clone()
     }
 
     pub fn pause_reads(&self) -> oneshot::Sender<()> {
@@ -222,8 +243,8 @@ impl ClipboardRecorder {
         kde_cut: Option<Vec<u8>>,
     ) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(generation) = state.active_generation.take() {
-            self.ownership.report_lost(generation);
+        if let Some(source) = state.active.take() {
+            self.ownership.report_lost(source.generation);
         }
         state.selection += 1;
         state.gnome = gnome;
@@ -236,7 +257,10 @@ impl Adapter for ClipboardRecorder {
     fn offer(&self, mode: ClipboardMode, paths: Arc<Vec<PathBuf>>, generation: u64) -> bool {
         let payloads = encode(mode, &paths);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.active_generation = Some(generation);
+        state.active = Some(RecordedSource {
+            generation,
+            payloads: Some(payloads.clone()),
+        });
         state.selection += 1;
         state.gnome = None;
         state.uri_list = None;
@@ -250,19 +274,13 @@ impl Adapter for ClipboardRecorder {
 
     fn update_cut(&self, update: CutUpdate) -> bool {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.active_generation != Some(update.expected) {
-            self.ownership.report_lost(update.generation);
-            return true;
+        if let Some(source) = &mut state.active
+            && source.generation == update.generation
+        {
+            source.payloads = update
+                .remaining
+                .map(|paths| encode(ClipboardMode::Cut, &paths));
         }
-        state.active_generation = update.remaining.map(|paths| {
-            state.offers.push(RecordedOffer {
-                generation: update.generation,
-                payloads: encode(ClipboardMode::Cut, &paths),
-            });
-            update.generation
-        });
-        state.selection += 1;
-        self.ownership.report_lost(update.expected);
         true
     }
 
@@ -286,7 +304,7 @@ impl Adapter for ClipboardRecorder {
                 gate.await.ok();
             }
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if state.active_generation.is_some() {
+            if state.active.is_some() {
                 return Ok(None);
             }
             let contents = [

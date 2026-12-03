@@ -4,7 +4,7 @@ mod protocol;
 use protocol::{Device, Offer};
 
 use super::{Adapter, CutUpdate, Mime, MimeTypes, Ownership, READ_TIMEOUT, ReadRequest, Received};
-use file_explorer_core::clipboard_formats::ClipboardMode;
+use file_explorer_core::clipboard_formats::{ClipboardMode, ClipboardPayloads, encode};
 use futures::{channel::oneshot, future::BoxFuture};
 use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
 use rustix::io::{self as fd_io, Errno};
@@ -58,11 +58,8 @@ impl WaylandClipboard {
             .spawn(move || {
                 let mut state = State::new(ownership);
                 let result = run(&mut state, &worker_wake, commands);
-                if let Some(pending) = state.pending_cut {
-                    state.ownership.report_lost(pending.update.generation);
-                }
-                if let Some(generation) = state.current_source {
-                    state.ownership.report_lost(generation);
+                if let Some(source) = state.current_source {
+                    state.ownership.report_lost(source.generation);
                 }
                 worker_available.store(false, Ordering::Release);
                 if let Err(error) = result {
@@ -189,35 +186,13 @@ fn run(state: &mut State, wake: &OwnedFd, commands: mpsc::Receiver<Command>) -> 
             state.device = Some(Device::bind(&registry, &state.globals, &handle)?);
             display.sync(&handle, Sync::Device);
         }
-        if state.pending_cut.as_ref().is_some_and(|cut| cut.synced)
-            && let Some(cut) = state.pending_cut.take()
-        {
-            state.update_cut(cut.update, &handle);
-        }
-        if state.ready && state.pending_cut.is_none() {
+        if state.ready {
             for command in commands.try_iter() {
                 match command {
                     Command::Offer(mode, paths, generation) => {
-                        state.select(None);
-                        if let Some(device) = &state.device {
-                            device.offer(mode, &paths, generation, &handle);
-                            state.current_source = Some(generation);
-                        }
+                        state.offer(mode, &paths, generation, &handle);
                     }
-                    Command::UpdateCut(update) => {
-                        if state.current_source != Some(update.expected) {
-                            state.ownership.report_lost(update.generation);
-                            continue;
-                        }
-                        // Process cancellation already sent by the compositor before replacing.
-                        display.sync(&handle, Sync::Cut);
-                        state.pending_cut = Some(PendingCut {
-                            update,
-                            deadline: Instant::now() + READ_TIMEOUT,
-                            synced: false,
-                        });
-                        break;
-                    }
+                    Command::UpdateCut(update) => state.update_cut(update),
                     Command::Read {
                         request,
                         deadline,
@@ -239,27 +214,16 @@ fn run(state: &mut State, wake: &OwnedFd, commands: mpsc::Receiver<Command>) -> 
         let Some(guard) = queue.prepare_read() else {
             continue;
         };
-        let deadline = if state.ready {
-            state.pending_cut.as_ref().map(|cut| cut.deadline)
+        let timeout = if state.ready {
+            None
         } else {
-            Some(startup_deadline)
+            Some(pipe_io::remaining(startup_deadline)?)
         };
-        let timeout = deadline.map(pipe_io::remaining).transpose()?;
         let mut fds = [
             PollFd::new(&connection, socket_flags),
             PollFd::new(wake, PollFlags::IN),
         ];
         match poll(&mut fds, timeout.as_ref()) {
-            Ok(0) if state.ready => {
-                // The compositor did not confirm ownership in time. Stop serving the
-                // old cut, which may name moved paths, and treat it as lost rather
-                // than ending the client.
-                if let Some(cut) = state.pending_cut.take() {
-                    state.current_source = None;
-                    state.ownership.report_lost(cut.update.generation);
-                }
-                continue;
-            }
             Ok(0) => {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -307,16 +271,14 @@ struct State {
     device: Option<Device>,
     selection: Option<Offer>,
     selection_version: u64,
-    current_source: Option<u64>,
-    pending_cut: Option<PendingCut>,
+    current_source: Option<Source>,
     ownership: Arc<Ownership>,
     writers: pipe_io::TransferSlots,
 }
 
-struct PendingCut {
-    update: CutUpdate,
-    deadline: Instant,
-    synced: bool,
+struct Source {
+    generation: u64,
+    payloads: Option<Arc<ClipboardPayloads>>,
 }
 
 impl State {
@@ -330,7 +292,6 @@ impl State {
             selection: None,
             selection_version: 0,
             current_source: None,
-            pending_cut: None,
             ownership,
             writers: pipe_io::TransferSlots::default(),
         }
@@ -343,27 +304,51 @@ impl State {
         self.selection_version += 1;
     }
 
+    fn offer(
+        &mut self,
+        mode: ClipboardMode,
+        paths: &[PathBuf],
+        generation: u64,
+        handle: &QueueHandle<Self>,
+    ) {
+        self.select(None);
+        if let Some(device) = &self.device {
+            let payloads = Arc::new(encode(mode, paths));
+            device.offer(&payloads, generation, handle);
+            self.current_source = Some(Source {
+                generation,
+                payloads: Some(payloads),
+            });
+        }
+    }
+
     fn cancelled(&mut self, generation: u64) {
-        if self.current_source == Some(generation) {
+        if self
+            .current_source
+            .as_ref()
+            .is_some_and(|source| source.generation == generation)
+        {
             self.current_source = None;
             self.ownership.report_lost(generation);
         }
     }
 
-    fn update_cut(&mut self, update: CutUpdate, handle: &QueueHandle<Self>) {
-        if self.current_source != Some(update.expected) {
-            self.ownership.report_lost(update.generation);
-            return;
+    fn update_cut(&mut self, update: CutUpdate) {
+        if let Some(source) = &mut self.current_source
+            && source.generation == update.generation
+        {
+            source.payloads = update
+                .remaining
+                .map(|paths| Arc::new(encode(ClipboardMode::Cut, &paths)));
         }
-        self.select(None);
-        if let Some(device) = &self.device {
-            if let Some(paths) = update.remaining {
-                device.offer(ClipboardMode::Cut, &paths, update.generation, handle);
-                self.current_source = Some(update.generation);
-            } else {
-                device.clear_selection();
-                self.current_source = None;
-            }
+    }
+
+    fn serve(&self, generation: u64, mime: String, fd: OwnedFd) {
+        if let Some(source) = &self.current_source
+            && source.generation == generation
+            && let Some(payloads) = &source.payloads
+        {
+            pipe_io::serve(fd, payloads.clone(), mime, &self.writers);
         }
     }
 
@@ -394,7 +379,6 @@ impl State {
 enum Sync {
     Registry,
     Device,
-    Cut,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
@@ -436,13 +420,97 @@ impl Dispatch<wl_callback::WlCallback, Sync> for State {
         match sync {
             Sync::Registry => state.registry_ready = true,
             Sync::Device => state.ready = true,
-            Sync::Cut => {
-                if let Some(cut) = &mut state.pending_cut {
-                    cut.synced = true;
-                }
-            }
         }
     }
 }
 
 delegate_noop!(State: ignore wl_seat::WlSeat);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::file_ops::native_clipboard::NativeClipboard;
+
+    fn receive_gnome(state: &State, generation: u64) -> Vec<u8> {
+        let (reader, writer) = pipe_io::reader_pipe().unwrap();
+        state.serve(generation, Mime::Gnome.name().into(), writer);
+        let slot = pipe_io::TransferSlots::default().try_acquire().unwrap();
+        futures::executor::block_on(pipe_io::read_on_thread(
+            reader,
+            Instant::now() + READ_TIMEOUT,
+            Mime::Gnome,
+            slot,
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn cut_source_serves_updated_payload_until_the_next_offer() {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let queue = connection.new_event_queue();
+        let handle = queue.handle();
+        let registry = connection.display().get_registry(&handle, ());
+        let (ownership, _losses) = NativeClipboard::ownership_channel();
+        let mut state = State::new(ownership);
+        state.device = Some(
+            Device::bind(
+                &registry,
+                &[
+                    Global {
+                        name: 1,
+                        interface: "wl_seat".into(),
+                        version: 1,
+                    },
+                    Global {
+                        name: 2,
+                        interface: "ext_data_control_manager_v1".into(),
+                        version: 1,
+                    },
+                ],
+                &handle,
+            )
+            .unwrap(),
+        );
+
+        state.offer(
+            ClipboardMode::Cut,
+            &["/moved".into(), "/remaining".into()],
+            1,
+            &handle,
+        );
+        assert_eq!(
+            receive_gnome(&state, 1),
+            b"cut\nfile:///moved\nfile:///remaining"
+        );
+        let selection = state.selection_version;
+
+        state.update_cut(CutUpdate {
+            generation: 1,
+            remaining: Some(Arc::new(vec!["/remaining".into()])),
+        });
+        assert_eq!(receive_gnome(&state, 1), b"cut\nfile:///remaining");
+        state.update_cut(CutUpdate {
+            generation: 1,
+            remaining: None,
+        });
+        assert!(receive_gnome(&state, 1).is_empty());
+        assert_eq!(
+            state
+                .current_source
+                .as_ref()
+                .map(|source| source.generation),
+            Some(1)
+        );
+        assert_eq!(state.selection_version, selection);
+
+        state.offer(ClipboardMode::Copy, &["/new".into()], 2, &handle);
+        state.cancelled(1);
+        state.update_cut(CutUpdate {
+            generation: 1,
+            remaining: None,
+        });
+        assert_eq!(receive_gnome(&state, 2), b"copy\nfile:///new");
+        assert!(receive_gnome(&state, 1).is_empty());
+    }
+}

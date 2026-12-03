@@ -199,7 +199,7 @@ async fn cut_and_paste_consumes_only_moved_paths_and_allows_retry(cx: &mut TestA
 }
 
 #[gpui_kit::test]
-async fn skipped_cut_republishes_only_the_remaining_path(cx: &mut TestAppContext) {
+async fn skipped_cut_source_serves_only_the_remaining_path(cx: &mut TestAppContext) {
     let folders = Folders::new();
     let moved = folders.source.join("a-moved.txt");
     let remaining = folders.source.join("b-conflict.txt");
@@ -220,11 +220,9 @@ async fn skipped_cut_republishes_only_the_remaining_path(cx: &mut TestAppContext
 
     assert!(!moved.exists());
     assert!(folders.destination.join("a-moved.txt").exists());
-    let offers = recorder.offers();
-    assert_eq!(offers.len(), 2);
-    let replacement = &offers[1];
-    assert!(replacement.generation > original);
-    assert_eq!(recorder.active_generation(), Some(replacement.generation));
+    assert_eq!(recorder.active_generation(), Some(original));
+    assert_eq!(recorder.offers().len(), 1);
+    let payloads = recorder.active_payloads().unwrap();
     let path = remaining.to_str().unwrap();
     let uri = format!("file://{path}");
     let gnome = format!("cut\n{uri}");
@@ -235,24 +233,23 @@ async fn skipped_cut_republishes_only_the_remaining_path(cx: &mut TestAppContext
     ]
     .into_iter()
     .chain(PLAIN_TEXT.map(|mime| (mime, path.as_bytes())));
-    assert_eq!(
-        replacement.payloads.mime_types().count(),
-        3 + PLAIN_TEXT.len()
-    );
+    assert_eq!(payloads.mime_types().count(), 3 + PLAIN_TEXT.len());
     for (mime, bytes) in expected {
-        assert_eq!(replacement.payloads.bytes_for(mime), Some(bytes), "{mime}");
+        assert_eq!(payloads.bytes_for(mime), Some(bytes), "{mime}");
     }
-    // The recording adapter emits cancellation for the source this offer replaced.
     navigate(&workspace, &folders.source, cx);
     assert!(cx.debug_bounds("cut-file-row-b-conflict.txt").is_some());
     cx.update(|_, cx| {
         assert!(workspace.read(cx).is_cut(&remaining, cx));
         assert!(!workspace.read(cx).is_cut(&moved, cx));
     });
+    recorder.lose_selection(original);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("cut-file-row-b-conflict.txt").is_none());
 }
 
 #[gpui_kit::test]
-async fn fully_consumed_cut_gives_up_the_native_selection(cx: &mut TestAppContext) {
+async fn fully_consumed_cut_source_serves_nothing(cx: &mut TestAppContext) {
     let folders = Folders::new();
     let source = folders.source.join("file.txt");
     fs::write(&source, "file").unwrap();
@@ -260,12 +257,13 @@ async fn fully_consumed_cut_gives_up_the_native_selection(cx: &mut TestAppContex
     let (workspace, cx) = open_with_clipboard(cx, &folders.source, Some(native));
 
     cx.simulate_keystrokes("ctrl-a ctrl-x");
-    assert!(recorder.active_generation().is_some());
+    let original = recorder.active_generation().unwrap();
     navigate(&workspace, &folders.destination, cx);
     cx.simulate_keystrokes("ctrl-v");
     wait_for_outcome(&workspace, cx).await;
 
-    assert_eq!(recorder.active_generation(), None);
+    assert_eq!(recorder.active_generation(), Some(original));
+    assert!(recorder.active_payloads().is_none());
     assert_eq!(recorder.offers().len(), 1);
     assert!(!source.exists());
     assert!(listed(&workspace, OsStr::new("file.txt"), cx));

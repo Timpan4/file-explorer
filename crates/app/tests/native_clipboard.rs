@@ -251,6 +251,51 @@ async fn delayed_foreign_pastes_keep_both_destinations(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
+async fn foreign_cut_pastes_dispatch_in_request_order(cx: &mut TestAppContext) {
+    let folders = Folders::new();
+    let second = folders.destination.with_file_name("second-destination");
+    fs::create_dir(&second).unwrap();
+    let moving = folders.write("move.txt");
+    let (workspace, recorder, cx) = open_recorded(cx, &folders.destination);
+    recorder.set_foreign(
+        Some(format!("cut\nfile://{}", moving.display()).into_bytes()),
+        None,
+        None,
+    );
+
+    let resume_first = recorder.pause_reads();
+    cx.simulate_keystrokes("ctrl-v");
+    cx.run_until_parked();
+    navigate(&workspace, &second, cx);
+    let resume_second = recorder.pause_reads();
+    cx.simulate_keystrokes("ctrl-v");
+    cx.run_until_parked();
+
+    resume_second.send(()).unwrap();
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert!(!workspace.read(cx).file_operations().read(cx).is_busy());
+    });
+    assert!(cx.debug_bounds("file-ops-outcome").is_none());
+    assert!(moving.exists());
+
+    resume_first.send(()).unwrap();
+    cx.run_until_parked();
+    navigate(&workspace, &folders.destination, cx);
+    wait_for_row(&workspace, "move.txt", cx).await;
+    let queue = cx.update(|_, cx| workspace.read(cx).file_operations().clone());
+    cx.condition(&queue, |queue, _| !queue.is_busy()).await;
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("file-ops-details").is_some());
+    assert_eq!(
+        fs::read_to_string(folders.destination.join("move.txt")).unwrap(),
+        "move.txt"
+    );
+    assert!(!moving.exists());
+    assert!(!second.join("move.txt").exists());
+}
+
+#[gpui_kit::test]
 async fn foreign_kde_marker_moves_only_when_its_payload_is_one(cx: &mut TestAppContext) {
     let folders = Folders::new();
     let moving = folders.write("kde-move.txt");

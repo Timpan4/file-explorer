@@ -8,7 +8,6 @@ use std::sync::Arc;
 pub(super) struct CutGeneration(u64);
 
 pub(super) struct CutUpdate {
-    pub expected: u64,
     pub generation: u64,
     pub remaining: Option<Arc<Vec<PathBuf>>>,
 }
@@ -85,10 +84,8 @@ impl FileClipboard {
         if remaining.is_none() {
             self.contents = None;
         }
-        self.generation += 1;
         Some(CutUpdate {
-            expected: cut.0,
-            generation: self.generation,
+            generation: cut.0,
             remaining,
         })
     }

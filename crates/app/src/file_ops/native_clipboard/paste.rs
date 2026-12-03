@@ -4,9 +4,8 @@ use crate::file_ops::{FileClipboard, FileOpsQueue, Job};
 use crate::pane::{Pane, PaneEvent};
 use file_explorer_core::clipboard_formats::{ClipboardFiles, ClipboardMode};
 use file_explorer_core::{ItemReport, TransferKind, TransferRequest};
-use futures::StreamExt as _;
+use futures::{StreamExt as _, channel::mpsc};
 use gpui_kit::{AppContext as _, Context, Entity, Task, WeakEntity};
-use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,9 +14,15 @@ pub(in crate::file_ops) struct NativePaste {
     adapter: Arc<dyn Adapter>,
     ownership: Arc<Ownership>,
     offered: Option<u64>,
-    request: u64,
-    reads: HashMap<u64, Task<()>>,
+    reads: mpsc::UnboundedSender<PasteRead>,
+    _read_listener: Task<()>,
     _loss_listener: Option<Task<()>>,
+}
+
+struct PasteRead {
+    destination: PathBuf,
+    pane: WeakEntity<Pane>,
+    task: Task<io::Result<Option<ClipboardFiles>>>,
 }
 
 impl NativePaste {
@@ -29,6 +34,25 @@ impl NativePaste {
         let adapter = global.adapter.clone();
         let ownership = global.ownership.clone();
         let losses = global.losses.borrow_mut().take();
+        let (reads, mut pending) = mpsc::unbounded::<PasteRead>();
+        let read_listener = cx.spawn(async move |queue, cx| {
+            while let Some(PasteRead {
+                destination,
+                pane,
+                task,
+            }) = pending.next().await
+            {
+                let result = task.await;
+                if queue
+                    .update(cx, |queue, cx| {
+                        queue.paste_foreign(destination, pane, result, cx)
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         let clipboard = clipboard.downgrade();
         let loss_listener = losses.map(|mut losses| {
             cx.spawn(async move |_, cx| {
@@ -50,8 +74,8 @@ impl NativePaste {
             adapter,
             ownership,
             offered: None,
-            request: 0,
-            reads: HashMap::new(),
+            reads,
+            _read_listener: read_listener,
             _loss_listener: loss_listener,
         })
     }
@@ -115,24 +139,17 @@ impl FileOpsQueue {
         if !native.adapter.available() {
             return;
         }
-        native.request += 1;
-        let request = native.request;
         let adapter = native.adapter.clone();
-        let read = cx.background_spawn(async move { read_files(adapter.as_ref()).await });
-        let task = cx.spawn(async move |queue, cx| {
-            let result = read.await;
-            queue
-                .update(cx, |queue, cx| {
-                    let Some(native) = &mut queue.native else {
-                        return;
-                    };
-                    if native.reads.remove(&request).is_some() {
-                        queue.paste_foreign(destination, pane, result, cx);
-                    }
-                })
-                .ok();
-        });
-        native.reads.insert(request, task);
+        // The background read starts independently of the listener's ordered wait.
+        let task = cx.background_spawn(async move { read_files(adapter.as_ref()).await });
+        native
+            .reads
+            .unbounded_send(PasteRead {
+                destination,
+                pane,
+                task,
+            })
+            .ok();
     }
 
     pub(in crate::file_ops) fn finish_cut(
@@ -151,17 +168,11 @@ impl FileOpsQueue {
         });
         if let Some(update) = update
             && let Some(native) = &mut self.native
-            && native.offered == Some(update.expected)
+            && native.offered == Some(update.generation)
+            && !native.adapter.update_cut(update)
         {
-            let generation = update.generation;
-            let expected = update.expected;
-            native.offered = update.remaining.as_ref().map(|_| generation);
-            if !native.adapter.update_cut(update) {
-                native.offered = None;
-                if native.ownership.is_lost(expected) {
-                    self.lose_selection(generation, cx);
-                }
-            }
+            native.offered = None;
+            self.discard_lost_selection(cx);
         }
     }
 
