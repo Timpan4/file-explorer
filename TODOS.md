@@ -29,6 +29,8 @@ Design: [ADR 0003](docs/decisions/0003-queued-file-operations.md). Core, fs, app
 - [ ] Unchecked checkboxes are faint on the dark theme (the GPUI Kit default).
 - [ ] A tab restored inside an archive whose inner folder no longer exists opens on a load error. Fall back to the deepest folder that still exists inside the archive (`crates/app/src/persistence.rs`).
 - [ ] Archive tests do not assert that a cache hit skips the reader. Add a reader dispatch counter.
+- [ ] Refusal tests for archive transfers check `is_busy()` after the executor parks, which can't prove the transfer was never dispatched. Add a transfer dispatch counter, and cover a native-clipboard paste and an internal drag from an archive member.
+- [ ] Add a GNU sparse TAR fixture test for the 1 MiB header record limit. The sparse-map path was checked by reading the tar 0.4.46 parser only.
 - [ ] In the context menu, Right Arrow pressed in the same frame as the Down that scrolled Open With into view sees the old layout and moves the search caret instead of opening the submenu.
 - [ ] With live refresh off, a pane that enters a folder while a batch rename undo runs can keep the pre-undo listing until F5. Refresh every pane showing the folder when the undo completes.
 - [ ] The Wayland adapter reports an offer as made once it is queued, not once it is published. Resolve outstanding offers when the client thread exits, so a startup failure falls back cleanly.
