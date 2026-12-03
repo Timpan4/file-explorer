@@ -101,8 +101,8 @@ fn a_mid_batch_collision_restores_successful_steps_without_overwriting() {
         &snapshot.identities,
         &plan,
         &CancelFlag::default(),
-        &mut |_, to| {
-            if to.ends_with("y") {
+        &mut |phase, _, to| {
+            if phase == RenamePhase::Before && to.ends_with("y") {
                 fs::write(to, "outside").unwrap();
             }
         },
@@ -122,7 +122,7 @@ fn cancellation_rolls_back_a_temporary_step() {
         &snapshot.identities,
         &plan,
         &cancel,
-        &mut |_, _| cancel.store(true, Relaxed),
+        &mut |_, _, _| cancel.store(true, Relaxed),
     )
     .unwrap_err();
     assert!(error.cancelled);
@@ -149,27 +149,114 @@ fn undo_refuses_if_a_renamed_entry_has_changed() {
 }
 
 #[test]
-fn a_source_swapped_between_check_and_rename_is_put_back_immediately() {
+fn a_source_swapped_between_check_and_rename_is_left_at_the_new_name() {
     let (dir, snapshot, plan) = setup(&[("a", "x"), ("b", "y")]);
     let error = execute(
         &snapshot.root,
         &snapshot.identities,
         &plan,
         &CancelFlag::default(),
-        &mut |from, _| {
-            if from.ends_with("b") {
+        &mut |phase, from, _| {
+            if phase == RenamePhase::Before && from.ends_with("b") {
                 fs::rename(from, from.with_file_name("aside")).unwrap();
                 fs::write(from, "replacement").unwrap();
             }
         },
     )
     .unwrap_err();
-    assert!(error.to_string().contains("entry changed during rename"));
+    assert!(error.to_string().contains("/b → "));
+    assert!(
+        error
+            .to_string()
+            .contains("/y: entry changed during rename")
+    );
     assert!(error.rollback.is_empty());
     assert_names(
         dir.path(),
-        &[("a", "a"), ("b", "replacement"), ("aside", "b")],
+        &[("a", "a"), ("y", "replacement"), ("aside", "b")],
     );
+}
+
+#[test]
+fn a_destination_replaced_after_rename_stays_put_during_apply_and_undo() {
+    for undoing in [false, true] {
+        let (dir, snapshot, forward) = setup(&[("a", "x"), ("b", "y")]);
+        let undo = undoing.then(|| snapshot.apply(&forward, &CancelFlag::default()).unwrap());
+        let (root, identities, plan, from, to) = match &undo {
+            Some(undo) => (&undo.root, &undo.identities, &undo.plan, "y", "b"),
+            None => (&snapshot.root, &snapshot.identities, &forward, "b", "y"),
+        };
+        let error = execute(
+            root,
+            identities,
+            plan,
+            &CancelFlag::default(),
+            &mut |phase, _, dest| {
+                if phase == RenamePhase::After && dest.ends_with(to) {
+                    fs::rename(dest, dest.with_file_name("aside")).unwrap();
+                    fs::write(dest, "outside").unwrap();
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains(&format!("/{from} → ")));
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("/{to}: entry changed during rename"))
+        );
+        assert!(error.rollback.is_empty());
+        let earlier = if undoing { "x" } else { "a" };
+        assert_names(
+            dir.path(),
+            &[(earlier, "a"), (to, "outside"), ("aside", "b")],
+        );
+    }
+}
+
+#[test]
+fn a_destination_replaced_during_rollback_stays_put() {
+    let (dir, snapshot, plan) = setup(&[("a", "x"), ("b", "y")]);
+    let error = execute(
+        &snapshot.root,
+        &snapshot.identities,
+        &plan,
+        &CancelFlag::default(),
+        &mut |phase, _, to| match phase {
+            RenamePhase::Before if to.ends_with("y") => fs::write(to, "outside").unwrap(),
+            RenamePhase::After if to.ends_with("a") => {
+                fs::rename(to, to.with_file_name("aside")).unwrap();
+                fs::write(to, "replacement").unwrap();
+            }
+            _ => {}
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.rollback.len(), 1);
+    assert!(error.rollback[0].contains("/x → "));
+    assert!(error.rollback[0].contains("/a: entry changed during rename"));
+    assert_names(
+        dir.path(),
+        &[
+            ("a", "replacement"),
+            ("b", "b"),
+            ("y", "outside"),
+            ("aside", "a"),
+        ],
+    );
+}
+
+#[test]
+fn undo_refuses_a_matching_inode_with_a_different_birth_time() {
+    let (dir, snapshot, plan) = setup(&[("a", "x"), ("b", "y")]);
+    let mut undo = snapshot.apply(&plan, &CancelFlag::default()).unwrap();
+    let identity = undo.identities.get_mut(OsStr::new("y")).unwrap();
+    let (seconds, nanos) = identity.birth.unwrap_or_default();
+    identity.birth = Some((seconds, (nanos + 1) % 1_000_000_000));
+
+    let error = undo.execute(&CancelFlag::default()).unwrap_err();
+    assert!(error.to_string().contains("/y changed"));
+    assert_names(dir.path(), &[("x", "a"), ("y", "b")]);
 }
 
 #[test]
@@ -198,8 +285,8 @@ fn rollback_reports_both_names_if_an_outside_file_blocks_restoration() {
         &snapshot.identities,
         &plan,
         &CancelFlag::default(),
-        &mut |_, to| {
-            if to.ends_with("y") {
+        &mut |phase, _, to| {
+            if phase == RenamePhase::Before && to.ends_with("y") {
                 fs::write(to, "outside target").unwrap();
                 fs::write(to.with_file_name("a"), "outside source").unwrap();
             }

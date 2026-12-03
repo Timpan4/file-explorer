@@ -22,9 +22,13 @@ impl Dialog {
             ("Renaming…".into(), false)
         } else if self.snapshot.is_none() {
             ("Checking selected entries…".into(), false)
-        } else if self.invalid + self.conflicts > 0 {
+        } else if self.recheck_task.is_some() {
+            ("Rechecking names…".into(), false)
+        } else if self.preview_task.is_some() {
+            ("Updating preview…".into(), false)
+        } else if self.preview.invalid + self.preview.conflicts > 0 {
             (
-                match (self.invalid, self.conflicts) {
+                match (self.preview.invalid, self.preview.conflicts) {
                     (0, 1) => "Resolve 1 conflicting name to apply".into(),
                     (1, 0) => "Fix 1 invalid name to apply".into(),
                     (0, conflicts) => format!("Resolve {conflicts} conflicting names to apply"),
@@ -35,11 +39,15 @@ impl Dialog {
                 },
                 true,
             )
-        } else if self.changed == 0 {
+        } else if self.preview.changed == 0 {
             ("No name changes".into(), false)
         } else {
             (
-                format!("{} of {} names will change", self.changed, self.rows.len()),
+                format!(
+                    "{} of {} names will change",
+                    self.preview.changed,
+                    self.sources.len()
+                ),
                 false,
             )
         }
@@ -49,24 +57,26 @@ impl Dialog {
         self.preview_cursor = self
             .preview_cursor
             .saturating_add_signed(step)
-            .min(self.rows.len().saturating_sub(1));
+            .min(self.preview.rows.len().saturating_sub(1));
         self.scroll
             .scroll_to_item(self.preview_cursor, ScrollStrategy::Nearest);
         cx.notify();
     }
 
     fn draw_preview(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let height = (window.viewport_size().height.as_f32() - overlay::PANEL_TOP - 280.)
-            .clamp(ROW_HEIGHT, ROW_HEIGHT * self.rows.len().clamp(1, 9) as f32);
+        let height = (window.viewport_size().height.as_f32() - overlay::PANEL_TOP - 280.).clamp(
+            ROW_HEIGHT,
+            ROW_HEIGHT * self.sources.len().clamp(1, 9) as f32,
+        );
         let list = uniform_list(
             "batch-preview-rows",
-            self.rows.len(),
+            self.preview.rows.len(),
             cx.processor(|this, range: Range<usize>, window, cx| {
                 let focused = this.preview_focus.is_focused(window);
                 range
                     .map(|index| {
                         preview_row(
-                            &this.rows[index],
+                            &this.preview.rows[index],
                             focused && index == this.preview_cursor,
                             cx,
                         )
@@ -130,14 +140,20 @@ impl Render for Dialog {
                 }
             }))
             .capture_action(cx.listener(|this, _: &Escape, _, cx| this.cancel(cx)))
-            .on_action(cx.listener(|this, _: &BatchApply, _, cx| this.apply(cx)))
+            .on_action(cx.listener(|this, _: &BatchApply, window, cx| {
+                if this.recheck_focus.is_focused(window) {
+                    this.recheck(true, cx);
+                } else {
+                    this.apply(cx);
+                }
+            }))
             .gap_3()
             .p_3()
             .child(
                 div()
                     .text_sm()
                     .font_semibold()
-                    .child(format!("Batch rename · {} selected", self.rows.len())),
+                    .child(format!("Batch rename · {} selected", self.sources.len())),
             )
             .child(
                 div()
@@ -240,6 +256,15 @@ impl Render for Dialog {
                             .text_color(if issue { cx.theme().danger } else { muted })
                             .child(summary.clone())
                             .test_text(summary),
+                    )
+                    .child(
+                        Button::new("batch-recheck")
+                            .track_focus(&self.recheck_focus)
+                            .tab_stop(self.can_recheck())
+                            .small()
+                            .label("Recheck")
+                            .disabled(!self.can_recheck())
+                            .on_click(cx.listener(|this, _, _, cx| this.recheck(true, cx))),
                     )
                     .child(
                         Button::new("batch-cancel")

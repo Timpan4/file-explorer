@@ -1,6 +1,7 @@
 mod view;
 
 use super::Event;
+use crate::pane::{LoadState, Pane};
 use file_explorer_core::{
     Entry,
     batch_rename::{self, Case, Plan, Row, Rule, Status},
@@ -10,7 +11,6 @@ use gpui_kit::component::IndexPath;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::*;
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -22,7 +22,7 @@ const CASES: [(&str, Case); 4] = [
 ];
 
 pub(super) struct Dialog {
-    sources: Vec<Entry>,
+    sources: Arc<[Entry]>,
     template: Entity<InputState>,
     find: Entity<InputState>,
     replace: Entity<InputState>,
@@ -32,20 +32,54 @@ pub(super) struct Dialog {
     rule: Rule,
     counter_valid: bool,
     snapshot: Option<Arc<Snapshot>>,
-    updated_listing: Option<Listing>,
-    rows: Vec<Row>,
-    conflicts: usize,
-    invalid: usize,
-    changed: usize,
+    updated_listing: Option<Arc<Listing>>,
+    preview: Preview,
+    preview_generation: u64,
+    preview_task: Option<Task<()>>,
+    recheck_task: Option<Task<()>>,
+    recheck_pending: Option<bool>,
     scroll: UniformListScrollHandle,
     preview_focus: FocusHandle,
     preview_cursor: usize,
     apply_focus: FocusHandle,
+    recheck_focus: FocusHandle,
     cancel_focus: FocusHandle,
     running: bool,
     error: Option<String>,
     _subscriptions: Vec<Subscription>,
     _capture: Task<()>,
+}
+
+#[derive(Default)]
+struct Preview {
+    rows: Vec<Row>,
+    conflicts: usize,
+    invalid: usize,
+    changed: usize,
+}
+
+impl Preview {
+    fn new(sources: &[Entry], listing: &Listing, rule: &Rule, counter_valid: bool) -> Self {
+        let mut preview = Self {
+            rows: batch_rename::preview(sources, &listing.names, rule),
+            ..Self::default()
+        };
+        for row in &mut preview.rows {
+            if listing.changed.contains(&row.old) {
+                row.status = Status::Invalid("Entry changed since the dialog opened".into());
+            } else if !counter_valid {
+                row.status = Status::Invalid("Counter start must be a whole number".into());
+                row.new = None;
+            }
+            match row.status {
+                Status::Renamed => preview.changed += 1,
+                Status::Conflict(_) => preview.conflicts += 1,
+                Status::Invalid(_) => preview.invalid += 1,
+                Status::Unchanged => {}
+            }
+        }
+        preview
+    }
 }
 
 impl EventEmitter<Event> for Dialog {}
@@ -55,6 +89,7 @@ impl Dialog {
         dir: PathBuf,
         sources: Vec<Entry>,
         rule: Rule,
+        pane: &Entity<Pane>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -100,6 +135,21 @@ impl Dialog {
                 dialog.rule_changed(cx);
             }
         }));
+        let watched_dir = dir.clone();
+        let mut loading = matches!(pane.read(cx).load_state(), LoadState::Loading { .. });
+        subscriptions.push(cx.observe(pane, move |dialog, pane, cx| {
+            let pane = pane.read(cx);
+            let was_loading = std::mem::replace(
+                &mut loading,
+                matches!(pane.load_state(), LoadState::Loading { .. }),
+            );
+            if was_loading
+                && matches!(pane.load_state(), LoadState::Ready { .. })
+                && pane.dir() == watched_dir
+            {
+                dialog.recheck(false, cx);
+            }
+        }));
         let names: Vec<_> = sources.iter().map(|entry| entry.raw_name.clone()).collect();
         let capture = cx.spawn(async move |this, cx| {
             let result = cx
@@ -110,13 +160,12 @@ impl Dialog {
                     Ok(snapshot) => dialog.snapshot = Some(Arc::new(snapshot)),
                     Err(error) => dialog.error = Some(error.to_string()),
                 }
-                dialog.rebuild_preview();
-                cx.notify();
+                dialog.rebuild_preview(cx);
             })
             .ok();
         });
-        let mut dialog = Self {
-            sources,
+        Self {
+            sources: sources.into(),
             template,
             find,
             replace,
@@ -127,22 +176,22 @@ impl Dialog {
             counter_valid: true,
             snapshot: None,
             updated_listing: None,
-            rows: Vec::new(),
-            conflicts: 0,
-            invalid: 0,
-            changed: 0,
+            preview: Preview::default(),
+            preview_generation: 0,
+            preview_task: None,
+            recheck_task: None,
+            recheck_pending: None,
             scroll: UniformListScrollHandle::new(),
             preview_focus: cx.focus_handle(),
             preview_cursor: 0,
             apply_focus: cx.focus_handle(),
+            recheck_focus: cx.focus_handle(),
             cancel_focus: cx.focus_handle(),
             running: false,
             error: None,
             _subscriptions: subscriptions,
             _capture: capture,
-        };
-        dialog.rebuild_preview();
-        dialog
+        }
     }
 
     fn update_inputs(&mut self, cx: &mut Context<Self>) {
@@ -161,51 +210,107 @@ impl Dialog {
         if self.snapshot.is_some() && self.updated_listing.is_some() {
             self.error = None;
         }
-        self.rebuild_preview();
+        self.rebuild_preview(cx);
+    }
+
+    fn rebuild_preview(&mut self, cx: &mut Context<Self>) {
+        self.preview_generation += 1;
+        self.start_preview(cx);
         cx.notify();
     }
 
-    fn rebuild_preview(&mut self) {
-        let listing = self
-            .updated_listing
-            .as_ref()
-            .or_else(|| self.snapshot.as_ref().map(|snapshot| &snapshot.listing));
-        let empty = HashSet::new();
-        self.rows = batch_rename::preview(
-            &self.sources,
-            listing.map_or(&empty, |listing| &listing.names),
-            &self.rule,
-        );
-        self.conflicts = 0;
-        self.invalid = 0;
-        self.changed = 0;
-        for row in &mut self.rows {
-            if listing.is_some_and(|listing| listing.changed.contains(&row.old)) {
-                row.status = Status::Invalid("Entry changed since the dialog opened".into());
-            } else if !self.counter_valid {
-                row.status = Status::Invalid("Counter start must be a whole number".into());
-                row.new = None;
-            }
-            match row.status {
-                Status::Renamed => self.changed += 1,
-                Status::Conflict(_) => self.conflicts += 1,
-                Status::Invalid(_) => self.invalid += 1,
-                Status::Unchanged => {}
-            }
+    fn start_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.snapshot.clone() else {
+            return;
+        };
+        // Keep one worker in flight. Its completion starts only the latest requested preview.
+        if self.preview_task.is_some() {
+            return;
         }
+        let generation = self.preview_generation;
+        let listing = self.updated_listing.clone();
+        let sources = self.sources.clone();
+        let rule = self.rule.clone();
+        let counter_valid = self.counter_valid;
+        self.preview_task = Some(cx.spawn(async move |this, cx| {
+            let preview = cx
+                .background_spawn(async move {
+                    Preview::new(
+                        &sources,
+                        listing.as_deref().unwrap_or(&snapshot.listing),
+                        &rule,
+                        counter_valid,
+                    )
+                })
+                .await;
+            this.update(cx, |dialog, cx| {
+                dialog.preview_task = None;
+                if dialog.preview_generation == generation {
+                    dialog.preview = preview;
+                    cx.notify();
+                } else {
+                    dialog.start_preview(cx);
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn can_recheck(&self) -> bool {
+        !self.running && self.snapshot.is_some()
+    }
+
+    fn recheck(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if !self.can_recheck() {
+            return;
+        }
+        if self.recheck_task.is_some() {
+            self.recheck_pending = Some(manual || self.recheck_pending.unwrap_or(false));
+            return;
+        }
+        let Some(snapshot) = self.snapshot.clone() else {
+            return;
+        };
+        self.recheck_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async move { snapshot.observe() }).await;
+            this.update(cx, |dialog, cx| {
+                dialog.recheck_task = None;
+                if let Some(pending_manual) = dialog.recheck_pending.take() {
+                    dialog.recheck(manual || pending_manual, cx);
+                    return;
+                }
+                match result {
+                    Ok(listing) => {
+                        if manual {
+                            dialog.error = None;
+                        }
+                        dialog.updated_listing = Some(Arc::new(listing));
+                        dialog.rebuild_preview(cx);
+                    }
+                    Err(error) => {
+                        dialog.error.get_or_insert_with(|| error.to_string());
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        }));
+        cx.notify();
     }
 
     fn can_apply(&self) -> bool {
         !self.running
             && self.snapshot.is_some()
-            && self.changed > 0
-            && self.invalid + self.conflicts == 0
+            && self.preview_task.is_none()
+            && self.recheck_task.is_none()
+            && self.preview.changed > 0
+            && self.preview.invalid + self.preview.conflicts == 0
     }
 
     fn apply(&mut self, cx: &mut Context<Self>) {
         if self.can_apply()
             && let Some(snapshot) = self.snapshot.clone()
-            && let Some(plan) = Plan::from_preview(&self.rows)
+            && let Some(plan) = Plan::from_preview(&self.preview.rows)
         {
             cx.emit(Event::Apply { snapshot, plan });
         }
@@ -231,9 +336,10 @@ impl Dialog {
     ) {
         self.running = false;
         self.error = Some(error);
-        self.updated_listing = listing;
-        self.rebuild_preview();
-        cx.notify();
+        if let Some(listing) = listing {
+            self.updated_listing = Some(Arc::new(listing));
+        }
+        self.rebuild_preview(cx);
     }
 
     fn tab(&self, backwards: bool, window: &mut Window, cx: &mut Context<Self>) {

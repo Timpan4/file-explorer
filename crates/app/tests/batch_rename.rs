@@ -1,6 +1,6 @@
 //! Drive the batch rename dialog and list through the real Workspace keymap.
 
-use file_explorer::Workspace;
+use file_explorer::{Workspace, pane::LoadState};
 use gpui_kit::base::{Root, test_support::texts};
 use gpui_kit::{AppContext as _, Entity, KeyUpEvent, Keystroke, TestAppContext, VisualTestContext};
 use std::fs;
@@ -196,6 +196,53 @@ fn apply_revalidation_updates_the_preview_for_a_new_sibling(cx: &mut TestAppCont
         folder.path(),
         &[("a", "a"), ("b", "b"), ("new-2", "outside")],
     );
+}
+
+#[gpui_kit::test]
+fn a_deleted_sibling_clears_the_conflict_after_recheck_and_pane_reload(cx: &mut TestAppContext) {
+    let (folder, workspace, cx) = open(cx, &["a", "b", "new-2"]);
+    keys(cx, "down shift-down f2");
+    type_text(cx, "new-{n}");
+    assert!(painted(cx, "Resolve 1 conflicting name to apply"));
+
+    let sibling = folder.path().join("new-2");
+    fs::remove_file(&sibling).unwrap();
+    keys(cx, "shift-tab shift-tab enter");
+    assert!(painted(cx, "2 of 2 names will change"));
+
+    let pane = cx.update(|_, cx| workspace.read(cx).active_pane(cx));
+    fs::write(&sibling, "outside").unwrap();
+    cx.update(|_, cx| pane.update(cx, |pane, cx| pane.refresh(cx)));
+    cx.run_until_parked();
+    assert!(painted(cx, "Resolve 1 conflicting name to apply"));
+
+    fs::remove_file(&sibling).unwrap();
+    cx.update(|_, cx| pane.update(cx, |pane, cx| pane.refresh(cx)));
+    cx.run_until_parked();
+    assert!(painted(cx, "2 of 2 names will change"));
+    keys(cx, "tab tab enter");
+    assert_contents(folder.path(), &[("new-1", "a"), ("new-2", "b")]);
+}
+
+#[gpui_kit::test]
+fn undo_reload_keeps_a_selection_made_after_the_reload_started(cx: &mut TestAppContext) {
+    let (folder, workspace, cx) = open(cx, &["a", "b", "z-keep"]);
+    keys(cx, "down shift-down f2");
+    type_text(cx, "new-{n}");
+    keys(cx, "enter");
+    assert_eq!(selected(&workspace, cx), ["new-1", "new-2"]);
+
+    let pane = cx.update(|_, cx| workspace.read(cx).active_pane(cx));
+    cx.update(|window, cx| window.dispatch_keystroke(Keystroke::parse("ctrl-z").unwrap(), cx));
+    while !cx.update(|_, cx| matches!(pane.read(cx).load_state(), LoadState::Loading { .. })) {
+        assert!(cx.executor().tick(), "undo should start a pane reload");
+    }
+    assert_contents(
+        folder.path(),
+        &[("a", "a"), ("b", "b"), ("z-keep", "z-keep")],
+    );
+    keys(cx, "end");
+    assert_eq!(selected(&workspace, cx), ["z-keep"]);
 }
 
 #[gpui_kit::test]

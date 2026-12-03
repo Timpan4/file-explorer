@@ -13,7 +13,13 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 static NEXT_BATCH: AtomicU64 = AtomicU64::new(0);
 
-type Identity = (u64, u64);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Identity {
+    dev: u64,
+    ino: u64,
+    #[cfg(target_os = "linux")]
+    birth: Option<(i64, u32)>,
+}
 
 #[derive(Debug)]
 pub struct Snapshot {
@@ -137,7 +143,7 @@ impl Snapshot {
             plan,
             cancel,
             #[cfg(test)]
-            &mut |_, _| {},
+            &mut |_, _, _| {},
         )?;
         let identities = plan
             .renames()
@@ -168,7 +174,7 @@ impl Undo {
             &self.plan,
             cancel,
             #[cfg(test)]
-            &mut |_, _| {},
+            &mut |_, _, _| {},
         )
     }
 }
@@ -205,7 +211,16 @@ impl Folder {
         )
         .map(File::from)
         .map_err(|error| error_at(error.into()))?;
-        let identity = identity(&dir.metadata().map_err(error_at)?);
+        #[cfg(target_os = "linux")]
+        let identity = identity_at(
+            &dir,
+            OsStr::new(""),
+            rustix::fs::AtFlags::EMPTY_PATH,
+            || dir.metadata(),
+        );
+        #[cfg(not(target_os = "linux"))]
+        let identity = dir.metadata().map(|metadata| identity(&metadata));
+        let identity = identity.map_err(error_at)?;
         #[cfg(target_os = "linux")]
         let access = {
             use std::os::fd::AsRawFd as _;
@@ -231,7 +246,16 @@ impl Folder {
     }
 
     fn entry_identity(&self, name: &OsStr) -> io::Result<Identity> {
-        fs::symlink_metadata(self.access.join(name)).map(|metadata| identity(&metadata))
+        let metadata = || fs::symlink_metadata(self.access.join(name));
+        #[cfg(target_os = "linux")]
+        return identity_at(
+            &self._dir,
+            name,
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+            metadata,
+        );
+        #[cfg(not(target_os = "linux"))]
+        metadata().map(|metadata| identity(&metadata))
     }
 
     fn show(&self, name: &OsStr) -> String {
@@ -240,7 +264,42 @@ impl Folder {
 }
 
 fn identity(metadata: &Metadata) -> Identity {
-    (metadata.dev(), metadata.ino())
+    Identity {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+        #[cfg(target_os = "linux")]
+        birth: None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn identity_at(
+    dir: &File,
+    name: &OsStr,
+    flags: rustix::fs::AtFlags,
+    metadata: impl FnOnce() -> io::Result<Metadata>,
+) -> io::Result<Identity> {
+    use rustix::fs::{StatxFlags, makedev, statx};
+    use rustix::io::Errno;
+
+    match statx(dir, name, flags, StatxFlags::INO | StatxFlags::BTIME) {
+        Ok(stat) => Ok(Identity {
+            dev: makedev(stat.stx_dev_major, stat.stx_dev_minor),
+            ino: stat.stx_ino,
+            birth: StatxFlags::from_bits_retain(stat.stx_mask)
+                .contains(StatxFlags::BTIME)
+                .then_some((stat.stx_btime.tv_sec, stat.stx_btime.tv_nsec)),
+        }),
+        Err(Errno::NOSYS | Errno::OPNOTSUPP) => metadata().map(|metadata| identity(&metadata)),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RenamePhase {
+    Before,
+    After,
 }
 
 struct Move<'a> {
@@ -250,11 +309,11 @@ struct Move<'a> {
 }
 
 impl<'a> Move<'a> {
-    fn inverse(&self, identity: Identity) -> Self {
+    fn inverse(&self) -> Self {
         Self {
             from: self.to,
             to: self.from,
-            identity,
+            identity: self.identity,
         }
     }
 
@@ -269,67 +328,24 @@ impl<'a> Move<'a> {
     fn run(
         &self,
         folder: &Folder,
-        #[cfg(test)] before_rename: &mut dyn FnMut(&Path, &Path),
-    ) -> Result<(), StepError> {
+        #[cfg(test)] on_rename: &mut dyn FnMut(RenamePhase, &Path, &Path),
+    ) -> Result<(), String> {
         let from = folder.access.join(self.from);
         let to = folder.access.join(self.to);
         match folder.entry_identity(self.from) {
             Ok(actual) if actual == self.identity => {}
-            Ok(_) => return Err(StepError::Before("source changed".into())),
-            Err(error) => return Err(StepError::Before(format!("cannot check source: {error}"))),
+            Ok(_) => return Err("source changed".into()),
+            Err(error) => return Err(format!("cannot check source: {error}")),
         }
         #[cfg(test)]
-        before_rename(&from, &to);
-        rename_noreplace(&from, &to).map_err(|error| StepError::Before(error.to_string()))?;
+        on_rename(RenamePhase::Before, &from, &to);
+        rename_noreplace(&from, &to).map_err(|error| error.to_string())?;
+        #[cfg(test)]
+        on_rename(RenamePhase::After, &from, &to);
         match folder.entry_identity(self.to) {
             Ok(actual) if actual == self.identity => Ok(()),
-            Ok(actual) => Err(StepError::After(
-                Some(actual),
-                "entry changed during rename".into(),
-            )),
-            Err(error) => Err(StepError::After(
-                None,
-                format!("cannot verify renamed entry: {error}"),
-            )),
-        }
-    }
-
-    fn reverse(&self, folder: &Folder, identity: Identity, errors: &mut Vec<String>) {
-        let reverse = self.inverse(identity);
-        match reverse.run(
-            folder,
-            #[cfg(test)]
-            &mut |_, _| {},
-        ) {
-            Ok(()) => {}
-            Err(StepError::Before(reason) | StepError::After(None, reason)) => {
-                errors.push(reverse.show(folder, reason))
-            }
-            Err(StepError::After(Some(actual), reason)) => {
-                errors.push(reverse.show(folder, reason));
-                // A rollback can race too. Put the unexpected entry back once,
-                // checking both ends, and report any failure of that recovery.
-                if let Err(failure) = reverse.inverse(actual).run(
-                    folder,
-                    #[cfg(test)]
-                    &mut |_, _| {},
-                ) {
-                    errors.push(self.show(folder, failure.reason()));
-                }
-            }
-        }
-    }
-}
-
-enum StepError {
-    Before(String),
-    After(Option<Identity>, String),
-}
-
-impl StepError {
-    fn reason(&self) -> &str {
-        match self {
-            Self::Before(reason) | Self::After(_, reason) => reason,
+            Ok(_) => Err("entry changed during rename".into()),
+            Err(error) => Err(format!("entry changed during rename: {error}")),
         }
     }
 }
@@ -339,7 +355,7 @@ fn execute(
     identities: &HashMap<OsString, Identity>,
     plan: &Plan,
     cancel: &CancelFlag,
-    #[cfg(test)] before_rename: &mut dyn FnMut(&Path, &Path),
+    #[cfg(test)] on_rename: &mut dyn FnMut(RenamePhase, &Path, &Path),
 ) -> Result<(), Error> {
     if cancel.load(Relaxed) {
         return Err(Error::cancelled());
@@ -366,28 +382,15 @@ fn execute(
                 to: resolve(step.to),
                 identity: identities[&rename.old],
             };
-            match movement.run(
-                &folder,
-                #[cfg(test)]
-                before_rename,
-            ) {
-                Ok(()) => done.push(movement),
-                Err(failure) => {
-                    let mut error = Error::problem(movement.show(&folder, failure.reason()));
-                    if let StepError::After(actual, _) = failure {
-                        if let Some(actual) = actual {
-                            movement.reverse(&folder, actual, &mut error.rollback);
-                        } else {
-                            error.rollback.push(
-                                movement
-                                    .inverse(movement.identity)
-                                    .show(&folder, "cannot identify the entry to restore"),
-                            );
-                        }
-                    }
-                    return Err(error);
-                }
-            }
+            movement
+                .run(
+                    &folder,
+                    #[cfg(test)]
+                    on_rename,
+                )
+                .map_err(|reason| Error::problem(movement.show(&folder, reason)))?;
+            // Only a move verified at both names is eligible for rollback.
+            done.push(movement);
         }
         if cancel.load(Relaxed) {
             Err(Error::cancelled())
@@ -397,7 +400,14 @@ fn execute(
     })();
     result.map_err(|mut error| {
         for movement in done.iter().rev() {
-            movement.reverse(&folder, movement.identity, &mut error.rollback);
+            let reverse = movement.inverse();
+            if let Err(reason) = reverse.run(
+                &folder,
+                #[cfg(test)]
+                on_rename,
+            ) {
+                error.rollback.push(reverse.show(&folder, reason));
+            }
         }
         error
     })
