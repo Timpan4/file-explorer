@@ -134,7 +134,18 @@ impl SearchMenu {
         rows.iter().position(|row| *row == Row::Item(active))
     }
 
+    /// The open submenu's highlight, closing the submenu first if its trigger has
+    /// left the visible list, for example after the window shrank without a scroll.
+    fn live_submenu(&mut self, cx: &mut Context<Self>) -> Option<usize> {
+        if self.submenu_active.is_some() && self.visible_active_bounds().is_none() {
+            self.submenu_active = None;
+            cx.notify();
+        }
+        self.submenu_active
+    }
+
     fn step(&mut self, down: bool, cx: &mut Context<Self>) {
+        self.live_submenu(cx);
         let specs: Vec<_> = self.items.iter().map(Item::spec).collect();
         let (rows, active, scroll) = if self.submenu_active.is_some() {
             (
@@ -308,13 +319,13 @@ impl Render for SearchMenu {
             }))
             .capture_action(cx.listener(|menu, _: &InputEnter, _, cx| {
                 cx.stop_propagation();
-                if let Some(index) = menu.submenu_active.or(menu.active) {
+                if let Some(index) = menu.live_submenu(cx).or(menu.active) {
                     menu.run(index, cx);
                 }
             }))
             .capture_action(cx.listener(|menu, _: &ToggleMenuPin, _, cx| {
                 cx.stop_propagation();
-                if let Some(index) = menu.submenu_active.or(menu.active) {
+                if let Some(index) = menu.live_submenu(cx).or(menu.active) {
                     menu.toggle_pin(index, cx);
                 }
             }))
