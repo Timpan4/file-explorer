@@ -53,7 +53,7 @@ pub(super) fn read_with_limits(
     };
     match format {
         Format::Zip => read_zip(file, path, limits.entries),
-        Format::Tar => read_tar(file, path, cancel, limits.entries),
+        Format::Tar => read_plain_tar(file, path, cancel, limits),
         Format::Gzip => read_compressed_tar(MultiGzDecoder::new(file), path, cancel, limits),
         Format::Xz => read_compressed_tar(
             XzReader::new_mem_limit(file, true, 256 * 1024),
@@ -74,12 +74,14 @@ fn read_zip<R: Read + Seek>(
     entry_limit: usize,
 ) -> io::Result<Index> {
     let cancel = file.cancel;
-    let archive = zip::ZipArchive::new(file)?;
+    // The iterable reader parses one central-directory record at a time and
+    // keeps duplicate names, so the cap counts every record before parsing any.
+    let mut archive = zip::unstable::read::ZipIterable::try_new(file, Default::default())?;
     let mut index = Index::new(entry_limit);
     index.check_entry_count(archive.len())?;
-    for number in 0..archive.len() {
+    for member in archive.files()? {
         cancellation_error(cancel)?;
-        let member = archive.by_index_data(number)?;
+        let member = member?;
         let kind = if member.is_symlink() {
             EntryKind::Symlink
         } else if member.is_dir() {
@@ -111,33 +113,50 @@ fn read_zip<R: Read + Seek>(
     Ok(index)
 }
 
+fn read_plain_tar(
+    file: CancelReader<'_, BufReader<File>>,
+    path: &Path,
+    cancel: &CancelFlag,
+    limits: Limits,
+) -> io::Result<Index> {
+    let end = file.inner.get_ref().metadata()?.len();
+    let stream = TarStream::new(
+        decoded(file, cancel, limits.decoded_bytes),
+        cancel,
+        seek_forward,
+    )
+    .with_end(end);
+    let (index, _) = read_tar(stream, path, cancel, limits.entries)?;
+    Ok(index)
+}
+
 fn read_compressed_tar(
     decoder: impl Read,
     path: &Path,
     cancel: &CancelFlag,
     limits: Limits,
 ) -> io::Result<Index> {
-    let reader = DecodedReader {
-        inner: decoder,
+    let stream = TarStream::new(
+        decoded(decoder, cancel, limits.decoded_bytes),
         cancel,
-        limit: limits.decoded_bytes,
-        remaining: limits.decoded_bytes,
-    };
-    read_tar(reader, path, cancel, limits.entries)
+        read_forward,
+    );
+    let (index, mut rest) = read_tar(stream, path, cancel, limits.entries)?;
+    // The tar iterator stops at the terminator. Finish reading to validate the
+    // compression stream's trailer, including checksums.
+    io::copy(&mut rest, &mut io::sink())?;
+    Ok(index)
 }
 
-fn read_tar(
-    mut reader: impl Read,
+fn read_tar<R: Read>(
+    stream: TarStream<'_, R>,
     path: &Path,
     cancel: &CancelFlag,
     entry_limit: usize,
-) -> io::Result<Index> {
-    // A tar stream needs at least one header or end-of-archive block.
-    let mut first = [0; 512];
-    reader.read_exact(&mut first)?;
-    let mut archive = tar::Archive::new(first.as_slice().chain(reader));
+) -> io::Result<(Index, R)> {
+    let mut archive = tar::Archive::new(stream);
     let mut index = Index::new(entry_limit);
-    for member in archive.entries()? {
+    for member in archive.entries_with_seek()? {
         cancellation_error(cancel)?;
         let member = member?;
         let header = member.header();
@@ -163,10 +182,134 @@ fn read_tar(
             path,
         )?;
     }
-    // The tar iterator stops at the terminator. Finish reading to validate the
-    // compression stream's trailer, including checksums.
-    io::copy(&mut archive.into_inner(), &mut io::sink())?;
-    Ok(index)
+    let stream = archive.into_inner();
+    // A tar stream needs at least one header or end-of-archive block.
+    if stream.position < BLOCK {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "failed to fill whole buffer",
+        ));
+    }
+    Ok((index, stream.inner))
+}
+
+fn decoded<R: Read>(inner: R, cancel: &CancelFlag, limit: u64) -> DecodedReader<'_, R> {
+    DecodedReader {
+        inner,
+        cancel,
+        limit,
+        remaining: limit,
+    }
+}
+
+const BLOCK: u64 = 512;
+// GNU long names and links and PAX records are buffered whole by the parser.
+// Real ones are a few kilobytes.
+const RECORD_LIMIT: u64 = 1024 * 1024;
+
+/// Feeds the tar parser through `entries_with_seek`, which skips every member
+/// body with a forward seek before it reads the next header. Every read
+/// between two seeks is therefore a header or an extension record that the
+/// parser buffers, and a bound on those reads bounds its memory.
+struct TarStream<'a, R> {
+    inner: R,
+    cancel: &'a CancelFlag,
+    forward: fn(&mut R, u64) -> io::Result<()>,
+    position: u64,
+    end: Option<u64>,
+    since_seek: u64,
+    record_limit: u64,
+}
+
+impl<'a, R: Read> TarStream<'a, R> {
+    fn new(inner: R, cancel: &'a CancelFlag, forward: fn(&mut R, u64) -> io::Result<()>) -> Self {
+        Self {
+            inner,
+            cancel,
+            forward,
+            position: 0,
+            end: None,
+            since_seek: 0,
+            record_limit: RECORD_LIMIT,
+        }
+    }
+
+    fn with_end(self, end: u64) -> Self {
+        Self {
+            end: Some(end),
+            ..self
+        }
+    }
+}
+
+impl<R: Read> Read for TarStream<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        cancellation_error(self.cancel)?;
+        // One header block plus one record, and one byte to detect an overrun.
+        let allowed = (BLOCK + self.record_limit).saturating_sub(self.since_seek) + 1;
+        let request = buf
+            .len()
+            .min(usize::try_from(allowed).unwrap_or(usize::MAX));
+        let count = self.inner.read(&mut buf[..request])?;
+        self.since_seek += count as u64;
+        if self.since_seek > BLOCK + self.record_limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "TAR extension body limit of {} bytes exceeded",
+                    self.record_limit
+                ),
+            ));
+        }
+        self.position += count as u64;
+        Ok(count)
+    }
+}
+
+impl<R: Read> Seek for TarStream<'_, R> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        cancellation_error(self.cancel)?;
+        let SeekFrom::Current(amount) = pos else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "tar streams only seek forward",
+            ));
+        };
+        let amount = u64::try_from(amount).map_err(|_| {
+            io::Error::new(io::ErrorKind::Unsupported, "tar streams only seek forward")
+        })?;
+        let target = self
+            .position
+            .checked_add(amount)
+            .filter(|target| self.end.is_none_or(|end| *target <= end))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF during skip")
+            })?;
+        (self.forward)(&mut self.inner, amount)?;
+        self.position = target;
+        self.since_seek = 0;
+        Ok(target)
+    }
+}
+
+fn seek_forward(
+    reader: &mut DecodedReader<'_, CancelReader<'_, BufReader<File>>>,
+    amount: u64,
+) -> io::Result<()> {
+    let amount = i64::try_from(amount)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "seek position out of bounds"))?;
+    reader.inner.inner.seek_relative(amount)
+}
+
+fn read_forward<R: Read>(reader: &mut R, amount: u64) -> io::Result<()> {
+    let skipped = io::copy(&mut reader.take(amount), &mut io::sink())?;
+    if skipped < amount {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "unexpected EOF during skip",
+        ));
+    }
+    Ok(())
 }
 
 struct DecodedReader<'a, R> {

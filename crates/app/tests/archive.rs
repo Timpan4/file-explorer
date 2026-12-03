@@ -344,7 +344,11 @@ async fn paste_works_during_refresh_of_an_empty_zip_named_folder(cx: &mut TestAp
         assert_eq!(workspace.active_panel().read(cx).action_error(), None);
         workspace.file_operations().clone()
     });
-    cx.condition(&queue, |queue, _| !queue.is_busy()).await;
+    // The paste reaches the queue through the ordered dispatch, so idle alone
+    // can be observed before the job starts.
+    let pasted = destination.join("photo.txt");
+    cx.condition(&queue, |queue, _| !queue.is_busy() && pasted.exists())
+        .await;
     cx.run_until_parked();
 
     assert!(cx.debug_bounds("file-row-photo.txt").is_some());

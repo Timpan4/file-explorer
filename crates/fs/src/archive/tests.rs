@@ -1,6 +1,6 @@
 use super::*;
 use file_explorer_core::EntryKind;
-use std::io::{Cursor, Write as _};
+use std::io::{Cursor, Read as _, Write as _};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -298,6 +298,136 @@ fn compressed_tar_readers_enforce_the_decoded_budget() {
             );
         }
     }
+}
+
+#[test]
+fn plain_tar_seeks_over_member_bodies() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("large.tar");
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o644);
+    header.set_size(8 * 1024 * 1024);
+    header.set_entry_type(tar::EntryType::Regular);
+    tar.append_data(
+        &mut header,
+        "large.bin",
+        std::io::repeat(0).take(8 * 1024 * 1024),
+    )
+    .unwrap();
+    fs::write(&path, tar.into_inner().unwrap()).unwrap();
+    let read = |file| {
+        readers::read_with_limits(
+            file,
+            &path,
+            Format::Tar,
+            &CancelFlag::default(),
+            readers::Limits {
+                entries: 1,
+                decoded_bytes: 4096,
+            },
+        )
+    };
+    let index = read(fs::File::open(&path).unwrap()).unwrap();
+    let rows = index.list(0, &CancelFlag::default()).unwrap();
+    assert_eq!(rows[0].name, "large.bin");
+
+    // A body that runs past the end of the file is a truncated archive.
+    let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_len(4096).unwrap();
+    let Err(error) = read(fs::File::open(&path).unwrap()) else {
+        panic!("accepted a truncated tar");
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+}
+
+#[test]
+fn oversized_tar_extension_bodies_are_rejected() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("extension.tar");
+    let limit = 1024 * 1024;
+    // The parser buffers these bodies. It yields a global PAX header as an
+    // ordinary member and seeks over its body.
+    for kind in [
+        tar::EntryType::GNULongName,
+        tar::EntryType::GNULongLink,
+        tar::EntryType::XHeader,
+    ] {
+        let archive = |size| {
+            let mut tar = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_ustar();
+            header.set_entry_type(kind);
+            header.set_size(size as u64);
+            header.set_cksum();
+            tar.append(&header, std::io::repeat(b'a').take(size as u64))
+                .unwrap();
+            let mut bytes = tar.into_inner().unwrap();
+            bytes.truncate(bytes.len() - 1024);
+            bytes.extend(tar_with(&["readme.txt"]));
+            bytes
+        };
+        fs::write(&path, archive(limit)).unwrap();
+        assert!(
+            list_location(&path, &CancelFlag::default()).is_ok(),
+            "{kind:?}"
+        );
+        fs::write(&path, archive(limit + 1)).unwrap();
+        let Err(FsError::Archive { reason, .. }) = list_location(&path, &CancelFlag::default())
+        else {
+            panic!("accepted an oversized {kind:?} extension");
+        };
+        assert_eq!(
+            reason,
+            format!("TAR extension body limit of {limit} bytes exceeded")
+        );
+    }
+}
+
+#[test]
+fn zip_entry_budget_counts_duplicate_central_directory_records() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("duplicate.zip");
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    zip.start_file("same.txt", options).unwrap();
+    zip.write_all(BODY).unwrap();
+    zip.start_file("next.txt", options).unwrap();
+    zip.write_all(b"longer").unwrap();
+    let mut bytes = zip.finish().unwrap().into_inner();
+    // The writer rejects duplicate names. Rename the second record in both headers.
+    let offsets: Vec<_> = bytes
+        .windows(8)
+        .enumerate()
+        .filter_map(|(offset, name)| (name == b"next.txt").then_some(offset))
+        .collect();
+    assert_eq!(offsets.len(), 2);
+    for offset in offsets {
+        bytes[offset..offset + 8].copy_from_slice(b"same.txt");
+    }
+    fs::write(&path, bytes).unwrap();
+    let read = |entries| {
+        readers::read_with_limits(
+            fs::File::open(&path).unwrap(),
+            &path,
+            Format::Zip,
+            &CancelFlag::default(),
+            readers::Limits {
+                entries,
+                decoded_bytes: u64::MAX,
+            },
+        )
+    };
+    let index = read(2).unwrap();
+    let rows = index.list(0, &CancelFlag::default()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name, "same.txt");
+    let metadata = index.metadata(0, &rows, &CancelFlag::default()).unwrap();
+    assert_eq!(metadata[0].unwrap().size, 6);
+    let Err(error) = read(1) else {
+        panic!("accepted two central-directory records under a one-member limit");
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "entry limit of 1 exceeded");
 }
 
 #[test]
