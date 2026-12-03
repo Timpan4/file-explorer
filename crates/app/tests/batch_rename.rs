@@ -4,7 +4,6 @@ use file_explorer::{
     Workspace,
     pane::{LoadState, Pane},
 };
-use file_explorer_core::batch_rename::Rule;
 use gpui_kit::base::{Root, test_support::texts};
 use gpui_kit::{
     AppContext as _, Entity, KeyUpEvent, Keystroke, TestAppContext, VisualTestContext, px, size,
@@ -238,9 +237,7 @@ fn replacing_a_listed_entry_on_open_blocks_apply(cx: &mut TestAppContext) {
     assert!(cx.update(|_, cx| workspace.read(cx).overlay_open()));
 }
 
-#[gpui_kit::test]
-fn applying_waits_for_the_panes_metadata_pass(cx: &mut TestAppContext) {
-    let (folder, workspace, cx) = open_before_listing(cx, &["a.txt", "b.txt"]);
+fn select_before_metadata(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
     let pane = cx.update(|_, cx| workspace.read(cx).active_pane(cx));
     while cx.update(|_, cx| pane.read(cx).entries().is_empty()) {
         assert!(cx.executor().tick(), "the first listing pass should finish");
@@ -253,26 +250,60 @@ fn applying_waits_for_the_panes_metadata_pass(cx: &mut TestAppContext) {
                 .all(|entry| entry.identity.is_none())
         );
         pane.update(cx, |pane, cx| pane.select_all(cx));
-        workspace.update(cx, |workspace, cx| {
-            workspace.open_batch_rename(
-                Rule {
-                    template: "new-{n}".into(),
-                    ..Rule::default()
-                },
-                window,
-                cx,
-            );
-        });
+        workspace
+            .read(cx)
+            .active_panel()
+            .clone()
+            .update(cx, |panel, cx| {
+                panel.focus_list(window, cx);
+            });
+        window.draw(cx).clear(cx);
     });
-    assert!(painted(cx, "Waiting for file details"));
-    cx.update(|window, cx| window.dispatch_keystroke(Keystroke::parse("enter").unwrap(), cx));
-    assert_contents(folder.path(), &[("a.txt", "a.txt"), ("b.txt", "b.txt")]);
+}
+
+#[gpui_kit::test]
+fn f2_refuses_batch_rename_while_metadata_is_pending(cx: &mut TestAppContext) {
+    let (_folder, workspace, cx) = open_before_listing(cx, &["a.txt", "b.txt"]);
+    select_before_metadata(&workspace, cx);
+    cx.update(|window, cx| window.dispatch_keystroke(Keystroke::parse("f2").unwrap(), cx));
+    assert!(!cx.update(|_, cx| workspace.read(cx).overlay_open()));
+    assert!(painted(cx, "file details are still loading"));
+}
+
+#[gpui_kit::test]
+fn a_replacement_between_listing_passes_requires_a_new_batch_rename(cx: &mut TestAppContext) {
+    let (folder, workspace, cx) = open_before_listing(cx, &["a.txt", "b.txt"]);
+    select_before_metadata(&workspace, cx);
+    fs::rename(folder.path().join("a.txt"), folder.path().join("aside")).unwrap();
+    fs::write(folder.path().join("a.txt"), "replacement").unwrap();
+    cx.update(|window, cx| window.dispatch_keystroke(Keystroke::parse("f2").unwrap(), cx));
     cx.run_until_parked();
+
+    // Apply would be reachable here if the dialog adopted the replacement's identity.
+    if cx.update(|_, cx| workspace.read(cx).overlay_open()) {
+        type_text(cx, "new-{n}");
+        keys(cx, "enter");
+    }
+    assert_contents(
+        folder.path(),
+        &[
+            ("a.txt", "replacement"),
+            ("aside", "a.txt"),
+            ("b.txt", "b.txt"),
+        ],
+    );
+
+    keys(cx, "f2");
+    type_text(cx, "new-{n}");
     assert!(painted(cx, "2 of 2 names will change"));
     keys(cx, "enter");
     assert_contents(
         folder.path(),
-        &[("new-1.txt", "a.txt"), ("new-2.txt", "b.txt")],
+        &[
+            ("aside", "a.txt"),
+            ("new-1.txt", "replacement"),
+            ("new-2.txt", "b.txt"),
+        ],
     );
 }
 

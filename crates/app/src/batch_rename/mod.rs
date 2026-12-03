@@ -129,8 +129,22 @@ impl Workspace {
         if sources.len() < 2 {
             return;
         }
+        let Some(expected) = sources
+            .iter()
+            .map(|entry| Some((entry.raw_name.clone(), entry.identity?)))
+            .collect::<Option<_>>()
+        else {
+            self.active_panel().update(cx, |panel, cx| {
+                panel.show_action_error(
+                    "Batch rename: file details are still loading. Try again in a moment.".into(),
+                    cx,
+                );
+            });
+            return;
+        };
         let dir = active.dir().to_owned();
-        let view = cx.new(|cx| Dialog::new(dir.clone(), sources, rule, &pane, window, cx));
+        let view =
+            cx.new(|cx| Dialog::new(dir.clone(), sources, expected, rule, &pane, window, cx));
         let subscription = cx.subscribe_in(
             &view,
             window,

@@ -20,8 +20,6 @@ impl Dialog {
             (error.clone(), true)
         } else if self.running {
             ("Renaming…".into(), false)
-        } else if !self.has_details() {
-            ("Waiting for file details".into(), false)
         } else if self.snapshot.is_none() {
             ("Checking selected entries…".into(), false)
         } else if self.recheck_task.is_some() {

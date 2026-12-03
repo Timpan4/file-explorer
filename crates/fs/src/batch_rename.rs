@@ -92,7 +92,7 @@ impl Snapshot {
             }
             match folder.entry_identity(source) {
                 Ok(actual) if matches_identity(*expected, actual) => {
-                    identities.insert(source.clone(), *expected);
+                    identities.insert(source.clone(), actual);
                 }
                 _ => {
                     changed.insert(source.clone());
