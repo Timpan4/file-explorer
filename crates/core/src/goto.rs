@@ -84,9 +84,10 @@ pub fn display_path(path: &Path, home: &Path) -> String {
     }
 }
 
-/// `path` as text that `parse_path_query` reads back as exactly `path`, with the
-/// home folder shortened to `~`. `None` when a name it must spell is not UTF-8; the
-/// home folder's own name never has to be spelled.
+/// Absolute `path` as GoTo input text, with the home folder shortened to `~`. With a
+/// `/` appended, `parse_path_query` reads it back with `path` as the parent and an
+/// empty partial. `None` when a name it must spell is not UTF-8; the home folder's
+/// own name never has to be spelled.
 pub fn typeable_path(path: &Path, home: &Path) -> Option<String> {
     match path.strip_prefix(home) {
         Ok(rest) if rest.as_os_str().is_empty() => Some("~".to_string()),
