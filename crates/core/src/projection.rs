@@ -81,7 +81,7 @@ impl View {
 /// Folders always group first regardless of direction. The filter matches names
 /// by case-insensitive substring or fuzzy subsequence without changing their order.
 pub fn project(entries: &[Entry], filter: &str, show_hidden: bool, sort: SortSpec) -> Vec<u32> {
-    project_rows(entries, filter, show_hidden, sort, true)
+    project_rows(entries, filter, show_hidden, sort, false)
 }
 
 fn project_rows(
