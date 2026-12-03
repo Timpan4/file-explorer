@@ -23,7 +23,7 @@ time = "0.3.47"
 zip = { version = "=9.6.1", default-features = false, features = ["deflate-flate2", "time"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.6", features = ["fs"] }
+rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 lzma-rust2 = { version = "=0.25.0", default-features = false, features = ["encoder"] }
