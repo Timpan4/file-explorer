@@ -327,13 +327,10 @@ fn a_replacement_between_listing_passes_requires_a_new_batch_rename(cx: &mut Tes
     fs::rename(folder.path().join("a.txt"), folder.path().join("aside")).unwrap();
     fs::write(folder.path().join("a.txt"), "replacement").unwrap();
     cx.update(|window, cx| window.dispatch_keystroke(Keystroke::parse("f2").unwrap(), cx));
+    // The dialog must not open on an entry whose identity hasn't been read.
+    assert!(!cx.update(|_, cx| workspace.read(cx).overlay_open()));
     cx.run_until_parked();
-
-    // Apply would be reachable here if the dialog adopted the replacement's identity.
-    if cx.update(|_, cx| workspace.read(cx).overlay_open()) {
-        type_text(cx, "new-{n}");
-        keys(cx, "enter");
-    }
+    assert!(!cx.update(|_, cx| workspace.read(cx).overlay_open()));
     assert_contents(
         folder.path(),
         &[
