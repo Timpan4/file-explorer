@@ -42,12 +42,19 @@ fn read_state<D: DeserializeOwned, T>(
     decode(stored.data).map(Some)
 }
 
-/// Opens the store without following a symlink or blocking on a FIFO, and checks
-/// the open descriptor, so a swap after any earlier check cannot redirect the read.
+/// Refuses anything but a regular file before opening it, so no device driver runs.
+/// The open then neither follows a symlink nor blocks on a FIFO, and the descriptor
+/// is checked again, so a swap after the first check cannot redirect the read.
 fn open_store(path: &Path) -> io::Result<Option<File>> {
     use rustix::fs::{Mode, OFlags};
     use rustix::io::Errno;
     let not_regular = || io::Error::new(io::ErrorKind::InvalidData, "expected a regular file");
+    match path.symlink_metadata() {
+        Ok(metadata) if !metadata.is_file() => return Err(not_regular()),
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let file = match rustix::fs::open(path, flags, Mode::empty()) {
         Ok(fd) => File::from(fd),

@@ -331,9 +331,12 @@ impl Panel {
         if self.refuse_archive_action("New folder", cx) {
             return;
         }
-        let task = self
-            .active_pane()
-            .update(cx, |pane, cx| pane.new_folder(window, cx));
+        let pane = self.active_pane();
+        let filtered = !pane.read(cx).filter().is_empty();
+        let task = pane.update(cx, |pane, cx| pane.new_folder(window, cx));
+        if filtered {
+            self.sync_filter(window, cx);
+        }
         cx.spawn(async move |this, cx| {
             if let Err(error) = task.await {
                 this.update(cx, |panel, cx| {

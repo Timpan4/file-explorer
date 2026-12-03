@@ -1676,6 +1676,8 @@ mod tests {
         idle(cx);
     }
 
+    // Windows routes the control through native hit testing, not this click handler.
+    #[cfg(not(target_os = "windows"))]
     #[gpui_kit::test]
     async fn the_title_bar_close_control_waits_for_running_file_operations(
         cx: &mut TestAppContext,

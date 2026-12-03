@@ -370,8 +370,16 @@ pub(crate) fn bind_entry(
             let path = path.clone();
             move |event: &ClickEvent, _window, cx| {
                 if event.click_count() >= 2 {
-                    pane_for_click
-                        .update(cx, |pane, cx| pane.open_double_clicked(position, &path, cx));
+                    let modifiers = event.modifiers();
+                    pane_for_click.update(cx, |pane, cx| {
+                        pane.open_double_clicked(
+                            position,
+                            &path,
+                            modifiers.control,
+                            modifiers.shift,
+                            cx,
+                        )
+                    });
                 } else if preserve_on_drag
                     && let ClickEvent::Mouse(click) = event
                     && !click.down.modifiers.control

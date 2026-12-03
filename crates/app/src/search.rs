@@ -339,20 +339,12 @@ impl Search {
         true
     }
 
-    /// Reveals the clicked hit itself. Unlike Enter it does not wait for a newer
-    /// query's rank, which could put a different hit under the highlight.
-    fn click_hit(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(hit) = self.hits.get(index) else {
-            return;
-        };
-        let event = SearchEvent::Reveal {
-            path: hit.candidate.raw_path.clone(),
-            is_dir: hit.candidate.is_dir,
-        };
-        self.highlight = Some(index);
-        self.highlight_moved = true;
+    /// Reveals the hit the clicked row was rendered for. Unlike Enter it does not
+    /// wait for a newer query's rank, and it does not look the row up in the hits,
+    /// which a rank may have replaced since the row was drawn.
+    fn click_hit(&mut self, path: PathBuf, is_dir: bool, cx: &mut Context<Self>) {
         self.confirm_when_ranked = false;
-        cx.emit(event);
+        cx.emit(SearchEvent::Reveal { path, is_dir });
     }
 
     fn toggle_ignored(&mut self, cx: &mut Context<Self>) {
@@ -474,7 +466,10 @@ impl Search {
                     .text_color(quiet)
                     .child(candidate.parent_rel.clone()),
             )
-            .on_click(cx.listener(move |this, _, _, cx| this.click_hit(index, cx)))
+            .on_click({
+                let (path, is_dir) = (candidate.raw_path.clone(), candidate.is_dir);
+                cx.listener(move |this, _, _, cx| this.click_hit(path.clone(), is_dir, cx))
+            })
             .into_any_element()
     }
 
@@ -738,7 +733,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn clicking_a_row_reveals_it_while_a_newer_query_ranks(cx: &mut TestAppContext) {
+    fn clicking_a_row_reveals_the_hit_it_was_drawn_for(cx: &mut TestAppContext) {
         let (_dir, root, search, cx) = open_on(&["alpha.txt", "beta.txt"], cx);
         let revealed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let _subscription = cx.update(|_, cx| {
@@ -749,22 +744,26 @@ mod tests {
             })
         });
 
+        let beta = root.join("beta.txt");
         cx.update(|window, cx| {
             search.update(cx, |search, cx| {
-                let beta = search
-                    .hit_paths()
-                    .iter()
-                    .position(|path| path.ends_with("beta.txt"))
-                    .expect("beta is listed");
+                assert!(search.hit_paths().contains(&beta));
                 search
                     .input
                     .update(cx, |input, cx| input.set_value("alp", window, cx));
                 search.rerank(cx);
-                search.click_hit(beta, cx);
+            })
+        });
+        // The newer rank lands before the click on beta's row is handled.
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            search.update(cx, |search, cx| {
+                assert!(!search.hit_paths().contains(&beta));
+                search.click_hit(beta.clone(), false, cx);
             })
         });
         cx.run_until_parked();
 
-        assert_eq!(*revealed.borrow(), [root.join("beta.txt")]);
+        assert_eq!(*revealed.borrow(), [beta]);
     }
 }

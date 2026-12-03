@@ -84,6 +84,17 @@ pub fn display_path(path: &Path, home: &Path) -> String {
     }
 }
 
+/// `path` as text that `parse_path_query` reads back as exactly `path`, with the
+/// home folder shortened to `~`. `None` when a name it must spell is not UTF-8; the
+/// home folder's own name never has to be spelled.
+pub fn typeable_path(path: &Path, home: &Path) -> Option<String> {
+    match path.strip_prefix(home) {
+        Ok(rest) if rest.as_os_str().is_empty() => Some("~".to_string()),
+        Ok(rest) => rest.to_str().map(|rest| format!("~/{rest}")),
+        Err(_) => path.to_str().map(str::to_string),
+    }
+}
+
 /// Folders visited this session, most recent first, each path once.
 #[derive(Debug, Clone, Default)]
 pub struct RecentFolders {
@@ -199,6 +210,29 @@ mod tests {
         assert_eq!(display_path(Path::new("/home/me/dev"), &home()), "~/dev");
         assert_eq!(display_path(Path::new("/home/meow"), &home()), "/home/meow");
         assert_eq!(display_path(Path::new("/usr"), &home()), "/usr");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn typeable_paths_spell_only_names_below_home_when_home_is_not_utf8() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let home = Path::new(OsStr::from_bytes(b"/home/m\xe9"));
+        assert_eq!(typeable_path(home, home).as_deref(), Some("~"));
+        assert_eq!(
+            typeable_path(&home.join("dev"), home).as_deref(),
+            Some("~/dev")
+        );
+        assert_eq!(
+            typeable_path(Path::new("/usr"), home).as_deref(),
+            Some("/usr")
+        );
+        let bad = Path::new(OsStr::from_bytes(b"/data/caf\xe9"));
+        assert_eq!(typeable_path(bad, home), None);
+        assert_eq!(
+            typeable_path(&home.join(bad.strip_prefix("/").unwrap()), home),
+            None
+        );
     }
 
     #[test]

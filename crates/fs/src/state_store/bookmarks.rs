@@ -107,14 +107,20 @@ mod tests {
     }
 
     #[test]
-    fn special_or_linked_stores_are_refused_without_blocking() {
+    fn special_or_linked_stores_are_refused_before_opening() {
         use rustix::fs::{CWD, FileType, Mode, mknodat};
         let root = tempdir().unwrap();
         let locations = locations(root.path());
         fs::create_dir(&locations.config_dir).unwrap();
         let path = locations.config_dir.join(BOOKMARKS_FILE);
-        // No writer exists, so a blocking open would hang this test.
         mknodat(CWD, &path, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).unwrap();
+        let warning = load_bookmarks(&locations).warning.unwrap();
+        assert!(warning.contains("expected a regular file"), "{warning}");
+
+        // Opening a socket fails with its own error, so this refusal comes from the
+        // type check that runs before any open.
+        fs::remove_file(&path).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(&path).unwrap();
         let warning = load_bookmarks(&locations).warning.unwrap();
         assert!(warning.contains("expected a regular file"), "{warning}");
 

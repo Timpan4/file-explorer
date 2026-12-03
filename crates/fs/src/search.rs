@@ -72,7 +72,9 @@ pub fn walk_search(
         is_root = false;
 
         let mut batch = Vec::new();
-        let mut partial = false;
+        // Set, not incremented, at each failed entry: the folder counts once, and
+        // already counted if the loop returns early.
+        let with_this_folder = stats.unreadable_dirs + 1;
         for item in items {
             if cancel.load(Ordering::Relaxed) {
                 stats.cancelled = true;
@@ -80,7 +82,7 @@ pub fn walk_search(
                 return Ok(stats);
             }
             let Ok(item) = item else {
-                partial = true;
+                stats.unreadable_dirs = with_this_folder;
                 continue;
             };
             stats.scanned += 1;
@@ -92,7 +94,7 @@ pub fn walk_search(
             let is_dir = match item.file_type() {
                 Ok(kind) => kind.is_dir(),
                 Err(_) => {
-                    partial = true;
+                    stats.unreadable_dirs = with_this_folder;
                     false
                 }
             };
@@ -124,7 +126,6 @@ pub fn walk_search(
                 is_dir,
             });
         }
-        stats.unreadable_dirs += usize::from(partial);
         flush(&mut batch, &mut stats, &mut on_batch);
     }
     Ok(stats)

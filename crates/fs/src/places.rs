@@ -130,15 +130,13 @@ fn unescape(value: &str) -> String {
 
 /// Mount points a user browses: removable media and `/mnt`. Escapes in
 /// `/proc/self/mounts` (`\040` for space) are decoded. The table is read as bytes so
-/// one non-UTF-8 mount path cannot hide the others.
+/// one non-UTF-8 mount path cannot hide the others. Fields are split on single
+/// spaces only: the kernel escapes space, tab, newline and backslash, and leaves
+/// other whitespace bytes in names.
 fn user_mounts(mounts: &[u8]) -> Vec<PathBuf> {
     mounts
         .split(|&byte| byte == b'\n')
-        .filter_map(|line| {
-            line.split(u8::is_ascii_whitespace)
-                .filter(|field| !field.is_empty())
-                .nth(1)
-        })
+        .filter_map(|line| line.split(|&byte| byte == b' ').nth(1))
         .map(decode_mount_path)
         .filter(|path| {
             [&b"/run/media/"[..], b"/media/", b"/mnt/"]
@@ -277,6 +275,16 @@ XDG_PICTURES_DIR="/data/\$pics"
                 PathBuf::from(std::ffi::OsStr::from_bytes(b"/media/caf\xe9")),
                 PathBuf::from("/mnt/data")
             ]
+        );
+    }
+
+    #[test]
+    fn mount_fields_split_only_on_spaces() {
+        // The kernel escapes space, tab, newline and backslash, but not other bytes.
+        let mounts = b"/dev/sda1 /media/a\rb vfat rw 0 0\nsrc\x0cdev /mnt/c\x0cd xfs rw 0 0\n";
+        assert_eq!(
+            user_mounts(mounts),
+            vec![PathBuf::from("/media/a\rb"), PathBuf::from("/mnt/c\x0cd")]
         );
     }
 

@@ -10,8 +10,14 @@ use gpui_kit::{
     WindowBounds, WindowDecorations, WindowOptions, px, size, transparent_black,
 };
 use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-fn main() {
+/// Set when the main window fails to open, so the process exits with failure
+/// after the app quits gracefully.
+static WINDOW_FAILED: AtomicBool = AtomicBool::new(false);
+
+fn main() -> ExitCode {
     let start = std::env::args_os()
         .nth(1)
         .map(PathBuf::from)
@@ -49,6 +55,11 @@ fn main() {
             })
             .detach();
         });
+    if WINDOW_FAILED.load(Ordering::Relaxed) {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 fn open_window(startup: StartupState, cx: &mut App) {
@@ -84,6 +95,7 @@ fn open_window(startup: StartupState, cx: &mut App) {
     });
     if let Err(error) = opened {
         eprintln!("file-explorer: cannot open the main window: {error:#}");
+        WINDOW_FAILED.store(true, Ordering::Relaxed);
         cx.quit();
     }
 }

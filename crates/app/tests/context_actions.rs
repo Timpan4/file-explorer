@@ -153,6 +153,12 @@ fn new_folder_clears_the_filter_so_its_rename_shows(cx: &mut TestAppContext) {
         let pane = workspace.read(cx).active_pane(cx);
         let pane = pane.read(cx);
         assert!(pane.filter().is_empty());
+        let panel = workspace.read(cx).active_panel().read(cx);
+        assert_eq!(
+            panel.filter_text(cx),
+            "",
+            "the toolbar shows the cleared filter"
+        );
         assert_eq!(pane.renaming(), Some("New folder"));
         let input: &Entity<InputState> = pane.rename_input("New folder").unwrap();
         assert!(input.focus_handle(cx).is_focused(window));
@@ -604,6 +610,11 @@ fn a_double_click_opens_only_the_entry_both_presses_hit(cx: &mut TestAppContext)
     assert_eq!(cx.debug_bounds("file-row-beta").unwrap().center(), gamma);
     second_press(cx, gamma);
     assert_eq!(active_dir(&workspace, cx), dir.path());
+    assert_eq!(
+        selected(&workspace, cx),
+        [dir.path().join("beta")],
+        "a second press on another entry selects it"
+    );
 
     let alpha = cx.debug_bounds("file-row-alpha").unwrap().center();
     cx.simulate_click(alpha, Modifiers::none());
