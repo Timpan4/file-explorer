@@ -37,6 +37,8 @@ struct Listing {
     dir: PathBuf,
     entries: Arc<[Entry]>,
     archive: Option<PathBuf>,
+    /// False until the first listing classifies this location, even if it is empty.
+    resolved: bool,
 }
 
 mod create_file;
@@ -137,6 +139,7 @@ impl Pane {
                 dir,
                 entries: Arc::default(),
                 archive: None,
+                resolved: false,
             },
             rows: Vec::new(),
             view: View::default(),
@@ -253,10 +256,7 @@ impl Pane {
     }
 
     pub(crate) fn is_inside_archive(&self) -> bool {
-        if self.is_deferred()
-            || self.is_showing_previous_folder()
-            || matches!(self.load, LoadState::Loading { .. }) && self.listing.entries.is_empty()
-        {
+        if self.is_showing_previous_folder() || !self.listing.resolved {
             could_be_archive(self.dir())
         } else {
             self.listing.archive.is_some()

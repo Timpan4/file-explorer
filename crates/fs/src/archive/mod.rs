@@ -195,6 +195,20 @@ impl Key {
     }
 }
 
+#[cfg(unix)]
+fn open_archive(path: &Path) -> std::io::Result<fs::File> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    // The path can be replaced after resolution. A FIFO must not block the open.
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    Ok(fs::File::from(open(path, flags, Mode::empty())?))
+}
+
+#[cfg(not(unix))]
+fn open_archive(path: &Path) -> std::io::Result<fs::File> {
+    fs::File::open(path)
+}
+
 static CACHE: Cache = Cache(Mutex::new(VecDeque::new()));
 
 struct Cache(Mutex<VecDeque<(Key, Arc<Index>)>>);
@@ -207,14 +221,14 @@ impl Cache {
         }
         // Key the index by the file actually read, so a replacement between the
         // lookup and the open is cached under its own stamp.
-        let file = fs::File::open(&key.path).map_err(|error| key.error(error))?;
-        let stamp = file
-            .metadata()
-            .map(|stat| Stamp::of(&stat))
-            .map_err(|error| key.error(error))?;
+        let file = open_archive(&key.path).map_err(|error| key.error(error))?;
+        let stat = file.metadata().map_err(|error| key.error(error))?;
+        if !stat.is_file() {
+            return Err(key.error("expected a regular file"));
+        }
         let key = &Key {
             path: key.path.clone(),
-            stamp,
+            stamp: Stamp::of(&stat),
         };
         if let Some(index) = self.take_cached(key) {
             return Ok(index);

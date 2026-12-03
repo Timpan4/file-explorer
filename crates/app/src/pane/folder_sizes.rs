@@ -1,15 +1,19 @@
 use super::{LoadState, Pane};
 use file_explorer_core::{DirSize, Entry, EntryKind, SortField};
 use file_explorer_fs::{CancelFlag, FsError, dir_size};
-use futures::{StreamExt as _, channel::mpsc};
+use futures::{
+    FutureExt as _, StreamExt as _,
+    channel::mpsc,
+    future::{self, FusedFuture as _},
+};
 use gpui_kit::{AppContext as _, Context, Task};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const BATCH_INTERVAL: Duration = Duration::from_millis(100);
-type Batch = Vec<(usize, DirSize)>;
+type FolderSize = (usize, DirSize);
 
 pub(super) struct SizePass {
     cancel: Arc<CancelFlag>,
@@ -66,12 +70,15 @@ impl Pane {
         let worker_cancel = cancel.clone();
         let (sender, mut receiver) = mpsc::unbounded();
         let task = cx.spawn(async move |this, cx| {
-            let worker = cx.background_spawn(async move {
-                walk_folders(&dir, &entries, &worker_cancel, sender);
-            });
-            while let Some(mut batch) = receiver.next().await {
+            let mut worker = cx
+                .background_spawn(async move {
+                    walk_folders(&dir, &entries, &worker_cancel, sender, dir_size);
+                })
+                .fuse();
+            while let Some(first) = receiver.next().await {
+                let mut batch = vec![first];
                 while let Ok(more) = receiver.try_recv() {
-                    batch.extend(more);
+                    batch.push(more);
                 }
                 if this
                     .update(cx, |pane, cx| {
@@ -81,8 +88,16 @@ impl Pane {
                 {
                     return;
                 }
+                // Publish the first result immediately, then give nearby completions
+                // time to accumulate. When the walk ends, flush without the delay.
+                if !worker.is_terminated() {
+                    let timer = cx.background_executor().timer(BATCH_INTERVAL);
+                    let _ = future::select(&mut worker, timer).await;
+                }
             }
-            worker.await;
+            if !worker.is_terminated() {
+                worker.await;
+            }
             this.update(cx, |pane, cx| pane.finish_folder_sizes(generation, cx))
                 .ok();
         });
@@ -92,7 +107,12 @@ impl Pane {
         });
     }
 
-    fn apply_folder_sizes(&mut self, generation: u64, batch: Batch, cx: &mut Context<Self>) {
+    fn apply_folder_sizes(
+        &mut self,
+        generation: u64,
+        batch: Vec<FolderSize>,
+        cx: &mut Context<Self>,
+    ) {
         if generation != self.generation
             || self
                 .size_pass
@@ -127,10 +147,9 @@ fn walk_folders(
     dir: &Path,
     entries: &[Entry],
     cancel: &CancelFlag,
-    sender: mpsc::UnboundedSender<Batch>,
+    sender: mpsc::UnboundedSender<FolderSize>,
+    mut walk: impl FnMut(&Path, &CancelFlag) -> Result<DirSize, FsError>,
 ) {
-    let mut batch = Vec::new();
-    let mut last_sent = Instant::now();
     for (index, entry) in entries.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return;
@@ -138,7 +157,7 @@ fn walk_folders(
         if entry.kind != EntryKind::Directory {
             continue;
         }
-        let size = match dir_size(&dir.join(&entry.raw_name), cancel) {
+        let size = match walk(&dir.join(&entry.raw_name), cancel) {
             Ok(size) => size,
             Err(FsError::Cancelled) => return,
             Err(_) => DirSize {
@@ -146,16 +165,9 @@ fn walk_folders(
                 partial: true,
             },
         };
-        batch.push((index, size));
-        if last_sent.elapsed() >= BATCH_INTERVAL {
-            if sender.unbounded_send(std::mem::take(&mut batch)).is_err() {
-                return;
-            }
-            last_sent = Instant::now();
+        if sender.unbounded_send((index, size)).is_err() {
+            return;
         }
-    }
-    if !batch.is_empty() {
-        sender.unbounded_send(batch).ok();
     }
 }
 
@@ -164,6 +176,31 @@ mod tests {
     use super::*;
     use crate::pane::LiveRefresh;
     use gpui_kit::TestAppContext;
+
+    #[test]
+    fn publishes_finished_sizes_before_starting_the_next_walk() {
+        let (sender, mut receiver) = mpsc::unbounded();
+        let short = DirSize {
+            bytes: 42,
+            partial: false,
+        };
+        let entries = [
+            Entry::new("first", EntryKind::Directory),
+            Entry::new("second", EntryKind::Directory),
+        ];
+        let cancel = CancelFlag::default();
+        walk_folders(Path::new(""), &entries, &cancel, sender, |path, _| {
+            if path == Path::new("second") {
+                assert_eq!(
+                    receiver.try_recv().ok(),
+                    Some((0, short)),
+                    "the first size must be available as the second walk starts"
+                );
+            }
+            Ok(short)
+        });
+        assert_eq!(receiver.try_recv().ok(), Some((1, short)));
+    }
 
     #[gpui_kit::test]
     fn refreshes_coalesce_behind_a_running_walk(cx: &mut TestAppContext) {

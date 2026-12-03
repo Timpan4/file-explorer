@@ -6,19 +6,19 @@ use file_explorer::inspector::Status;
 use file_explorer::pane::{LiveRefresh, LoadState};
 use file_explorer::{LaunchRecorder, Workspace};
 use gpui_kit::{
-    AppContext as _, Entity, ExternalPaths, FileDropEvent, TestAppContext, VisualTestContext,
-    base::Root, px, size,
+    AppContext as _, Entity, ExternalPaths, FileDropEvent, Keystroke, TestAppContext,
+    VisualTestContext, base::Root, px, size,
 };
 use std::path::{Path, PathBuf};
 
 fn open<'a>(
     cx: &'a mut TestAppContext,
     directory: &Path,
-) -> (Entity<Workspace>, &'a mut VisualTestContext) {
-    cx.update(|cx| {
+) -> (Entity<Workspace>, &'a mut VisualTestContext, LaunchRecorder) {
+    let recorder = cx.update(|cx| {
         file_explorer::init(cx);
         cx.set_global(LiveRefresh(false));
-        LaunchRecorder::install(cx);
+        LaunchRecorder::install(cx)
     });
     cx.executor().allow_parking();
     let directory = directory.to_path_buf();
@@ -31,7 +31,7 @@ fn open<'a>(
     cx.update(|window, _| window.activate_window());
     cx.simulate_resize(size(px(1120.0), px(720.0)));
     cx.run_until_parked();
-    (workspace.unwrap(), cx)
+    (workspace.unwrap(), cx, recorder)
 }
 
 fn keys(cx: &mut VisualTestContext, keystrokes: &str) {
@@ -51,7 +51,7 @@ fn browse_and_leave(format: Format, cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     format.write(dir.path());
     let archive = dir.path().join(format.name());
-    let (workspace, cx) = open(cx, dir.path());
+    let (workspace, cx, _) = open(cx, dir.path());
 
     keys(cx, "down");
     assert_eq!(
@@ -102,7 +102,7 @@ fn refuses_member_actions_before_dispatch(cx: &mut TestAppContext) {
     let archive = dir.path().join(Format::Zip.name());
     let clipboard_file = dir.path().join("a-clipboard.txt");
     std::fs::write(&clipboard_file, "Clipboard source").unwrap();
-    let (workspace, cx) = open(cx, dir.path());
+    let (workspace, cx, recorder) = open(cx, dir.path());
     keys(cx, "down");
     assert_eq!(
         paths(&workspace, cx).1.as_slice(),
@@ -155,6 +155,10 @@ fn refuses_member_actions_before_dispatch(cx: &mut TestAppContext) {
     });
     keys(cx, "escape end");
     keys(cx, "enter");
+    assert!(
+        recorder.take().is_empty(),
+        "Enter launched an archive member"
+    );
     workspace.read_with(cx, |workspace, cx| {
         let expected = format!(
             "Opening files inside an archive is not supported yet: {}",
@@ -179,7 +183,7 @@ fn archive_menu_opens_an_archive_and_hides_member_write_actions(cx: &mut TestApp
     let dir = tempfile::tempdir().unwrap();
     Format::Zip.write(dir.path());
     let archive = dir.path().join(Format::Zip.name());
-    let (workspace, cx) = open(cx, dir.path());
+    let (workspace, cx, _) = open(cx, dir.path());
     keys(cx, "end shift-f10");
     keys(cx, "enter");
     assert_eq!(paths(&workspace, cx).0, archive);
@@ -208,7 +212,7 @@ fn external_drop_into_an_archive_folder_is_refused(cx: &mut TestAppContext) {
     let archive = dir.path().join(Format::Zip.name());
     let outside = dir.path().join("outside.txt");
     std::fs::write(&outside, "outside").unwrap();
-    let (workspace, cx) = open(cx, &archive);
+    let (workspace, cx, _) = open(cx, &archive);
     assert_eq!(paths(&workspace, cx).0, archive);
 
     let position = cx.debug_bounds("file-row-docs").unwrap().center();
@@ -246,7 +250,7 @@ fn address_opens_inner_folder_and_inspector_shows_properties(cx: &mut TestAppCon
     let dir = tempfile::tempdir().unwrap();
     Format::Zip.write(dir.path());
     let inner = dir.path().join(Format::Zip.name()).join("docs");
-    let (workspace, cx) = open(cx, dir.path());
+    let (workspace, cx, _) = open(cx, dir.path());
     keys(cx, "ctrl-l ctrl-a");
     cx.simulate_input(&inner.to_string_lossy());
     keys(cx, "enter");
@@ -268,7 +272,7 @@ fn corrupt_zip_shows_a_listing_error_and_can_be_left(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let broken = dir.path().join("broken.zip");
     std::fs::write(&broken, b"not a zip").unwrap();
-    let (workspace, cx) = open(cx, dir.path());
+    let (workspace, cx, _) = open(cx, dir.path());
     keys(cx, "down enter");
     workspace.read_with(cx, |workspace, cx| {
         let pane = workspace.active_pane(cx);
@@ -293,7 +297,7 @@ fn address_refuses_archive_names_without_an_archive_file(cx: &mut TestAppContext
     let dir = tempfile::tempdir().unwrap();
     let real_folder = dir.path().join("backups.zip");
     std::fs::create_dir(&real_folder).unwrap();
-    let (workspace, cx) = open(cx, dir.path());
+    let (workspace, cx, _) = open(cx, dir.path());
     for typed in [dir.path().join("missing.zip"), real_folder.join("missing")] {
         keys(cx, "ctrl-l ctrl-a");
         cx.simulate_input(&typed.to_string_lossy());
@@ -310,10 +314,51 @@ fn address_refuses_archive_names_without_an_archive_file(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
+async fn paste_works_during_refresh_of_an_empty_zip_named_folder(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let destination = dir.path().join("photos.zip");
+    std::fs::create_dir(&destination).unwrap();
+    std::fs::write(dir.path().join("photo.txt"), b"photo").unwrap();
+    let (workspace, cx, _) = open(cx, dir.path());
+    keys(cx, "end ctrl-c home enter");
+    assert_eq!(paths(&workspace, cx).0, destination);
+    workspace.read_with(cx, |workspace, cx| {
+        let pane = workspace.active_pane(cx);
+        assert!(pane.read(cx).entries().is_empty());
+        assert!(matches!(
+            pane.read(cx).load_state(),
+            LoadState::Ready { .. }
+        ));
+    });
+
+    cx.update(|window, cx| {
+        window.dispatch_keystroke(Keystroke::parse("f5").unwrap(), cx);
+        let pane = workspace.read(cx).active_pane(cx);
+        assert!(matches!(
+            pane.read(cx).load_state(),
+            LoadState::Loading { .. }
+        ));
+        window.dispatch_keystroke(Keystroke::parse("ctrl-v").unwrap(), cx);
+    });
+    let queue = workspace.read_with(cx, |workspace, cx| {
+        assert_eq!(workspace.active_panel().read(cx).action_error(), None);
+        workspace.file_operations().clone()
+    });
+    cx.condition(&queue, |queue, _| !queue.is_busy()).await;
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("file-row-photo.txt").is_some());
+    assert_eq!(
+        std::fs::read(destination.join("photo.txt")).unwrap(),
+        b"photo"
+    );
+}
+
+#[gpui_kit::test]
 fn folder_sizes_leave_archive_folders_blank_instead_of_pending(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     Format::Zip.write(dir.path());
-    let (workspace, cx) = open(cx, dir.path());
+    let (workspace, cx, _) = open(cx, dir.path());
     keys(cx, "down enter ctrl-shift-s");
     assert_eq!(paths(&workspace, cx).0, dir.path().join(Format::Zip.name()));
     workspace.read_with(cx, |workspace, _| assert!(workspace.show_folder_sizes()));
