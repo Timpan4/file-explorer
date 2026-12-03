@@ -470,26 +470,32 @@ impl Pane {
 
     // Selection
 
-    fn selection_changed(&mut self, cx: &mut Context<Self>) {
-        self.selection_revision += 1;
-        self.changed(cx);
+    fn update_selection<R>(&mut self, update: impl FnOnce(&mut Self) -> R) -> R {
+        let previous = self.selection.clone();
+        let result = update(self);
+        if self.selection != previous {
+            self.selection_revision += 1;
+        }
+        result
     }
 
     pub fn move_cursor(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
-        if self.selection.move_by(&self.rows, delta, extend).is_some() {
+        if self
+            .update_selection(|pane| pane.selection.move_by(&pane.rows, delta, extend))
+            .is_some()
+        {
             self.scroll_to_cursor();
-            self.selection_changed(cx);
+            self.changed(cx);
         }
     }
 
     pub fn move_cursor_to(&mut self, position: usize, extend: bool, cx: &mut Context<Self>) {
         if self
-            .selection
-            .move_to(&self.rows, position, extend)
+            .update_selection(|pane| pane.selection.move_to(&pane.rows, position, extend))
             .is_some()
         {
             self.scroll_to_cursor();
-            self.selection_changed(cx);
+            self.changed(cx);
         }
     }
 
@@ -503,8 +509,8 @@ impl Pane {
         let sole_without_cursor =
             self.selection.len() == 1 && self.selection.cursor() != Some(entry);
         if !self.selection.is_selected(entry) || sole_without_cursor {
-            self.selection.select_only(entry);
-            self.selection_changed(cx);
+            self.update_selection(|pane| pane.selection.select_only(entry));
+            self.changed(cx);
         }
     }
 
@@ -515,19 +521,20 @@ impl Pane {
         extend: bool,
         cx: &mut Context<Self>,
     ) {
-        self.selection.click(&self.rows, position, toggle, extend);
-        self.selection_changed(cx);
+        self.update_selection(|pane| pane.selection.click(&pane.rows, position, toggle, extend));
+        self.changed(cx);
     }
 
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
-        self.selection.select_all(&self.rows);
-        self.selection_changed(cx);
+        self.update_selection(|pane| pane.selection.select_all(&pane.rows));
+        self.changed(cx);
     }
 
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
-        if !self.selection.is_empty() || self.selection.cursor().is_some() {
+        if self.selection != Selection::default() {
             self.selection.clear();
-            self.selection_changed(cx);
+            self.selection_revision += 1;
+            self.changed(cx);
         }
     }
 

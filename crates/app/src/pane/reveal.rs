@@ -30,9 +30,11 @@ impl Pane {
 
         self.leave_rename(cx);
         self.view.filter.clear();
-        self.reproject();
-        let listed = !self.is_showing_previous_folder()
-            && self.selection.select_name(&self.listing.entries, &name);
+        let listed = self.update_selection(|pane| {
+            pane.reproject();
+            !pane.is_showing_previous_folder()
+                && pane.selection.select_name(&pane.listing.entries, &name)
+        });
         if listed {
             self.scroll_to_cursor();
             self.changed(cx);

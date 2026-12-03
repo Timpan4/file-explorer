@@ -164,11 +164,13 @@ fn a_source_swapped_between_check_and_rename_is_left_at_the_new_name() {
         },
     )
     .unwrap_err();
-    assert!(error.to_string().contains("/b → "));
-    assert!(
-        error
-            .to_string()
-            .contains("/y: entry changed during rename")
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "{} → {}: Move completed. Destination verification failed, so this move was left in place without rollback",
+            dir.path().join("b").display(),
+            dir.path().join("y").display(),
+        )
     );
     assert!(error.rollback.is_empty());
     assert_names(
@@ -203,7 +205,7 @@ fn a_destination_replaced_after_rename_stays_put_during_apply_and_undo() {
         assert!(
             error
                 .to_string()
-                .contains(&format!("/{to}: entry changed during rename"))
+                .contains(&format!("/{to}: Move completed. Destination verification failed, so this move was left in place without rollback"))
         );
         assert!(error.rollback.is_empty());
         let earlier = if undoing { "x" } else { "a" };
@@ -234,7 +236,9 @@ fn a_destination_replaced_during_rollback_stays_put() {
     .unwrap_err();
     assert_eq!(error.rollback.len(), 1);
     assert!(error.rollback[0].contains("/x → "));
-    assert!(error.rollback[0].contains("/a: entry changed during rename"));
+    assert!(error.rollback[0].contains(
+        "/a: Move completed. Destination verification failed, so this move was left in place without rollback"
+    ));
     assert_names(
         dir.path(),
         &[
@@ -243,6 +247,28 @@ fn a_destination_replaced_during_rollback_stays_put() {
             ("y", "outside"),
             ("aside", "a"),
         ],
+    );
+}
+
+#[test]
+fn statx_identity_requires_the_inode_field_even_when_birth_time_is_reported() {
+    use rustix::fs::{AtFlags, StatxFlags, statx};
+
+    let file = tempfile::tempfile().unwrap();
+    let mut stat = statx(
+        &file,
+        "",
+        AtFlags::EMPTY_PATH,
+        StatxFlags::INO | StatxFlags::BTIME,
+    )
+    .unwrap();
+    stat.stx_mask = StatxFlags::BTIME.bits();
+    assert_eq!(identity_from_statx(stat), None);
+
+    stat.stx_mask = StatxFlags::INO.bits();
+    assert_eq!(
+        identity_from_statx(stat),
+        Some(identity(&file.metadata().unwrap()))
     );
 }
 

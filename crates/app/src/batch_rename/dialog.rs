@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod tests;
 mod view;
 
 use super::Event;
@@ -6,7 +8,7 @@ use file_explorer_core::{
     Entry,
     batch_rename::{self, Case, Plan, Row, Rule, Status},
 };
-use file_explorer_fs::batch_rename::{Listing, Snapshot};
+use file_explorer_fs::batch_rename::{Error, Listing, Snapshot};
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::select::{SelectEvent, SelectState};
@@ -38,6 +40,7 @@ pub(super) struct Dialog {
     preview_task: Option<Task<()>>,
     recheck_task: Option<Task<()>>,
     recheck_pending: Option<bool>,
+    recheck_error: Option<String>,
     scroll: UniformListScrollHandle,
     preview_focus: FocusHandle,
     preview_cursor: usize,
@@ -156,11 +159,7 @@ impl Dialog {
                 .background_spawn(async move { Snapshot::capture(&dir, &names) })
                 .await;
             this.update(cx, |dialog, cx| {
-                match result {
-                    Ok(snapshot) => dialog.snapshot = Some(Arc::new(snapshot)),
-                    Err(error) => dialog.error = Some(error.to_string()),
-                }
-                dialog.rebuild_preview(cx);
+                dialog.captured(result, cx);
             })
             .ok();
         });
@@ -181,6 +180,7 @@ impl Dialog {
             preview_task: None,
             recheck_task: None,
             recheck_pending: None,
+            recheck_error: None,
             scroll: UniformListScrollHandle::new(),
             preview_focus: cx.focus_handle(),
             preview_cursor: 0,
@@ -192,6 +192,21 @@ impl Dialog {
             _subscriptions: subscriptions,
             _capture: capture,
         }
+    }
+
+    fn captured(&mut self, result: Result<Snapshot, Error>, cx: &mut Context<Self>) {
+        let pending = self.recheck_pending.take();
+        match result {
+            Ok(snapshot) => {
+                self.snapshot = Some(Arc::new(snapshot));
+                if let Some(manual) = pending {
+                    self.recheck(manual, cx);
+                    return;
+                }
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+        self.rebuild_preview(cx);
     }
 
     fn update_inputs(&mut self, cx: &mut Context<Self>) {
@@ -261,14 +276,16 @@ impl Dialog {
     }
 
     fn recheck(&mut self, manual: bool, cx: &mut Context<Self>) {
-        if !self.can_recheck() {
+        if self.running {
             return;
         }
-        if self.recheck_task.is_some() {
+        let Some(snapshot) = self
+            .snapshot
+            .as_ref()
+            .filter(|_| self.recheck_task.is_none())
+            .cloned()
+        else {
             self.recheck_pending = Some(manual || self.recheck_pending.unwrap_or(false));
-            return;
-        }
-        let Some(snapshot) = self.snapshot.clone() else {
             return;
         };
         self.recheck_task = Some(cx.spawn(async move |this, cx| {
@@ -281,6 +298,7 @@ impl Dialog {
                 }
                 match result {
                     Ok(listing) => {
+                        dialog.recheck_error = None;
                         if manual {
                             dialog.error = None;
                         }
@@ -288,7 +306,7 @@ impl Dialog {
                         dialog.rebuild_preview(cx);
                     }
                     Err(error) => {
-                        dialog.error.get_or_insert_with(|| error.to_string());
+                        dialog.recheck_error = Some(error.to_string());
                         cx.notify();
                     }
                 }
@@ -303,6 +321,7 @@ impl Dialog {
             && self.snapshot.is_some()
             && self.preview_task.is_none()
             && self.recheck_task.is_none()
+            && self.recheck_error.is_none()
             && self.preview.changed > 0
             && self.preview.invalid + self.preview.conflicts == 0
     }
