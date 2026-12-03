@@ -4,7 +4,7 @@ use file_explorer::pane::{LiveRefresh, PaneEvent};
 use file_explorer::{ClipboardRecorder, NativeClipboard, Workspace};
 use file_explorer_core::clipboard_formats::KDE_CUT_SELECTION;
 use gpui_kit::base::Root;
-use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext, px, size};
+use gpui_kit::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::fs;
@@ -293,6 +293,92 @@ async fn foreign_cut_pastes_dispatch_in_request_order(cx: &mut TestAppContext) {
     );
     assert!(!moving.exists());
     assert!(!second.join("move.txt").exists());
+}
+
+#[gpui_kit::test]
+async fn local_paste_waits_for_an_earlier_foreign_read(cx: &mut TestAppContext) {
+    let folders = Folders::new();
+    let foreign_dir = folders.source.with_file_name("foreign");
+    fs::create_dir(&foreign_dir).unwrap();
+    let foreign = foreign_dir.join("file.txt");
+    fs::write(&foreign, "foreign").unwrap();
+    let local = folders.write("file.txt");
+    let target = folders.destination.join("file.txt");
+    let (workspace, recorder, cx) = open_recorded(cx, &folders.destination);
+    recorder.set_foreign(
+        None,
+        Some(format!("file://{}", foreign.display()).into_bytes()),
+        None,
+    );
+    let resume = recorder.pause_reads();
+
+    cx.simulate_keystrokes("ctrl-v");
+    cx.run_until_parked();
+    navigate(&workspace, &folders.source, cx);
+    wait_for_row(&workspace, "file.txt", cx).await;
+    cx.simulate_keystrokes("ctrl-a ctrl-c");
+    navigate(&workspace, &folders.destination, cx);
+    cx.simulate_keystrokes("ctrl-v");
+    cx.run_until_parked();
+
+    let queue = cx.update(|_, cx| workspace.read(cx).file_operations().clone());
+    assert!(!cx.update(|_, cx| queue.read(cx).is_busy()));
+    assert!(!target.exists());
+
+    resume.send(()).unwrap();
+    cx.condition(&queue, |queue, _| queue.conflict() == Some(&target))
+        .await;
+    cx.run_until_parked();
+    assert_eq!(fs::read_to_string(&target).unwrap(), "foreign");
+    let keep = cx.debug_bounds("file-ops-keep").unwrap();
+    cx.simulate_click(keep.center(), Modifiers::none());
+    wait_for_row(&workspace, "file (2).txt", cx).await;
+    assert_eq!(
+        fs::read_to_string(folders.destination.join("file (2).txt")).unwrap(),
+        "file.txt"
+    );
+    assert!(local.exists());
+}
+
+#[gpui_kit::test]
+async fn partial_foreign_paste_reports_skips_after_its_tab_closes(cx: &mut TestAppContext) {
+    let folders = Folders::new();
+    let copying = folders.write("local.txt");
+    let (workspace, recorder, cx) = open_recorded(cx, &folders.destination);
+    cx.simulate_keystrokes("ctrl-t");
+    cx.run_until_parked();
+    let initiating = cx.update(|_, cx| workspace.read(cx).active_pane(cx).downgrade());
+    recorder.set_foreign(
+        None,
+        Some(
+            format!(
+                "file://{}\r\nhttps://example.test/remote.txt",
+                copying.display()
+            )
+            .into_bytes(),
+        ),
+        None,
+    );
+    let resume = recorder.pause_reads();
+
+    cx.simulate_keystrokes("ctrl-v");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-w");
+    cx.run_until_parked();
+    assert!(initiating.upgrade().is_none());
+    resume.send(()).unwrap();
+
+    wait_for_row(&workspace, "local.txt", cx).await;
+    assert_eq!(
+        fs::read_to_string(folders.destination.join("local.txt")).unwrap(),
+        "local.txt"
+    );
+    let details = cx
+        .debug_bounds("file-ops-details")
+        .expect("skipped entry warning");
+    cx.simulate_click(details.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("file-ops-issues").is_some());
 }
 
 #[gpui_kit::test]

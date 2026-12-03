@@ -2,12 +2,11 @@ mod paste;
 #[cfg(target_os = "linux")]
 mod wayland;
 
-use super::clipboard::CutUpdate;
 pub(super) use paste::NativePaste;
 
 use file_explorer_core::clipboard_formats::{
     ClipboardFiles, ClipboardMode, ClipboardPayloads, GNOME_FILES, KDE_CUT_SELECTION, URI_LIST,
-    encode, parse_gnome, parse_kde_cut, parse_uri_list,
+    parse_gnome, parse_kde_cut, parse_uri_list,
 };
 use futures::{
     FutureExt as _,
@@ -17,7 +16,6 @@ use futures::{
 use gpui_kit::Global;
 use std::cell::RefCell;
 use std::io;
-use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex, PoisonError,
     atomic::{AtomicU64, Ordering},
@@ -80,9 +78,38 @@ struct Received {
     bytes: io::Result<Vec<u8>>,
 }
 
+#[derive(Clone)]
+struct Source {
+    generation: u64,
+    payloads: Arc<Mutex<Option<Arc<ClipboardPayloads>>>>,
+}
+
+impl Source {
+    fn new(generation: u64, payloads: Arc<ClipboardPayloads>) -> Self {
+        Self {
+            generation,
+            payloads: Arc::new(Mutex::new(Some(payloads))),
+        }
+    }
+
+    fn payloads(&self) -> Option<Arc<ClipboardPayloads>> {
+        self.payloads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_payloads(&self, payloads: Option<Arc<ClipboardPayloads>>) {
+        let previous = std::mem::replace(
+            &mut *self.payloads.lock().unwrap_or_else(PoisonError::into_inner),
+            payloads,
+        );
+        drop(previous);
+    }
+}
+
 trait Adapter: Send + Sync {
-    fn offer(&self, mode: ClipboardMode, paths: Arc<Vec<PathBuf>>, generation: u64) -> bool;
-    fn update_cut(&self, update: CutUpdate) -> bool;
+    fn offer(&self, source: Source, initial: Arc<ClipboardPayloads>) -> bool;
     fn available(&self) -> bool;
     fn receive(
         &self,
@@ -123,7 +150,10 @@ impl NativeClipboard {
             return Err(io::Error::other("no Wayland session"));
         }
         let (ownership, losses) = Self::ownership_channel();
-        let adapter = Arc::new(wayland::WaylandClipboard::start(ownership.clone())?);
+        let adapter = Arc::new(wayland::WaylandClipboard::start(
+            ownership.clone(),
+            cx.background_executor().clone(),
+        )?);
         Ok(Self {
             adapter,
             ownership,
@@ -174,17 +204,12 @@ pub struct ClipboardRecorder {
 #[derive(Default)]
 struct Recording {
     offers: Vec<RecordedOffer>,
-    active: Option<RecordedSource>,
+    active: Option<Source>,
     gnome: Option<Vec<u8>>,
     uri_list: Option<Vec<u8>>,
     kde_cut: Option<Vec<u8>>,
     selection: u64,
     read_gate: Option<Shared<oneshot::Receiver<()>>>,
-}
-
-struct RecordedSource {
-    generation: u64,
-    payloads: Option<ClipboardPayloads>,
 }
 
 impl ClipboardRecorder {
@@ -223,8 +248,9 @@ impl ClipboardRecorder {
             .unwrap_or_else(PoisonError::into_inner)
             .active
             .as_ref()?
-            .payloads
-            .clone()
+            .payloads()
+            .as_deref()
+            .cloned()
     }
 
     pub fn pause_reads(&self) -> oneshot::Sender<()> {
@@ -254,33 +280,17 @@ impl ClipboardRecorder {
 }
 
 impl Adapter for ClipboardRecorder {
-    fn offer(&self, mode: ClipboardMode, paths: Arc<Vec<PathBuf>>, generation: u64) -> bool {
-        let payloads = encode(mode, &paths);
+    fn offer(&self, source: Source, initial: Arc<ClipboardPayloads>) -> bool {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.active = Some(RecordedSource {
-            generation,
-            payloads: Some(payloads.clone()),
-        });
         state.selection += 1;
         state.gnome = None;
         state.uri_list = None;
         state.kde_cut = None;
         state.offers.push(RecordedOffer {
-            generation,
-            payloads,
+            generation: source.generation,
+            payloads: initial.as_ref().clone(),
         });
-        true
-    }
-
-    fn update_cut(&self, update: CutUpdate) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(source) = &mut state.active
-            && source.generation == update.generation
-        {
-            source.payloads = update
-                .remaining
-                .map(|paths| encode(ClipboardMode::Cut, &paths));
-        }
+        state.active = Some(source);
         true
     }
 
@@ -294,44 +304,42 @@ impl Adapter for ClipboardRecorder {
         _deadline: Instant,
     ) -> BoxFuture<'_, io::Result<Option<Received>>> {
         Box::pin(async move {
-            let gate = self
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .read_gate
-                .clone();
+            let (gate, received) = {
+                let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if state.active.is_some() {
+                    return Ok(None);
+                }
+                let contents = [
+                    (Mime::Gnome, &state.gnome),
+                    (Mime::UriList, &state.uri_list),
+                    (Mime::KdeCut, &state.kde_cut),
+                ];
+                let mimes = MimeTypes(
+                    contents
+                        .iter()
+                        .filter(|(_, bytes)| bytes.is_some())
+                        .fold(0, |bits, &(mime, _)| bits | mime as u8),
+                );
+                let Some(mime) = request.choose(mimes, state.selection) else {
+                    return Ok(None);
+                };
+                let bytes = match mime {
+                    Mime::Gnome => &state.gnome,
+                    Mime::UriList => &state.uri_list,
+                    Mime::KdeCut => &state.kde_cut,
+                };
+                let received = bytes.clone().map(|bytes| Received {
+                    mime,
+                    selection: state.selection,
+                    mimes,
+                    bytes: Ok(bytes),
+                });
+                (state.read_gate.clone(), received)
+            };
             if let Some(gate) = gate {
                 gate.await.ok();
             }
-            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if state.active.is_some() {
-                return Ok(None);
-            }
-            let contents = [
-                (Mime::Gnome, &state.gnome),
-                (Mime::UriList, &state.uri_list),
-                (Mime::KdeCut, &state.kde_cut),
-            ];
-            let mimes = MimeTypes(
-                contents
-                    .iter()
-                    .filter(|(_, bytes)| bytes.is_some())
-                    .fold(0, |bits, &(mime, _)| bits | mime as u8),
-            );
-            let Some(mime) = request.choose(mimes, state.selection) else {
-                return Ok(None);
-            };
-            let bytes = match mime {
-                Mime::Gnome => &state.gnome,
-                Mime::UriList => &state.uri_list,
-                Mime::KdeCut => &state.kde_cut,
-            };
-            Ok(bytes.clone().map(|bytes| Received {
-                mime,
-                selection: state.selection,
-                mimes,
-                bytes: Ok(bytes),
-            }))
+            Ok(received)
         })
     }
 }

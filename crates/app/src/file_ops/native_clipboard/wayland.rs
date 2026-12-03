@@ -3,9 +3,13 @@ mod protocol;
 
 use protocol::{Device, Offer};
 
-use super::{Adapter, CutUpdate, Mime, MimeTypes, Ownership, READ_TIMEOUT, ReadRequest, Received};
-use file_explorer_core::clipboard_formats::{ClipboardMode, ClipboardPayloads, encode};
-use futures::{channel::oneshot, future::BoxFuture};
+use super::{Adapter, Mime, MimeTypes, Ownership, READ_TIMEOUT, ReadRequest, Received, Source};
+use file_explorer_core::clipboard_formats::ClipboardPayloads;
+use futures::{
+    channel::oneshot,
+    future::{BoxFuture, Either, select},
+};
+use gpui_kit::BackgroundExecutor;
 use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
 use rustix::io::{self as fd_io, Errno};
 use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with};
@@ -23,8 +27,7 @@ use wayland_client::protocol::{wl_callback, wl_registry, wl_seat};
 use wayland_client::{Connection, Dispatch, QueueHandle, delegate_noop};
 
 enum Command {
-    Offer(ClipboardMode, Arc<Vec<PathBuf>>, u64),
-    UpdateCut(CutUpdate),
+    Offer(Source, Arc<ClipboardPayloads>),
     Read {
         request: ReadRequest,
         deadline: Instant,
@@ -45,10 +48,14 @@ pub(super) struct WaylandClipboard {
     wake: Arc<OwnedFd>,
     available: Arc<AtomicBool>,
     readers: pipe_io::TransferSlots,
+    executor: BackgroundExecutor,
 }
 
 impl WaylandClipboard {
-    pub(super) fn start(ownership: Arc<Ownership>) -> io::Result<Self> {
+    pub(super) fn start(
+        ownership: Arc<Ownership>,
+        executor: BackgroundExecutor,
+    ) -> io::Result<Self> {
         let (sender, commands) = mpsc::channel();
         let wake = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?);
         let available = Arc::new(AtomicBool::new(true));
@@ -71,6 +78,7 @@ impl WaylandClipboard {
             wake,
             available,
             readers: pipe_io::TransferSlots::default(),
+            executor,
         })
     }
 
@@ -100,12 +108,8 @@ impl Adapter for WaylandClipboard {
         self.available.load(Ordering::Acquire)
     }
 
-    fn offer(&self, mode: ClipboardMode, paths: Arc<Vec<PathBuf>>, generation: u64) -> bool {
-        self.available() && self.send(Command::Offer(mode, paths, generation))
-    }
-
-    fn update_cut(&self, update: CutUpdate) -> bool {
-        self.available() && self.send(Command::UpdateCut(update))
+    fn offer(&self, source: Source, initial: Arc<ClipboardPayloads>) -> bool {
+        self.available() && self.send(Command::Offer(source, initial))
     }
 
     fn receive(
@@ -114,6 +118,10 @@ impl Adapter for WaylandClipboard {
         deadline: Instant,
     ) -> BoxFuture<'_, io::Result<Option<Received>>> {
         Box::pin(async move {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                return Err(pipe_io::timeout());
+            }
             let slot = self.readers.try_acquire().ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::WouldBlock,
@@ -128,7 +136,14 @@ impl Adapter for WaylandClipboard {
             }) {
                 return Err(io::ErrorKind::NotConnected.into());
             }
-            let Some(transfer) = result.await.map_err(|_| io::ErrorKind::NotConnected)?? else {
+            let timer = self
+                .executor
+                .timer(deadline.saturating_duration_since(Instant::now()));
+            let Either::Right((result, _)) = select(timer, result).await else {
+                return Err(pipe_io::timeout());
+            };
+            pipe_io::remaining(deadline)?;
+            let Some(transfer) = result.map_err(|_| io::ErrorKind::NotConnected)?? else {
                 return Ok(None);
             };
             Ok(Some(Received {
@@ -189,10 +204,9 @@ fn run(state: &mut State, wake: &OwnedFd, commands: mpsc::Receiver<Command>) -> 
         if state.ready {
             for command in commands.try_iter() {
                 match command {
-                    Command::Offer(mode, paths, generation) => {
-                        state.offer(mode, &paths, generation, &handle);
+                    Command::Offer(source, initial) => {
+                        state.offer(source, &initial, &handle);
                     }
-                    Command::UpdateCut(update) => state.update_cut(update),
                     Command::Read {
                         request,
                         deadline,
@@ -276,11 +290,6 @@ struct State {
     writers: pipe_io::TransferSlots,
 }
 
-struct Source {
-    generation: u64,
-    payloads: Option<Arc<ClipboardPayloads>>,
-}
-
 impl State {
     fn new(ownership: Arc<Ownership>) -> Self {
         Self {
@@ -304,21 +313,11 @@ impl State {
         self.selection_version += 1;
     }
 
-    fn offer(
-        &mut self,
-        mode: ClipboardMode,
-        paths: &[PathBuf],
-        generation: u64,
-        handle: &QueueHandle<Self>,
-    ) {
+    fn offer(&mut self, source: Source, initial: &ClipboardPayloads, handle: &QueueHandle<Self>) {
         self.select(None);
         if let Some(device) = &self.device {
-            let payloads = Arc::new(encode(mode, paths));
-            device.offer(&payloads, generation, handle);
-            self.current_source = Some(Source {
-                generation,
-                payloads: Some(payloads),
-            });
+            device.offer(initial, source.generation, handle);
+            self.current_source = Some(source);
         }
     }
 
@@ -333,22 +332,12 @@ impl State {
         }
     }
 
-    fn update_cut(&mut self, update: CutUpdate) {
-        if let Some(source) = &mut self.current_source
-            && source.generation == update.generation
-        {
-            source.payloads = update
-                .remaining
-                .map(|paths| Arc::new(encode(ClipboardMode::Cut, &paths)));
-        }
-    }
-
     fn serve(&self, generation: u64, mime: String, fd: OwnedFd) {
         if let Some(source) = &self.current_source
             && source.generation == generation
-            && let Some(payloads) = &source.payloads
+            && let Some(payloads) = source.payloads()
         {
-            pipe_io::serve(fd, payloads.clone(), mime, &self.writers);
+            pipe_io::serve(fd, payloads, mime, &self.writers);
         }
     }
 
@@ -430,6 +419,34 @@ delegate_noop!(State: ignore wl_seat::WlSeat);
 mod tests {
     use super::*;
     use crate::file_ops::native_clipboard::NativeClipboard;
+    use file_explorer_core::clipboard_formats::{ClipboardMode, encode};
+
+    #[gpui_kit::test]
+    async fn waiting_for_the_wayland_worker_uses_the_read_deadline(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (sender, commands) = mpsc::channel();
+        let adapter = WaylandClipboard {
+            sender,
+            wake: Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).unwrap()),
+            available: Arc::new(AtomicBool::new(true)),
+            readers: pipe_io::TransferSlots::default(),
+            executor: cx.executor().clone(),
+        };
+        let deadline = Instant::now() + READ_TIMEOUT;
+        let mut read = adapter.receive(ReadRequest::Preferred, deadline);
+        assert!(futures::poll!(&mut read).is_pending());
+        let Command::Read { reply, .. } = commands.try_recv().unwrap() else {
+            panic!("expected a read request");
+        };
+        cx.run_until_parked();
+        adapter.executor.advance_clock(READ_TIMEOUT);
+        cx.run_until_parked();
+        assert!(
+            matches!(futures::poll!(&mut read), std::task::Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::TimedOut)
+        );
+        assert!(reply.is_canceled());
+    }
 
     fn receive_gnome(state: &State, generation: u64) -> Vec<u8> {
         let (reader, writer) = pipe_io::reader_pipe().unwrap();
@@ -445,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn cut_source_serves_updated_payload_until_the_next_offer() {
+    fn wayland_sends_read_the_shared_cut_slot() {
         let (client, _server) = UnixStream::pair().unwrap();
         let connection = Connection::from_socket(client).unwrap();
         let queue = connection.new_event_queue();
@@ -473,27 +490,24 @@ mod tests {
             .unwrap(),
         );
 
-        state.offer(
+        let initial = Arc::new(encode(
             ClipboardMode::Cut,
             &["/moved".into(), "/remaining".into()],
-            1,
-            &handle,
-        );
+        ));
+        let cut = Source::new(1, initial.clone());
+        state.offer(cut.clone(), &initial, &handle);
         assert_eq!(
             receive_gnome(&state, 1),
             b"cut\nfile:///moved\nfile:///remaining"
         );
         let selection = state.selection_version;
 
-        state.update_cut(CutUpdate {
-            generation: 1,
-            remaining: Some(Arc::new(vec!["/remaining".into()])),
-        });
+        cut.set_payloads(None);
+        assert!(receive_gnome(&state, 1).is_empty());
+        let remaining = Arc::new(encode(ClipboardMode::Cut, &["/remaining".into()]));
+        cut.set_payloads(Some(remaining));
         assert_eq!(receive_gnome(&state, 1), b"cut\nfile:///remaining");
-        state.update_cut(CutUpdate {
-            generation: 1,
-            remaining: None,
-        });
+        cut.set_payloads(None);
         assert!(receive_gnome(&state, 1).is_empty());
         assert_eq!(
             state
@@ -504,12 +518,10 @@ mod tests {
         );
         assert_eq!(state.selection_version, selection);
 
-        state.offer(ClipboardMode::Copy, &["/new".into()], 2, &handle);
+        let next = Arc::new(encode(ClipboardMode::Copy, &["/new".into()]));
+        state.offer(Source::new(2, next.clone()), &next, &handle);
         state.cancelled(1);
-        state.update_cut(CutUpdate {
-            generation: 1,
-            remaining: None,
-        });
+        cut.set_payloads(Some(initial));
         assert_eq!(receive_gnome(&state, 2), b"copy\nfile:///new");
         assert!(receive_gnome(&state, 1).is_empty());
     }

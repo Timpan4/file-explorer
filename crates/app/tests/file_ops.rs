@@ -199,7 +199,7 @@ async fn cut_and_paste_consumes_only_moved_paths_and_allows_retry(cx: &mut TestA
 }
 
 #[gpui_kit::test]
-async fn skipped_cut_source_serves_only_the_remaining_path(cx: &mut TestAppContext) {
+async fn cut_source_stops_serving_until_the_move_reports_remaining_paths(cx: &mut TestAppContext) {
     let folders = Folders::new();
     let moved = folders.source.join("a-moved.txt");
     let remaining = folders.source.join("b-conflict.txt");
@@ -215,6 +215,9 @@ async fn skipped_cut_source_serves_only_the_remaining_path(cx: &mut TestAppConte
     navigate(&workspace, &folders.destination, cx);
     cx.simulate_keystrokes("ctrl-v");
     wait_for_conflict(&workspace, &conflict, cx).await;
+    assert!(folders.destination.join("a-moved.txt").exists());
+    assert_eq!(recorder.active_generation(), Some(original));
+    assert!(recorder.active_payloads().is_none());
     click(cx, "file-ops-skip");
     wait_for_outcome(&workspace, cx).await;
 
