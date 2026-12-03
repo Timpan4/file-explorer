@@ -147,7 +147,7 @@ pub fn project(items: &[ItemSpec<'_>], query: &str, pins: &PinnedActions) -> Row
 impl Row {
     pub fn selectable(self, items: &[ItemSpec<'_>]) -> Option<usize> {
         match self {
-            Self::Item(index) if items[index].enabled => Some(index),
+            Self::Item(index) if items.get(index).is_some_and(|item| item.enabled) => Some(index),
             _ => None,
         }
     }
