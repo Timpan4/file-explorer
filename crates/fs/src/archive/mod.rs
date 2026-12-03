@@ -219,9 +219,19 @@ impl Cache {
         if let Some(index) = self.take_cached(key) {
             return Ok(index);
         }
+        // A second handle on the same open file sees an in-place rewrite made while
+        // parsing, which could otherwise publish an index mixing old and new headers.
+        let reopened = file.try_clone().map_err(|error| key.error(error))?;
         let result = readers::read(file, &key.path, format, cancel);
         check_cancel(cancel)?;
         let index = Arc::new(result.map_err(|error| key.error(error))?);
+        let after = reopened
+            .metadata()
+            .map(|stat| Stamp::of(&stat))
+            .map_err(|error| key.error(error))?;
+        if after != key.stamp {
+            return Err(key.error("the archive changed while it was being read"));
+        }
         if let Ok(mut cache) = self.0.lock() {
             cache.retain(|(old, _)| old.path != key.path);
             cache.push_back((key.clone(), index.clone()));
