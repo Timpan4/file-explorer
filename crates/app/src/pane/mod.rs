@@ -531,9 +531,9 @@ impl Pane {
     }
 
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.selection_revision += 1;
         if self.selection != Selection::default() {
             self.selection.clear();
-            self.selection_revision += 1;
             self.changed(cx);
         }
     }

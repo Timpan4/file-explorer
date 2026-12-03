@@ -28,6 +28,14 @@ pub struct Metadata {
     pub modified: Option<SystemTime>,
 }
 
+/// The filesystem identity recorded for a listed entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EntryIdentity {
+    pub dev: u64,
+    pub ino: u64,
+    pub birth: Option<SystemTime>,
+}
+
 /// Apparent size of the files below a directory. A partial size is a lower bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DirSize {
@@ -38,8 +46,8 @@ pub struct DirSize {
 /// One child of a listed directory.
 ///
 /// `raw_name` is the name exactly as the filesystem returned it. It is unique within
-/// its listing, so it is the entry's identity across refreshes and the only name that
-/// may build a path. `name` is its lossy UTF-8 form for display, sorting, and
+/// its listing, so it remaps rows across refreshes and is the only name that may build
+/// a path. `name` is its lossy UTF-8 form for display, sorting, and
 /// filtering; two different raw names can share it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
@@ -49,6 +57,8 @@ pub struct Entry {
     pub hidden: bool,
     /// `None` until the metadata pass for this listing completes.
     pub metadata: Option<Metadata>,
+    /// Recorded by this listing's metadata pass. For symlinks, identifies the link.
+    pub identity: Option<EntryIdentity>,
     /// Filled by the optional recursive directory size pass.
     pub dir_size: Option<DirSize>,
 }
@@ -74,6 +84,7 @@ impl Entry {
             kind,
             hidden,
             metadata: None,
+            identity: None,
             dir_size: None,
         }
     }

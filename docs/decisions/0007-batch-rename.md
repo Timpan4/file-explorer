@@ -30,7 +30,7 @@ Single rename (`crates/fs/src/ops.rs`, `rename`) validates the name and publishe
 
 ### Apply
 
-1. **Revalidate.** On the background executor, list the folder again. Confirm every source still exists with the identity (device and inode) recorded when the dialog opened, and that every target is either free or the current name of a source in the batch. If anything changed, nothing is renamed. The dialog shows the refreshed plan and names the entries that changed.
+1. **Revalidate.** On the background executor, list the folder again. Confirm every source still exists with the identity from the pane listing's metadata pass, and that every target is either free or the current name of a source in the batch. If anything changed, nothing is renamed. The dialog shows the refreshed plan and names the entries that changed.
 2. **Order.** Renames run in dependency order. A rename whose target is free goes first. A rename whose target is another source's current name waits until that source has moved. Only the entries in a cycle take a temporary name: a dot-prefixed sibling unique to the process and the batch, claimed with `NOREPLACE`. The other entries never get one.
 3. **Publish.** Every step, including the moves to and from temporary names, uses `renameat2(RENAME_NOREPLACE)`. A collision with another process fails that step and never overwrites.
 4. **Abort and rollback.** A failed step, or Cancel pressed during apply (checked between steps), stops the batch. The steps already done are reversed in reverse order, each with `NOREPLACE`. Without rollback failures, the outcome is all or nothing. A step that cannot be reversed is reported with both names and its error, so the user can see which entries were left renamed and where any temporary name remains.
@@ -43,14 +43,14 @@ Linux has no rename that runs only if the source is still a given inode. Between
 - Immediately before each step, the source name is checked again against the recorded device and inode. A mismatch fails the step before any rename.
 - Immediately after each step, the new name is checked. If it holds a different identity than expected, the outcome is ambiguous: either the source was replaced after the check, so the step moved that replacement, or another process replaced the new name after the step. The app cannot tell which, so it does not move the entry it found there. The batch aborts, the steps before it roll back under the usual rules, and the report names both names and says the entry changed during the rename. Leaving an entry renamed is recoverable. Moving an entry the app did not rename is not.
 - The same per-step checks apply to temporary-name steps, rollback, and undo. A rollback or undo step that finds a different identity stops at that step in the same way.
-- An identity is the device, the inode, and the birth time when the filesystem reports one (`statx` with `STATX_BTIME`). An inode number can be reused after its file is deleted. The birth time tells a reused inode apart, so an undo never renames a new file that took over an old inode. On filesystems without a birth time, the identity is the device and inode, and this reuse case stays open.
-- Identities are recorded when the dialog opens, not when the folder was listed. The first listing pass does not `stat` entries (two-pass listing). Between the listing and the dialog opening, the selected names mean what they mean to any other action on a selection.
+- An identity is the device, the inode, and the birth time when the listing provides one. The listing reads birth time with `Metadata::created()`, and Linux verification reads the same timestamp with `statx` and `STATX_BTIME`. Birth time distinguishes a new file that reuses a deleted file's inode. When birth time is unavailable in the listing, verification relies on device and inode.
+- The pane listing's metadata pass records entry identities, including the identity of each symlink itself. The first pass still lists names and kinds. When the metadata pass has yet to supply an identity for a selected entry, the dialog waits for file details with Apply disabled. Capture checks the current entries against those listing identities. A mismatch invalidates the row.
 - `NOREPLACE` still guarantees that no step ever overwrites an existing name, whatever another process does.
 
 ### Undo
 
 - After a successful batch, "Undo batch rename" reverses the most recent batch. It is held in memory only, is not persisted, and lasts until the app exits or another batch replaces it.
-- Undo first checks that each entry still exists under its new name with the same identity, and that every old name is free or held by another entry in the batch. If any check fails, undo changes nothing and names the entry that blocks it.
+- Undo stores only the rows whose names changed. It checks that each renamed entry still exists under its new name with the same identity, and that every old name is free or held by another entry in the undo plan. If any check fails, undo changes nothing and names the entry that blocks it.
 - Undo runs the inverse plan through the same order, publish, and rollback rules as Apply.
 
 ### Crate boundaries

@@ -1,25 +1,16 @@
 //! Identity-checked, no-overwrite execution of a batch rename plan.
 
-use crate::{CancelFlag, transfer::publish::rename_noreplace};
-use file_explorer_core::batch_rename::{Name, Plan, Step};
+use crate::{CancelFlag, listing::identity_from_metadata, transfer::publish::rename_noreplace};
+use file_explorer_core::batch_rename::{EntryIdentity as Identity, Name, Plan, Step};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::fs::{self, File, Metadata};
+use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 static NEXT_BATCH: AtomicU64 = AtomicU64::new(0);
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Identity {
-    dev: u64,
-    ino: u64,
-    #[cfg(target_os = "linux")]
-    birth: Option<(i64, u32)>,
-}
 
 #[derive(Debug)]
 pub struct Snapshot {
@@ -85,7 +76,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 impl Snapshot {
-    pub fn capture(dir: &Path, sources: &[OsString]) -> Result<Self, Error> {
+    pub fn capture(dir: &Path, sources: &HashMap<OsString, Identity>) -> Result<Self, Error> {
         let folder = Folder::open(dir)?;
         let root = Root {
             path: dir.to_owned(),
@@ -93,17 +84,17 @@ impl Snapshot {
         };
         let mut identities = HashMap::with_capacity(sources.len());
         let mut changed = HashSet::new();
-        for source in sources {
+        for (source, expected) in sources {
             // File names are single components, including raw non-UTF-8 names.
             if Path::new(source).file_name() != Some(source.as_os_str()) {
                 changed.insert(source.clone());
                 continue;
             }
             match folder.entry_identity(source) {
-                Ok(identity) => {
-                    identities.insert(source.clone(), identity);
+                Ok(actual) if matches_identity(*expected, actual) => {
+                    identities.insert(source.clone(), *expected);
                 }
-                Err(_) => {
+                _ => {
                     changed.insert(source.clone());
                 }
             }
@@ -126,7 +117,9 @@ impl Snapshot {
             self.identities
                 .iter()
                 .filter(|(name, expected)| {
-                    folder.entry_identity(name).ok().as_ref() != Some(*expected)
+                    !folder
+                        .entry_identity(name)
+                        .is_ok_and(|actual| matches_identity(**expected, actual))
                 })
                 .map(|(name, _)| name.clone()),
         );
@@ -145,15 +138,16 @@ impl Snapshot {
             #[cfg(test)]
             &mut |_, _, _| {},
         )?;
+        let plan = plan.inverse();
         let identities = plan
             .renames()
             .iter()
-            .map(|rename| (rename.new.clone(), self.identities[&rename.old]))
+            .map(|rename| (rename.old.clone(), self.identities[&rename.new]))
             .collect();
         Ok(Undo {
             root: self.root.clone(),
             identities,
-            plan: plan.inverse(),
+            plan,
         })
     }
 }
@@ -219,7 +213,9 @@ impl Folder {
             || dir.metadata(),
         );
         #[cfg(not(target_os = "linux"))]
-        let identity = dir.metadata().map(|metadata| identity(&metadata));
+        let identity = dir
+            .metadata()
+            .map(|metadata| identity_from_metadata(&metadata));
         let identity = identity.map_err(error_at)?;
         #[cfg(target_os = "linux")]
         let access = {
@@ -255,7 +251,7 @@ impl Folder {
             metadata,
         );
         #[cfg(not(target_os = "linux"))]
-        metadata().map(|metadata| identity(&metadata))
+        metadata().map(|metadata| identity_from_metadata(&metadata))
     }
 
     fn show(&self, name: &OsStr) -> String {
@@ -263,13 +259,12 @@ impl Folder {
     }
 }
 
-fn identity(metadata: &Metadata) -> Identity {
-    Identity {
-        dev: metadata.dev(),
-        ino: metadata.ino(),
-        #[cfg(target_os = "linux")]
-        birth: None,
-    }
+fn matches_identity(expected: Identity, actual: Identity) -> bool {
+    expected.dev == actual.dev
+        && expected.ino == actual.ino
+        && expected
+            .birth
+            .is_none_or(|birth| actual.birth == Some(birth))
 }
 
 #[cfg(target_os = "linux")]
@@ -277,7 +272,7 @@ fn identity_at(
     dir: &File,
     name: &OsStr,
     flags: rustix::fs::AtFlags,
-    metadata: impl FnOnce() -> io::Result<Metadata>,
+    metadata: impl FnOnce() -> io::Result<fs::Metadata>,
 ) -> io::Result<Identity> {
     use rustix::fs::{StatxFlags, statx};
     use rustix::io::Errno;
@@ -287,7 +282,10 @@ fn identity_at(
         Err(Errno::NOSYS | Errno::OPNOTSUPP) => None,
         Err(error) => return Err(error.into()),
     };
-    statx_identity.map_or_else(|| metadata().map(|metadata| identity(&metadata)), Ok)
+    statx_identity.map_or_else(
+        || metadata().map(|metadata| identity_from_metadata(&metadata)),
+        Ok,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -303,8 +301,22 @@ fn identity_from_statx(stat: rustix::fs::Statx) -> Option<Identity> {
         ino: stat.stx_ino,
         birth: mask
             .contains(StatxFlags::BTIME)
-            .then_some((stat.stx_btime.tv_sec, stat.stx_btime.tv_nsec)),
+            .then(|| statx_time(stat.stx_btime.tv_sec, stat.stx_btime.tv_nsec))
+            .flatten(),
     })
+}
+
+#[cfg(target_os = "linux")]
+fn statx_time(seconds: i64, nanos: u32) -> Option<std::time::SystemTime> {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let magnitude = Duration::from_secs(seconds.unsigned_abs());
+    let whole = if seconds < 0 {
+        UNIX_EPOCH.checked_sub(magnitude)
+    } else {
+        UNIX_EPOCH.checked_add(magnitude)
+    }?;
+    whole.checked_add(Duration::from_nanos(u64::from(nanos)))
 }
 
 #[cfg(test)]
@@ -345,7 +357,7 @@ impl<'a> Move<'a> {
         let from = folder.access.join(self.from);
         let to = folder.access.join(self.to);
         match folder.entry_identity(self.from) {
-            Ok(actual) if actual == self.identity => {}
+            Ok(actual) if matches_identity(self.identity, actual) => {}
             Ok(_) => return Err("source changed".into()),
             Err(error) => return Err(format!("cannot check source: {error}")),
         }
@@ -356,7 +368,7 @@ impl<'a> Move<'a> {
         on_rename(RenamePhase::After, &from, &to);
         let unverified = "Move completed. Destination verification failed, so this move was left in place without rollback";
         match folder.entry_identity(self.to) {
-            Ok(actual) if actual == self.identity => Ok(()),
+            Ok(actual) if matches_identity(self.identity, actual) => Ok(()),
             Ok(_) => Err(unverified.into()),
             Err(error) => Err(format!("{unverified}: {error}")),
         }
@@ -436,7 +448,10 @@ fn revalidate(
     let mut problems = Vec::new();
     for rename in plan.renames() {
         match folder.entry_identity(&rename.old) {
-            Ok(actual) if identities.get(&rename.old) == Some(&actual) => {}
+            Ok(actual)
+                if identities
+                    .get(&rename.old)
+                    .is_some_and(|&expected| matches_identity(expected, actual)) => {}
             Ok(_) => problems.push(format!("{} changed", folder.show(&rename.old))),
             Err(error) => problems.push(format!(
                 "Cannot verify {}: {error}",
