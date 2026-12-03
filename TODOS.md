@@ -30,7 +30,7 @@ Design: [ADR 0003](docs/decisions/0003-queued-file-operations.md). Core, fs, app
 - [ ] A tab restored inside an archive whose inner folder no longer exists opens on a load error. Fall back to the deepest folder that still exists inside the archive (`crates/app/src/persistence.rs`).
 - [ ] Archive indexes cap the entry count but not the decoded bytes read while indexing compressed TARs. Add a decoded-byte budget.
 - [ ] Archive tests do not assert that a cache hit skips the reader. Add a reader dispatch counter.
-- [ ] A folder reveal from search (`crates/app/src/pane/reveal.rs`) does not advance the selection revision, so a batch-rename undo reload that lands after it can restore the old selection.
+- [ ] In the context menu, Right Arrow pressed in the same frame as the Down that scrolled Open With into view sees the old layout and moves the search caret instead of opening the submenu.
 
 ## Desktop actions
 
