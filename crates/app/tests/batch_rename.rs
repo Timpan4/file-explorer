@@ -418,6 +418,19 @@ fn tab_and_shift_tab_keep_cancel_focused_during_apply(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn enter_on_cancel_closes_without_renaming_while_apply_is_enabled(cx: &mut TestAppContext) {
+    let (folder, workspace, cx) = open(cx, &["a", "b"]);
+    keys(cx, "down shift-down f2");
+    type_text(cx, "new-{n}");
+    assert!(painted(cx, "2 of 2 names will change"));
+    // Backwards from the template: Apply, then Cancel.
+    keys(cx, "shift-tab shift-tab");
+    keys(cx, "enter");
+    assert!(!cx.update(|_, cx| workspace.read(cx).overlay_open()));
+    assert_contents(folder.path(), &[("a", "a"), ("b", "b")]);
+}
+
+#[gpui_kit::test]
 fn apply_revalidation_updates_the_preview_for_a_new_sibling(cx: &mut TestAppContext) {
     let (folder, workspace, cx) = open(cx, &["a", "b"]);
     keys(cx, "down shift-down f2");
