@@ -383,11 +383,11 @@ fn a_folder_replaced_by_an_archive_drops_its_folder_sizes(cx: &mut TestAppContex
         workspace.read_with(cx, |workspace, cx| {
             let pane = workspace.active_pane(cx);
             let pane = pane.read(cx);
-            assert!(!pane.entries().is_empty());
             pane.entries()
                 .iter()
                 .find(|entry| entry.name == "docs")
-                .and_then(|entry| entry.dir_size)
+                .expect("docs is listed")
+                .dir_size
         })
     };
     assert!(docs_size(&workspace, cx).is_some_and(|size| size.bytes == 4096));
