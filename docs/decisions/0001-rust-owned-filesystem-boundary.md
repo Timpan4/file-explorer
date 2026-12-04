@@ -1,8 +1,8 @@
-# ADR 0001: Rust-Owned Filesystem Boundary
+# ADR 0001: Rust-owned filesystem boundary
 
 ## Status
 
-Accepted.
+Accepted. Its Tauri and Svelte parts are superseded by [ADR 0002](0002-gpui-linux-first.md).
 
 ## Context
 

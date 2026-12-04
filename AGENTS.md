@@ -1,204 +1,71 @@
 # Agent Guide
 
-This repository is a Windows-first desktop file explorer built with Tauri 2, SvelteKit, TypeScript, Bun, Rust, and Windows shell integration.
+A keyboard-first, Linux-first desktop file explorer written in Rust on GPUI (through GPUI Kit). The product target is a fast, panel-and-tab explorer in the spirit of File Pilot. Windows follows later behind the same boundaries ([ADR 0002](docs/decisions/0002-gpui-linux-first.md)).
 
-Before implementation changes, skim the [docs index](docs/README.md). Minimum reading:
-
-- `docs/product-vision.md`
-- `docs/architecture-blueprint.md`
-- `docs/development-workflow.md`
-- `docs/handbook/README.md`
-- `docs/decisions/` when touching locked-in boundaries
-
-## Core Constraints
-
-- Keep the filesystem hot path in Rust.
-- Keep Svelte as a thin renderer for state already shaped by Rust.
-- Do not let frontend code own sorting, searching, metadata hydration, or file operations.
-- Do not block the UI on filesystem calls.
-- Do not add non-virtualized large lists.
-- Keep expensive enrichments off navigation first paint: thumbnails, Git state, hashes, previews, cloud metadata, archive inspection, and network providers.
-- Keep Windows native integration in `crates/platform-windows` behind platform boundaries.
-- Preserve restart-safe and cancellation-aware navigation semantics: stale jobs must not overwrite the current view.
-- Do not auto-focus the first row on load or reload.
+Before implementation changes, skim the [docs index](docs/README.md) and the ADRs in `docs/decisions/`.
 
 ## Architecture
 
-Rust owns explorer behavior. Svelte renders the shell.
+| Crate | Owns | Must not |
+| --- | --- | --- |
+| `crates/core` (`file-explorer-core`) | Pure model: `Entry`, sorting, filtering (`project`), `Selection`, `History`, natural ordering | Do IO or depend on GPUI |
+| `crates/fs` (`file-explorer-fs`) | Blocking filesystem IO: two-pass listing, metadata, places, create/rename/trash | Depend on GPUI or hold UI state |
+| `crates/app` (`file-explorer`) | GPUI views (`Workspace`, `Pane`, file list), actions and key bindings, background task orchestration | Sort, filter, or touch the filesystem directly |
+| `crates/platform-windows` | Tauri-era Windows shell code, kept for the Windows port | Join the workspace before the port |
 
-- `crates/core`: IPC types, directory contracts, job scheduling, snapshot caching, cancellation, and pure explorer logic.
-- `crates/platform-windows`: Windows-only filesystem integration, icon hydration, shell APIs, and future native context menu hooks.
-- `src-tauri`: Tauri host, commands, event emission, and application wiring.
-- `src/`: SvelteKit UI shell, typed Tauri wrappers, stores, and components. No direct filesystem behavior.
+- `Pane` owns one tab's state: history, listing, projected rows, selection, load generation, cancel flag.
+- `Workspace` owns tabs, the address and filter inputs, the sidebar, and routes actions to the active pane.
+- Filesystem calls run in `cx.background_spawn`. Results carry the load generation; stale results are dropped. File transfers are the exception: they can block for minutes (or on a conflict prompt), so they run on their own `file-transfer` thread and never hold a shared background worker.
+- Listing is two-pass: names and kinds first (no `stat`), then sizes and dates. Keep expensive enrichment (icons, thumbnails, Git, previews, search indexes) off the first pass and cancelable.
+- Same-folder refresh keeps the current rows visible and swaps in one step. Selection carries across refresh by entry name.
 
-Frontend code calls typed wrappers under `src/lib/tauri/`. Tauri commands expose serde-friendly contracts from Rust crates or host modules. New IPC contracts need matching Rust and TypeScript types.
+## GPUI Kit rules
 
-## Organization
+- Depend on `gpui-kit` only (pinned `=0.12.0` in the workspace). GPUI is `use gpui_kit::*`.
+- Never invent an API. Check the source under `~/.cargo/registry/src/index.crates.io-*/gpui-kit-0.12.0`, `gpui-component-0.12.0`, `gpui-base-0.12.0`, and `gpui-pre-0.3.15`.
+- Use theme tokens (`cx.theme()`), not literal colors.
+- Large lists use `uniform_list` with a `UniformListScrollHandle`. Repeated elements get domain-derived ids (entry names, entity ids), not loop indexes where avoidable.
+- Bindings live in `crates/app/src/actions.rs`. List actions bind in the `FileList` context, window actions in `Workspace`.
 
-The handbook at [docs/handbook/](docs/handbook/) owns code organization, file size, hygiene, and completion rules.
+## UX rules
 
-Quick placement rules:
-
-- Feature-specific Svelte UI goes under `src/lib/components/<area>/`.
-- Related stores go under `src/lib/stores/`.
-- Generic UI primitives stay under `src/lib/components/ui/`.
-- Typed frontend command wrappers stay under `src/lib/tauri/`.
-- Shared frontend types stay under `src/lib/types/`.
-- Rust explorer contracts and scheduling stay in `crates/core`.
-- Windows shell and filesystem code stays in `crates/platform-windows`.
-- Tauri command handlers stay under `src-tauri/src/commands/`.
-- Host orchestration that is not a command handler belongs in a domain module such as `src-tauri/src/explorer/`.
-- A new top-level source directory needs a one-line entry in [docs/handbook/code-organization.md](docs/handbook/code-organization.md).
-
-Run through [docs/handbook/pr-checklist.md](docs/handbook/pr-checklist.md) before claiming implementation work complete.
-
-## Implementation Style
-
-- Prefer existing patterns over invention.
-- Keep changes scoped and reviewable.
-- Add abstractions only when they remove duplication or protect a documented boundary.
-- Use Bun for frontend package management and scripts.
-- Commit `bun.lock` when frontend dependencies change.
-- Do not introduce dependencies without verifying the current stable version from an authoritative source.
-- Do not add duplicate router, state, virtual list, command-wrapper, styling, or filesystem libraries without an ADR.
-- Add tests or checks where risk justifies them.
-- Use type names that match the docs unless there is a good reason to diverge.
-- Add comments only for non-obvious architecture decisions.
-- Add TODOs for future features without implementing them early.
-
-## Quality Rules
-
-TypeScript:
-
-- No `as any`.
-- No `@ts-ignore`.
-- No `any` in function signatures.
-- No empty `catch` blocks.
-- No raw Tauri `invoke()` calls from components.
-
-Rust:
-
-- No `unwrap()` on `Result` in hot paths; propagate or handle.
-- New workspace crates need serde serialization for IPC contracts.
-- Platform-specific code stays behind `#[cfg(windows)]` gates or platform crates.
-- Long-running work must be cancellation-aware when it can race navigation.
-
-General:
-
-- UI never blocks on filesystem calls.
-- All file operations initiated by UI emit through Rust commands.
-- Same-path refresh stages incoming items and swaps atomically on completion; do not clear the list.
-- Fast operations still need visible confirmation without flicker.
-
-## UX Rules
-
-Theme and style:
-
-- Windows-first daily-driver shell, not a generic web app.
-- Match system light/dark theme automatically by default.
-- Stay closer to Explorer and Files than dashboard UIs.
-- Keep layouts compact, scan-friendly, and quiet.
-- Avoid decorative cards, loud gradients, heavy blur, and web landing-page patterns in the working shell.
-
-Refresh and loading:
-
-- Same-path refresh keeps the current list visible until the replacement snapshot completes.
-- Suppress transient loading UI with debounce.
-- Prefer subtle progress indication and skeletons over emptying stable content.
-- Loading text belongs in stable header/footer slots and must avoid layout shifts.
-
-Interaction:
-
-- Explorer chrome should not allow text selection except in real text inputs.
-- `Ctrl+A` selects visible items unless focus is in a text input.
-- Clicking empty list space clears selection and focus outline.
-- Keyboard navigation works even when no row is currently focused.
-- Right-click, rename, selection, and drag/drop should follow Windows shell expectations.
-
-Layout:
-
-- Navigation controls, address bar, and search stay in a compact top area.
-- Footer status belongs in the bottom status bar, not the header.
-- Avoid layout shifts for transient controls or statuses.
-- Keep small gutters around list rows so marquee selection has visual breathing room.
-
-Feedback:
-
-- Reuse stable button slots instead of adding/removing controls during short-lived states.
-- Prefer subtle, native-feeling motion over flashy transitions.
-- Errors should explain the failed filesystem action without exposing irrelevant internals.
-
-## Performance Rules
-
-- Navigation is incremental, cancelable, and benchmarked against [ROADMAP.md](ROADMAP.md) budgets.
-- Large lists are virtualized from day one.
-- Warm folder switches should show first visible rows quickly from cache or streamed deltas.
-- Stale navigation jobs never overwrite current view state.
-- Sorting and filtering for real directories stay Rust-owned.
-- Expensive enrichments are scheduled after the hot path and can be canceled.
-
-## Tauri Contracts
-
-- Every frontend filesystem operation goes through a typed wrapper in `src/lib/tauri/`.
-- Every new Tauri command needs a Rust serde model, a TypeScript type, and a typed frontend wrapper.
-- Command errors must serialize into user-visible application errors.
-- Do not add broad command payloads that expose arbitrary filesystem contents beyond the requested user action.
-- Do not add shell execution or process-spawning command surfaces without an ADR.
-
-## ADR Triggers
-
-Write an ADR before changing:
-
-- the frontend/Rust filesystem boundary
-- Tauri capabilities or plugin permissions
-- shell command execution policy
-- destructive file operation behavior
-- cross-platform backend abstractions
-- plugin or extension execution model
-- persistent storage of filesystem metadata, previews, hashes, or history
-- network, cloud, FTP/SFTP, or Git integrations that can affect navigation latency or credentials
+- Keyboard first: every action reachable from the keyboard; arrow keys work with no focused row.
+- Do not auto-select the first row on load.
+- Compact, quiet, dense. Surfaces follow the five layers in [DESIGN.md](DESIGN.md): a frosted window sheet, a faintly frosted content well, lit opaque edges on raised and floating surfaces. Chrome fills and lines come from `Glass::of(cx)`. No in-window blur, gradients, or decorative cards.
+- Motion is short and purposeful, built with the `motion` helpers from theme motion tokens. Exits, hover, and selection are instant.
+- Follow the system light/dark appearance.
+- Transient states (loading, errors) render in stable slots without layout shift.
+- Errors name the failed action and path, not internals.
 
 ## Verification
 
-- Run the relevant checks before claiming work complete.
-- Frontend type or component changes should pass `bun run typecheck`.
-- Frontend behavior changes should pass relevant `bun run test` coverage.
-- Production build changes should pass `bun run build` when practical.
-- Rust backend changes should pass `bun run rust:check`.
-- Rust behavior changes should run `bun run rust:test` or a targeted crate test.
-- Full local verification should pass `bun run check` before hand-off when practical.
-- Pull requests to `main` should pass `.github/workflows/ci.yml` on Windows and Ubuntu: `bun run typecheck`, `bun run test`, `bun run rust:test`, `bun run rust:check`, and `bun run build`.
-- Tauri integration changes should be smoke tested with `bun run tauri dev` when practical.
-- If a check cannot run, state the exact blocker and what remains unverified.
-- When completing roadmap work, update [ROADMAP.md](ROADMAP.md) or [TODOS.md](TODOS.md).
-
-## Git Workflow
-
-Before any git write, run:
-
 ```sh
-git branch --show-current
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo run --release -p file-explorer -- ~/some/folder
 ```
 
-If the current branch is `gitbutler/workspace`, this repo is in GitButler mode:
+Visual changes: render a screenshot offscreen and look at it.
 
-- Use `but` for all git writes.
-- Never use raw `git add`, `git commit`, `git push`, `git checkout`, `git rebase`, `git merge`, or `git stash`.
-- Use `but diff --no-tui` for diffs.
-- Do not leave the workspace branch.
-- If `but` is missing or unclear, run `but --help`; do not fall back to raw git writes.
-- Before `but` commit, disable GitButler credit unless requested: `git config --local gitbutler.gitbutlerCommitter 0`.
-- Create PRs through `but pr new` when PR creation is requested.
+```sh
+cargo run --release -p file-explorer --example screenshot -- ~/dev /tmp/shot.png --select 3
+```
 
-Outside GitButler mode, normal non-destructive git rules apply.
+System packages on Arch: `wayland libxkbcommon vulkan-icd-loader fontconfig glib2`. On Debian/Ubuntu: `libwayland-dev libxkbcommon-x11-dev libvulkan-dev libfontconfig-dev libxcb1-dev libglib2.0-dev`.
 
-Naming and commit rules:
+## Implementation style
 
-- Branch names use `feat/`, `fix/`, `refactor/`, `docs/`, `test/`, `chore/`, or `perf/` plus a concrete 2-6 word kebab-case slug.
-- Avoid vague names such as `tmp`, `misc`, `updates`, `stuff`, or ticket-only names.
-- Commit subjects should state one concrete outcome.
-- Add a short commit body only when the why is not obvious.
-- Do not add AI or coauthor attribution unless requested.
-- Avoid unrelated formatting churn.
-- Do not rewrite user changes.
-- Do not force push, amend, or rewrite history unless explicitly requested and safe.
+- Prefer existing patterns. Keep changes scoped.
+- Model state in `core` types first; keep views thin.
+- No `unwrap()` on `Result` outside tests.
+- Comments only for non-obvious invariants.
+- Verify new dependency versions on crates.io before adding them.
+
+## ADR triggers
+
+Write an ADR before changing: the crate boundaries above, destructive file operation behavior, shell or process execution, persistent storage of metadata/history/indexes, plugin execution, or network/cloud integrations.
+
+## Git workflow
+
+Run `git branch --show-current` before git writes. On `gitbutler/workspace`, use `but` for all writes. Otherwise use non-destructive git. Branch names: `feat|fix|refactor|docs|test|chore|perf/<2-6-word-slug>`. One concrete outcome per commit subject. No AI or coauthor attribution.

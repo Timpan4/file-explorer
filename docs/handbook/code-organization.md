@@ -1,67 +1,55 @@
-# Code Organization
+# Code organization
 
-This page says where code belongs. The target architecture lives in [architecture-blueprint.md](../architecture-blueprint.md).
+This page says where code belongs. The target architecture is in [architecture-blueprint.md](../architecture-blueprint.md).
 
-## Frontend
+## `crates/core`
 
-`src/lib/components/explorer/`
+The pure model: `Entry` and `EntryKind`, sorting and filtering (`project`), `Selection`, `History`, and natural ordering. No IO and no GPUI.
 
-Explorer-specific UI: shell layout, panes, rows, headers, breadcrumbs, command bars, context menus, loading/error/empty states, and status bar.
+- `entry.rs`: entries, kinds, and metadata
+- `projection.rs`: sort specs and `project`
+- `selection.rs`: cursor, anchor, ranges, and remapping across refresh
+- `history.rs`: back and forward
+- `natural.rs`: natural name ordering
+- `lib.rs`: the public surface
 
-`src/lib/components/settings/`
+## `crates/fs`
 
-Settings dialogs and controls. Settings persistence helpers belong in stores or pure helpers, not visual components.
+Blocking filesystem IO, called from background tasks. It depends on `file-explorer-core` for `Entry`. No GPUI and no UI state.
 
-`src/lib/components/ui/`
+- `listing.rs`: the two listing passes
+- `ops.rs`: create folder, rename, and trash
+- `places.rs`: sidebar places, XDG user folders, and mounts
+- `lib.rs`: the public surface, `FsError`, and the cancel flag type
 
-Generic primitives only. A component does not belong here if only the explorer surface uses it.
+## `crates/app`
 
-`src/lib/components/window/`
+The GPUI app: views, actions, key bindings, and background task orchestration.
 
-Window chrome and frame-level UI.
+- `main.rs`: the binary. Opens the window on the start folder.
+- `lib.rs`: the library surface. `init` registers GPUI Kit and the key bindings.
+- `workspace.rs`: `Workspace`, the window. Tabs, toolbar, sidebar, status bar, and action routing.
+- `pane.rs`: `Pane`, one tab's state and its background loads.
+- `file_list.rs`: the column header and the virtualized rows.
+- `actions.rs`: action types and key bindings.
+- `format.rs`: size and date text.
+- `examples/screenshot.rs`: offscreen rendering for visual review.
 
-`src/lib/stores/`
+Sorting, filtering, and selection rules go in `crates/core`, not in view code. Views call them.
 
-Svelte stores for UI state, session state, workspace state, settings, notifications, dialogs, and action orchestration. Stores may coordinate Tauri calls but must not implement filesystem logic that belongs in Rust.
+## `crates/platform-windows`
 
-`src/lib/tauri/`
+Old Windows shell code, kept for the Windows port. It is excluded from the workspace in the root `Cargo.toml`. Add it to the workspace only when the port starts. Platform code stays behind platform crates or `#[cfg]` gates.
 
-Typed wrappers around Tauri commands. Components import wrappers from here instead of calling raw `invoke()`.
+## New top-level directories
 
-`src/lib/types/`
+Adding a new top-level source directory under `crates/` requires a one-line entry here before the directory becomes a pattern.
 
-Frontend copies of Rust IPC contracts and action types.
+## Cross-cutting rules
 
-`src/lib/utils/`
-
-Pure frontend helpers only. No filesystem access, Tauri invoke calls, or component code.
-
-## Rust And Tauri
-
-`crates/core/`
-
-Portable explorer contracts and logic: IPC types, directory snapshots, job scheduling, cancellation, sorting/filtering/search contracts, and cache-friendly models.
-
-`crates/platform-windows/`
-
-Windows-specific filesystem and shell integration. Windows API details stay here and do not leak into frontend code.
-
-`src-tauri/src/commands/`
-
-Small Tauri command handlers. Commands validate input, call domain services, and serialize results/errors. They should not grow into filesystem engines.
-
-`src-tauri/src/explorer/`
-
-Host-side explorer orchestration that connects commands, core models, and platform services.
-
-## New Top-Level Directories
-
-Adding a new top-level source directory under `src/`, `crates/`, or `src-tauri/src/` requires a one-line entry here before the directory becomes a pattern.
-
-## Cross-Cutting Rules
-
-- Frontend never performs real filesystem work directly.
-- Frontend never executes shell commands.
-- Tauri command wrappers stay typed.
+- `core` stays free of IO and GPUI.
+- `fs` stays free of GPUI and UI state.
+- Views never run filesystem calls on the foreground thread. They use `cx.background_spawn`.
 - Platform-specific code stays behind platform crates or `#[cfg]` gates.
-- Security-sensitive boundary changes require an ADR.
+- Key bindings live in `crates/app/src/actions.rs`.
+- Changes to crate boundaries, destructive file behavior, process execution, or persistent storage require an ADR.

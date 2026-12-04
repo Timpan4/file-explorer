@@ -1,152 +1,124 @@
-# Architecture Blueprint
+# Architecture blueprint
 
-This is the target architecture. For organization, file-size, hygiene, and completion rules, use the [engineering handbook](handbook/).
+This page describes the architecture at commit cdab0a5, and the direction it grows in. For file layout, size limits, and hygiene rules, see the [engineering handbook](handbook/). The decision to use GPUI on Linux is in [ADR 0002](decisions/0002-gpui-linux-first.md).
 
-## Direction
-
-File Explorer is a Windows-first Tauri desktop shell with Rust-owned filesystem behavior. The renderer is intentionally thin: it displays typed state, sends typed user intent, and avoids filesystem policy.
+## Data flow
 
 ```text
-User intent -> Svelte UI -> typed Tauri wrapper -> Rust command -> core/platform service -> streamed UI state
+input -> actions (crates/app/src/actions.rs) -> Workspace -> active Pane
+Pane -> cx.background_spawn -> file-explorer-fs (blocking IO)
+fs result -> Pane (generation check) -> core (project, Selection, History) -> GPUI views
 ```
 
-## Frontend/Rust Boundary
+## Crates
 
-The frontend must not:
+| Crate | Owns | Must not |
+| --- | --- | --- |
+| `crates/core` (`file-explorer-core`) | Pure model: `Entry`, sorting, filtering (`project`), `Selection`, `History`, natural ordering | Do IO or depend on GPUI |
+| `crates/fs` (`file-explorer-fs`) | Blocking filesystem IO: two-pass listing, metadata, places, create, rename, trash | Depend on GPUI or hold UI state |
+| `crates/app` (`file-explorer`) | GPUI views (`Workspace`, `Pane`, the file list), actions and key bindings, background task orchestration | Sort, filter, or touch the filesystem directly |
+| `crates/platform-windows` | Old Windows shell code, kept for the Windows port | Join the workspace before the port |
 
-- enumerate directories
-- sort, filter, or search real directory contents
-- hydrate filesystem metadata
-- execute shell commands
-- perform copy, move, rename, delete, recycle, or create-folder operations directly
-- block the UI while waiting for filesystem I/O
+`crates/platform-windows` is excluded in the root `Cargo.toml`. Its manifest uses `workspace = true` for `chrono`, `base64`, `image`, and `windows`. The root manifest does not define those four dependencies, so the crate cannot resolve as it stands.
 
-Rust owns:
+## Ownership
 
-- directory enumeration
-- sorting, filtering, and search for real directories
-- metadata contracts
-- icon hydration coordination
-- cancellation and job scheduling
-- file operations
-- platform integration
+`Pane` owns one tab's state:
 
-## Rust Workspace
+- `History` (back and forward)
+- the listing: the folder path and its entries
+- the projected rows: indices into the listing, filtered and sorted
+- the filter, sort, and hidden-file setting
+- the selection
+- the load state and the load generation
+- the cancel flag for the current load
+- the name to select after the next load
+- the scroll and focus handles
 
-```text
-crates/
-  core/
-    src/
-      explorer/
-      ipc/
-  platform-windows/
-    src/
-      windows/
-src-tauri/
-  src/
-    commands/
-    explorer/
-```
+`Workspace` owns:
 
-Responsibilities:
+- the tabs and the active tab index
+- the address and filter input fields
+- the places list for the sidebar
+- the last error message, shown in the status bar
 
-- `crates/core`: portable explorer contracts, IPC types, job scheduling, snapshot caching, cancellation, and pure explorer logic.
-- `crates/platform-windows`: Windows filesystem enumeration, shell metadata, native icon hydration, recycle-bin/context-menu integration, and Windows API boundaries.
-- `src-tauri/src/commands`: small Tauri command handlers and validation.
-- `src-tauri/src/explorer`: host-side orchestration that wires commands to core and platform services.
+The workspace routes actions to the active pane. When the active pane navigates or changes its filter, the workspace copies the folder and filter into its input fields.
 
-Future `platform-macos` and `platform-linux` crates should match core contracts. The UI should not learn platform details.
+## Two-pass listing
 
-## Frontend Shape
+Listing a folder runs in two passes on a background task.
 
-```text
-src/
-  lib/
-    components/
-      explorer/
-      settings/
-      ui/
-      window/
-    stores/
-    tauri/
-    types/
-    utils/
-  routes/
-```
+1. `list_directory` reads the directory and records each name and kind. On Linux the kind comes from the directory read itself, so regular files are not `stat`-ed. Symlinks are resolved once, so a link to a folder navigates like a folder. The pass checks the cancel flag for each entry.
+2. `read_metadata` fills in size and modified time for each entry, in the same order. It also checks the cancel flag for each entry.
 
-Responsibilities:
+The pane applies the first pass as soon as it returns, so names paint before metadata loads. The metadata pass applies later, and sorting by size or modified time re-projects the rows.
 
-- `components/explorer`: explorer shell, panes, rows, command bars, context menus, loading/error/empty states, and status surfaces.
-- `components/settings`: settings UI and related controls.
-- `components/ui`: generic primitives with no explorer-specific behavior.
-- `components/window`: window chrome and app frame.
-- `stores`: UI state, session state, workspace state, settings, dialogs, notifications, and action orchestration.
-- `tauri`: typed frontend wrappers around Tauri commands.
-- `types`: frontend copies of IPC contracts.
-- `utils`: pure frontend helpers only.
+Limit: the first pass reads the whole directory before anything applies. It does not stream partial batches.
 
-## Command Contracts
+## Stale results and generations
 
-Every Tauri command should have:
+Each load gets a new generation number and a new cancel flag. The pane keeps the generation of the current load and sets the old load's cancel flag when a new load starts.
 
-- a Rust serde model or existing shared model
-- a TypeScript type
-- a typed frontend wrapper
-- serialized errors suitable for user-facing UI
-- cancellation or request identity when it can race navigation
+- `apply_listing`, `apply_metadata`, and `fail_load` return early unless their generation matches the current one. A result from a superseded load does not change the pane.
+- A cancelled pass returns without touching the pane.
+- The background task stops at the next entry check once its flag is set.
 
-Commands should be narrow and intent-shaped. Avoid broad payloads that become hidden filesystem APIs.
+Same-folder refresh keeps the current rows visible until the new listing arrives. The pane compares the old and new folder. For the same folder, it remaps the selection by entry name (`Selection::remap`). For a different folder, it clears the selection and scrolls to the top. The previous folder's rows stay visible, dimmed, until the first pass of the new folder applies.
 
-## Navigation And Refresh
+## Projection and selection
 
-Navigation uses request/job identity so stale work cannot replace current state.
+`core::project(entries, filter, show_hidden, sort)` returns the visible rows as indices into the listing:
 
-Same-path refresh:
+- Folders group first in both sort directions.
+- The filter is a case-insensitive substring match on the name.
+- Sort ties break by natural name order.
 
-1. Keep the current list visible.
-2. Start a replacement snapshot.
-3. Stage incoming rows while work is in progress.
-4. Swap atomically when the replacement snapshot completes.
-5. Preserve selection and focus where refreshed data still supports them.
+`Selection` stores entry indices, a cursor, and an anchor for Shift-range selection. Its operations take the visible rows in display order, because keyboard and range behavior follow what is on screen. `retain_visible` drops selected entries that the filter hides.
 
-Fast refreshes still need confirmation through stable status surfaces, not layout-shifting spinners.
+Limit: `Pane::reproject` calls `project` on the foreground thread after each listing, filter change, and sort change. The roadmap lists moving this off the foreground thread as open work.
 
-## File Operations
+## File operations
 
-File operations flow through Rust commands and future queue orchestration:
+- New folder runs `fs::create_folder` on a background task. The pane selects the new name after the refresh.
+- Delete runs `fs::trash` on a background task. Before the call, the pane picks the next unselected row as the new cursor, and it selects that name after the refresh.
+- Rename has a backend, `fs::rename` and `Pane::rename_entry`, but no UI calls it yet.
 
-- create folder
-- rename
-- delete/recycle
-- copy
-- move
-- conflict handling
-- cancellation
-- progress reporting
+Errors reach the user in one of two ways. The pane emits `PaneEvent::Failed` for trash failures, and the workspace stores other failures as its status error. The status bar shows the message until the next navigation.
 
-The UI displays operation state. Rust owns execution and filesystem error handling.
+## Events
 
-## Performance Conditions
+`Pane` emits `PaneEvent::Navigated` when its folder changes, and `PaneEvent::Failed` for a failed action. `Workspace` subscribes to every pane. On `Navigated`, it clears the error and syncs the inputs if the pane is active.
 
-The roadmap owns specific budgets. Architecture must preserve the conditions that make them possible:
+## Actions and key bindings
 
-- streamed directory deltas
-- virtualized lists
-- cheap fields before expensive enrichments
-- snapshot caching
-- cancelable jobs
-- no UI-thread sorting/searching for real directories
+Actions and their key bindings are defined in `crates/app/src/actions.rs`. There are two key contexts:
 
-## Extension Points
+- `FileList`: list navigation, selection, open, and trash. Bound when a list has focus.
+- `Workspace`: navigation, refresh, hidden files, new folder, tabs, and focus. Bound from anywhere in the window.
 
-- dual-pane workspace model
-- preview adapters
-- archive browsing
-- properties and hashes
-- Git integration
-- cloud providers
-- FTP/SFTP
-- plugin boundaries
-- cross-platform backends
+Handlers live in `crates/app/src/workspace.rs`. `Rename` is bound to F2 in `FileList`, but no handler exists yet.
 
-Each extension must define whether it runs on the hot path, how it is canceled, what it caches, and what data crosses the Tauri boundary.
+## Rendering
+
+- `crates/app/src/file_list.rs` draws the column header and the rows.
+- The rows use `uniform_list` with a fixed row height. Each row's id comes from its entry name.
+- Colors come from the theme (`cx.theme()`).
+- The status bar shows the visible and total item counts, the selected count, a hidden-files marker, and the load state.
+
+## Windows port
+
+`crates/platform-windows` holds code from the earlier Windows app. It stays out of the workspace until the port. Platform code goes behind the same crate boundaries. Windows-specific behavior should not leak into `core` or into the views. [ADR 0002](decisions/0002-gpui-linux-first.md) sets this rule.
+
+## Extension points
+
+- Panels: a second pane beside the first.
+- Preview adapters.
+- A search index.
+- Batch rename and saved layouts.
+- Themes beyond the system light and dark.
+- Git integration.
+- Cloud providers, FTP, and SFTP.
+- Plugin boundaries.
+- Platform backends.
+
+Each extension must state four things. Does it run on the hot path? How is it cancelled? What does it cache? What data crosses from `crates/fs` into the app?

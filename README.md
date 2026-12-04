@@ -1,95 +1,214 @@
 # File Explorer
 
-Windows-first desktop file explorer with a Rust filesystem core and a thin Tauri/Svelte renderer.
+A keyboard-first file explorer for Linux, written in Rust on GPUI through GPUI Kit. It aims at the panel-and-tab style of [File Pilot](https://filepilot.tech). COSMIC on Wayland comes first. Windows follows later behind the same crate boundaries.
 
-The goal is simple: feel like the file manager Windows should have shipped. It should be native-feeling, theme-aware, compact, calm, modern, and visibly faster than Files.
+## Status
 
-## Quick Start
+The app can:
 
-Requirements:
+- browse with tabs, split panels, and a history dropdown. Tabs can be duplicated, locked, and closed in bulk. Middle-click closes a tab.
+- show each panel as a details list or a thumbnail grid, and zoom the grid tiles
+- navigate from a places sidebar, bookmarks, a GoTo bar with recent folders and path completion, and a command palette
+- type a path in the address bar (`~` expands to home), and go back, forward, up, and refresh
+- sort by column, show or hide dotfiles, and filter names by substring or fuzzy match
+- search a folder recursively, and reveal a result in its own folder
+- preview the cursor row in the inspector: text (long lines wrap by default), images (fitted to the dock, with zoom from Fit to 200%), and properties
+- copy, cut, paste, duplicate, and move to trash through a queue with progress, cancel, and a conflict prompt
+- drag rows onto another panel or a folder row to copy them there, and hold Shift when you release to move them. Files dragged in from other applications are copied into the folder they land on.
+- open files with the default application, pick a handler with Open With, and open a terminal in the current folder
+- restore bookmarks and the session (panels, tabs, view mode, and inspector) on the next start
+- follow the system light or dark appearance
 
-- Bun
-- Rust and Cargo
-- Tauri 2 Windows system prerequisites
+Delete moves the selection to the trash immediately. There is no confirmation step yet.
 
-Install dependencies and start the desktop app:
+Not built yet: native clipboard formats, a drive-wide index, batch rename, saved layouts, custom themes, confirmation or undo for delete, and keyboard remapping. [ROADMAP.md](ROADMAP.md) tracks each item.
+
+## Build and run
+
+Install a stable Rust toolchain with `rustfmt` and `clippy`. The workspace uses Rust edition 2024.
+
+Install the system packages for your distribution.
+
+Arch:
 
 ```sh
-bun install
-bun run tauri dev
+sudo pacman -S wayland libxkbcommon vulkan-icd-loader fontconfig glib2
 ```
 
-Useful checks:
+Debian and Ubuntu:
 
 ```sh
-bun run typecheck
-bun run test
-bun run rust:test
-bun run rust:check
-bun run check
-bun run build
+sudo apt-get install libwayland-dev libxkbcommon-x11-dev libvulkan-dev libfontconfig-dev libxcb1-dev libglib2.0-dev
 ```
 
-`bun run check` runs the full local bundle: frontend typecheck, Bun tests, Rust tests, and Rust check.
-`bun run rust:test` and `bun run rust:check` cover the full Rust workspace on Windows; on non-Windows hosts they run the portable core crate and leave Windows platform verification to a Windows machine.
-Pull requests to `main` run `.github/workflows/ci.yml` in GitHub Actions on Windows and Ubuntu with the same testing standard, followed by `bun run build`.
+The Ubuntu CI job also installs `libx11-xcb-dev`, `libssl-dev`, and `pkg-config`.
 
-To slow navigation for UI testing, set `VITE_EXPLORER_NAV_DELAY_MS` before starting dev.
+Run the app with an optional folder. Without one, or when the path does not exist, it opens your home folder.
 
-```powershell
-$env:VITE_EXPLORER_NAV_DELAY_MS = "500"
-bun run tauri dev
+```sh
+cargo run --release -p file-explorer -- ~/some/folder
 ```
 
-## Current Capabilities
+Run the same checks as CI on Ubuntu:
 
-- Rust-backed streamed directory navigation
-- snapshot caching and cancellation-aware jobs
-- native Windows icon hydration
-- virtualized details list
-- breadcrumbs and path navigation
-- tabs
-- keyboard navigation and selection
-- rename, delete-to-recycle-bin, and create-folder actions
-- Rust-owned sort, filter, and search
-- developer timing traces and artificial navigation delay controls
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
 
-## Product Rules
+## Install on Linux
 
-- Rust owns directory enumeration, sorting, filtering, search, metadata hydration, cancellation, and file operations.
-- Svelte renders typed state and sends typed user intent through Tauri wrappers.
-- Large lists stay virtualized.
-- Expensive enrichments such as thumbnails, Git state, hashes, previews, cloud metadata, archive inspection, and network providers stay off the navigation hot path.
-- Windows is the first-class platform; Rust boundaries should still leave room for future macOS/Linux backends.
+The desktop entry in `packaging/linux/file-explorer.desktop` adds File Explorer to your application launcher and makes it a handler for folders. Its `Exec` line runs `file-explorer` from `PATH`, so install the binary first.
 
-## Stack
+1. Install the binary into `~/.cargo/bin`. A rustup shell setup adds that directory to `PATH`, but a desktop session can start without it. Launchers need `file-explorer` on the session's `PATH`.
 
-- Tauri 2
-- SvelteKit and Svelte 5
-- TypeScript
-- Bun
-- Rust workspace crates
-- Windows shell and filesystem APIs through `crates/platform-windows`
+   ```sh
+   cargo install --path crates/app --locked
+   ```
 
-## Current Focus
+2. Install the desktop entry:
 
-The project is moving from fast single-pane navigation toward daily-driver file work:
+   ```sh
+   mkdir -p ~/.local/share/applications
+   cp packaging/linux/file-explorer.desktop ~/.local/share/applications/
+   update-desktop-database ~/.local/share/applications
+   ```
 
-- queued copy/move operations with progress, cancellation, and conflict handling
-- startup, navigation, sort, search, and scroll metrics
-- dual-pane state model
-- native or shell-backed Windows context menu flow
-- full session restore across app restarts
+   `update-desktop-database` is optional. It refreshes the launcher's index so the entry appears without a re-login.
+
+3. Make File Explorer the default handler for folders:
+
+   ```sh
+   xdg-mime default file-explorer.desktop inode/directory
+   xdg-mime query default inode/directory
+   ```
+
+   The first command writes your choice to `~/.config/mimeapps.list`. The second prints `file-explorer.desktop` when it took effect.
+
+The app opens the first path it receives. It does not open several folders at once yet.
+
+## Screenshots without a desktop
+
+The screenshot example renders the workspace offscreen and writes a PNG. Use it to review visual changes.
+
+```sh
+cargo run --release -p file-explorer --example screenshot -- ~/dev /tmp/shot.png --select 3
+```
+
+Options:
+
+- `--size WxH`: window size in logical pixels (default `960x720`)
+- `--scale F`: device scale factor (default `1`)
+- `--light`: light theme (the default is dark)
+- `--select N`: select N rows, starting at the second row
+- `--filter TEXT`: type TEXT into the filter
+- `--split`: open a second panel
+- `--rename`: start renaming the cursor row (the second row when nothing is selected)
+- `--visit DIR`: navigate to DIR before the shot, so it lands in recent folders. Repeatable; the last visit stays open.
+- `--palette`: open the command palette
+- `--query TEXT`: type TEXT into the command palette
+- `--goto TEXT`: open the GoTo bar with TEXT typed (`""` shows recent folders)
+- `--inspector`: show the inspector dock for the cursor row
+- `--grid`: show the active panel as a grid, waiting for thumbnails to load
+- `--search TEXT`: open the recursive folder search and type TEXT into it
+- `--lock`: lock the active tab, as Ctrl+Shift+L does
+
+## Keyboard
+
+The keys below come from `crates/app/src/actions.rs`. Commands with no key, such as Close other tabs, Show inspector, and Focus file list, run from the command palette (Ctrl+Shift+P).
+
+Keys that act on the file list apply only when the list has focus and no text field is active.
+
+### Moving and selecting
+
+| Keys | Action |
+| --- | --- |
+| Up, Down | Move the cursor |
+| Left, Right | Move the cursor left or right |
+| Shift+Up, Shift+Down | Extend the selection up or down |
+| Shift+Left, Shift+Right | Extend the selection left or right |
+| Page Up, Page Down | Move by one page |
+| Home, End | First or last row |
+| Shift+Home, Shift+End | Extend the selection to the first or last row |
+| Ctrl+A | Select all |
+| Escape | Clear the selection |
+| Space | Show or hide the inspector |
+| Tab | Focus the other panel |
+
+### Opening and navigating
+
+| Keys | Action |
+| --- | --- |
+| Enter | Open the cursor row |
+| Backspace, Alt+Up | Go to the parent folder |
+| Alt+Left, Alt+Right | Back and forward |
+| F5, Ctrl+R | Refresh |
+| Ctrl+H | Show or hide dotfiles |
+| Ctrl+P, Ctrl+G | Go to folder |
+| Ctrl+L | Focus the address bar |
+| Ctrl+F | Focus the filter |
+| Ctrl+Shift+F | Search in the folder |
+| Ctrl+Shift+P | Command palette |
+| Ctrl+B | Add or remove a bookmark for the current folder |
+| Ctrl+I | Show or hide the inspector |
+| F6 | Focus file operations |
+
+### Files
+
+| Keys | Action |
+| --- | --- |
+| F2 | Rename |
+| Delete | Move the selection to the trash |
+| Ctrl+Shift+N | New folder |
+| Ctrl+Alt+N | New file |
+| Ctrl+C, Ctrl+X, Ctrl+V | Copy, cut, and paste |
+| Ctrl+D | Duplicate the selection |
+| Ctrl+Shift+C | Copy the path |
+| Shift+F10 | Open the context menu |
+| Ctrl+Shift+T | Open a terminal in the current folder |
+
+### Tabs and panels
+
+| Keys | Action |
+| --- | --- |
+| Ctrl+T, Ctrl+W | New tab and close tab |
+| Ctrl+Tab, Ctrl+Shift+Tab | Next and previous tab |
+| Ctrl+Shift+D | Duplicate the tab |
+| Ctrl+Shift+L | Lock or unlock the tab |
+| `Ctrl+\` | Show or hide the split view |
+
+### Views
+
+| Keys | Action |
+| --- | --- |
+| Ctrl+1, Ctrl+2 | Details view and grid view |
+| Ctrl+=, Ctrl+- | Larger and smaller grid tiles |
+| Ctrl+0 | Reset the grid tile size |
+
+### Search overlay
+
+| Keys | Action |
+| --- | --- |
+| Alt+I | Toggle ignored files |
+| Alt+H | Toggle hidden files |
+
+With the mouse, click selects, Ctrl+click toggles a row, Shift+click extends the selection, and double-click opens. Right-click opens the context menu. Middle-click closes a tab.
+
+## Crates
+
+- `crates/core`: the pure model. Entries, sorting, filtering, selection, and history. No IO and no GPUI.
+- `crates/fs`: blocking filesystem IO. Listing, metadata, places, and file operations.
+- `crates/app`: the GPUI app, its views, and key bindings.
+- `crates/platform-windows`: old Windows shell code, kept outside the workspace until the Windows port.
+
+See the [architecture blueprint](docs/architecture-blueprint.md) for ownership and data flow.
 
 ## Docs
 
-Start with the [docs index](docs/README.md). Key entry points:
-
-- [Product Vision](docs/product-vision.md)
-- [Architecture Blueprint](docs/architecture-blueprint.md)
-- [Development Workflow](docs/development-workflow.md)
-- [Engineering Handbook](docs/handbook/README.md)
-- [Contributor Guide](CONTRIBUTING.md)
-- [Agent Guide](AGENTS.md)
-
-UI work follows [DESIGN.md](DESIGN.md). Product tracking lives in [ROADMAP.md](ROADMAP.md) and [TODOS.md](TODOS.md).
+- [Contributing](CONTRIBUTING.md)
+- [Agent guide](AGENTS.md)
+- [Docs index](docs/README.md)
+- [Design brief](DESIGN.md)
+- [Roadmap](ROADMAP.md) and [TODOs](TODOS.md)
+- [Release readiness](docs/release.md)

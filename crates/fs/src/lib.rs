@@ -1,0 +1,101 @@
+//! Filesystem IO for the explorer. Every function here blocks; callers run them on a
+//! background executor and pass a cancel flag for work that can race navigation.
+
+pub mod archive;
+#[cfg(unix)]
+pub mod batch_rename;
+pub mod create_file;
+mod dir_size;
+pub mod icons;
+pub mod inspector;
+mod listing;
+mod ops;
+mod places;
+pub mod search;
+#[cfg(unix)]
+pub mod state_store;
+pub mod thumbnails;
+pub mod transfer;
+mod watch;
+
+pub use create_file::create_file;
+pub use dir_size::{DirSize, dir_size};
+pub use inspector::{FileInspection, InspectKind, InspectLimits, PreviewContent, inspect};
+pub use listing::{list_directory, read_metadata};
+pub use ops::{create_folder, rename, trash};
+pub use places::{Place, PlaceKind, Usage, home_dir, places, usage};
+pub use search::{SearchOptions, SearchStats, walk_search};
+#[cfg(unix)]
+pub use state_store::{
+    LoadOutcome, Locations, load_bookmarks, load_session, resolve_existing_ancestor,
+    save_bookmarks, save_session,
+};
+pub use thumbnails::{
+    ThumbnailCache, ThumbnailImage, ThumbnailKey, ThumbnailLimits, generate_thumbnail,
+};
+pub use transfer::execute_transfer;
+pub use watch::{DirWatcher, watch_directory};
+
+/// Set by the owner when a newer request supersedes this one.
+pub type CancelFlag = std::sync::atomic::AtomicBool;
+
+#[derive(Debug)]
+pub enum FsError {
+    Cancelled,
+    Io(std::io::Error),
+    Archive {
+        path: std::path::PathBuf,
+        reason: String,
+    },
+    /// The user supplied a name the filesystem would reject or misinterpret.
+    InvalidName(&'static str),
+    AlreadyExists(String),
+    Trash(String),
+}
+
+impl std::fmt::Display for FsError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => formatter.write_str("cancelled"),
+            Self::Io(error) => write!(formatter, "{error}"),
+            Self::Archive { path, reason } => {
+                write!(
+                    formatter,
+                    "Could not open archive {}: {reason}",
+                    path.display()
+                )
+            }
+            Self::InvalidName(reason) => formatter.write_str(reason),
+            Self::AlreadyExists(name) => write!(formatter, "\"{name}\" already exists"),
+            Self::Trash(message) => write!(formatter, "could not move to trash: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for FsError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for FsError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FsError;
+    use std::error::Error as _;
+
+    #[test]
+    fn io_errors_expose_their_source() {
+        let error = FsError::from(std::io::Error::other("disk"));
+        assert_eq!(error.source().map(ToString::to_string), Some("disk".into()));
+        assert!(FsError::Cancelled.source().is_none());
+    }
+}

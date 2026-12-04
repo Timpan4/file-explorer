@@ -1,109 +1,91 @@
-# Development Workflow
+# Development workflow
 
-## Package Manager
+## Toolchain
 
-Use Bun for frontend package management, scripts, and scaffolding.
+Use a stable Rust toolchain with `rustfmt` and `clippy`. CI installs both. The workspace uses Rust edition 2024. The root `Cargo.toml` sets the minimum `rust-version`.
 
-Install dependencies and start the Tauri app:
+Install the system packages in the [README](../README.md#build-and-run) before the first build.
 
-```sh
-bun install
-bun run tauri dev
-```
+Dependencies are managed by Cargo. There is no separate package manager.
 
-Common checks:
+## Commands
 
-```sh
-bun run typecheck
-bun run test
-bun run rust:test
-bun run rust:check
-bun run check
-bun run build
-```
-
-`bun run check` runs the current local verification bundle:
+Run the app with a folder:
 
 ```sh
-bun run typecheck && bun run test && bun run rust:test && bun run rust:check
+cargo run --release -p file-explorer -- ~/some/folder
 ```
 
-`bun run rust:test` and `bun run rust:check` run the full Rust workspace on Windows. On non-Windows hosts they run `file-explorer-core` only, because `crates/platform-windows` and the Tauri host bind to Windows APIs. Run the Windows scripts on a Windows machine before claiming platform or Tauri behavior complete.
-
-To slow navigation for UI testing, set `VITE_EXPLORER_NAV_DELAY_MS` before starting dev.
-
-```powershell
-$env:VITE_EXPLORER_NAV_DELAY_MS = "500"
-bun run tauri dev
-```
-
-## Pull Request CI
-
-The existing `.github/workflows/ci.yml` workflow runs the testing standard for pull requests to `main` on Windows and Ubuntu:
+Run the checks:
 
 ```sh
-bun run typecheck
-bun run test
-bun run rust:test
-bun run rust:check
-bun run build
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
 
-CI runs explicit commands so failures identify the broken layer. Keep `bun run check` aligned with the local bundle above.
+Render the workspace offscreen and check it visually:
 
-## Dependency Policy
+```sh
+cargo run --release -p file-explorer --example screenshot -- ~/dev /tmp/shot.png --select 3
+```
 
-Use the latest stable version by default. Before adding, installing, upgrading, or recommending dependencies, APIs, SDKs, CLIs, frameworks, runtimes, templates, or external services, verify the current stable version from an authoritative source.
+The example takes `--size WxH`, `--scale F`, `--light`, `--select N`, and `--filter TEXT`.
 
-Preferred sources:
+## Local verification bundle
 
-- `bun pm`, `npm view`, or registry metadata for frontend packages
-- `cargo search`, `cargo info`, or crates.io for Rust crates
-- official docs or release pages for Tauri, SvelteKit, Bun, Rust, and Windows APIs
+Before hand-off, run the three checks above. They match the Ubuntu job in CI.
 
-If latest stable conflicts with project constraints, choose the newest compatible version and document why.
+## Continuous integration
 
-## Testing Standard
+`.github/workflows/ci.yml` runs on pull requests to `main` and on pushes to `main`.
 
-Tests should prove behavior, contracts, or invariants. Avoid tests that only mirror implementation branches.
+- Ubuntu: installs the system libraries, then runs `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo test --workspace --locked`.
+- Windows: runs `cargo test -p file-explorer-core -p file-explorer-fs --locked`. The GPUI app is Linux-first, so the job only checks the portable crates.
+- Both jobs build against the committed `Cargo.lock`, restore a Cargo cache keyed by OS, toolchain, and lockfile, and stop at an explicit timeout.
 
-Use:
+## Dependency policy
 
-- focused examples for regressions and user-visible behavior
-- contract tests when IPC shapes or frontend wrappers can drift
-- frontend tests for typed wrappers, pure state logic, path helpers, selection behavior, and stable renderer contracts
-- Rust tests for filesystem contracts, snapshot/cache behavior, job cancellation, projection/sort invariants, and Windows platform helpers
-- property-style tests for deterministic logic with compact invariants, such as sort specs, path normalization, selection math, and cache keys
+Use the latest stable version by default. Before adding, upgrading, or recommending a dependency, verify its current stable version from an authoritative source. Use `cargo search` or `cargo info`, or the crates.io page.
 
-Do not require property tests for Svelte rendering, native Windows shell integration, or Tauri commands that need live OS state unless the risk justifies the setup.
+- GPUI Kit is pinned to `=0.12.0` in the workspace. Upgrade it in one deliberate step, because GPUI changes often ([ADR 0002](decisions/0002-gpui-linux-first.md)).
+- Before using a GPUI Kit API, read its source in the cargo registry (`gpui-kit-0.12.0`, `gpui-component-0.12.0`, `gpui-base-0.12.0`, and `gpui-pre-0.3.15`). Do not invent APIs.
 
-## Verification
+If the latest stable version conflicts with a project constraint, choose the newest compatible version and record why.
 
-Run the checks that match the change:
+## Testing standard
 
-- docs-only change: inspect links and headings; no app build is usually required
-- frontend type or component change: `bun run typecheck`
-- frontend behavior change: relevant `bun run test` coverage
-- production build, routing, or static output change: `bun run build`
-- Rust backend change: `bun run rust:check`
-- Rust behavior change: `bun run rust:test` or targeted crate tests
-- full local verification before hand-off: `bun run check`
-- Tauri integration change: `bun run tauri dev` smoke test when practical
+Tests prove behavior, contracts, or invariants. Avoid tests that only mirror implementation branches.
+
+- Unit tests sit in `#[cfg(test)]` modules next to the code. `crates/fs` tests use `tempfile` for real directories.
+- `crates/core` tests cover projection order, selection math, history, and natural ordering. These are pure, so they run fast and need no fixtures.
+- `crates/fs` tests cover listing kinds, metadata, folder creation collisions, rename validation, and the user-dir and mount parsing in places.
+- Use focused examples for regressions and user-visible behavior.
+- Use property-style tests for deterministic logic with compact invariants, such as sort specs and selection ranges.
+
+Before adding a test, check whether an existing test already fails on the same break.
+
+## Verification by change
+
+- Docs-only: check links and headings. No cargo run is needed.
+- `crates/core` or `crates/fs` change: run `cargo test -p file-explorer-core -p file-explorer-fs`, then `cargo test --workspace`.
+- `crates/app` behavior change: run the app on a real folder and smoke test the affected flow.
+- `crates/app` visual change: render the screenshot example and look at the output.
+- Before hand-off: run the full verification bundle.
 
 If a check cannot run locally, report the blocker and what remains unverified.
 
-## Manual Smoke Areas
+## Manual smoke areas
 
-For UI or Tauri changes, smoke the affected path:
+For changes to the app, check the affected path:
 
-- launch the app
-- navigate to a normal folder
-- navigate to a large folder
-- sort and filter/search
-- refresh the same path
-- select with mouse and keyboard
-- verify stale navigation does not overwrite current rows
-- verify error UI with an unavailable path when relevant
+- launch the app on a normal folder
+- open a large folder and confirm the list scrolls without a stall
+- sort by each column, and filter by name
+- refresh the same folder and confirm the rows stay visible
+- select with the mouse and with the keyboard, including with no focused row
+- navigate quickly through several folders and confirm the last one wins
+- enter a path that is not a folder, and open a folder that cannot be read, and confirm the error names the action and the path
 
 ## Tracking
 

@@ -1,8 +1,8 @@
-# Engineering Handbook
+# Engineering handbook
 
 Short rules for working in this repo. The handbook is the source of truth for organization, file size, hygiene, and completion checks. If another doc contradicts it, fix the contradiction.
 
-## Use These Pages
+## Use these pages
 
 - Adding or moving files: [code-organization.md](code-organization.md).
 - Touching a long file: [file-size-and-split.md](file-size-and-split.md).

@@ -1,32 +1,32 @@
-# Docs Index
+# Docs index
 
-Documentation for the Windows-first file explorer. Read product intent first, then architecture, workflow, and the handbook.
+Documentation for the Linux-first file explorer built on GPUI. Read the product intent first, then the architecture, the workflow, and the handbook.
 
-## Start Here
+## Start here
 
-- [Product Vision](product-vision.md): product identity, UX posture, performance posture, and shell expectations.
-- [Architecture Blueprint](architecture-blueprint.md): Rust/Svelte/Tauri boundaries, module layout, IPC contracts, and extension points.
-- [Design Brief](../DESIGN.md): visual and interaction authority for the Explorer-like shell.
+- [Product vision](product-vision.md): identity, UX posture, performance posture, and safety.
+- [Architecture blueprint](architecture-blueprint.md): crate boundaries, state ownership, listing, and stale-result handling.
+- [Design brief](../DESIGN.md): visual and interaction authority.
 
 ## Workflow
 
-- [Development Workflow](development-workflow.md): setup, commands, dependency policy, checks, and testing standard.
-- [Engineering Handbook](handbook/): code organization, split guidance, hygiene rules, and completion checklist.
-- [Contributor Guide](../CONTRIBUTING.md): human contributor setup, scope, checks, and PR expectations.
+- [Development workflow](development-workflow.md): setup, commands, dependency policy, checks, and CI.
+- [Engineering handbook](handbook/): code organization, file size, hygiene, and the completion checklist.
+- [Contributor guide](../CONTRIBUTING.md): contributor setup, scope, checks, and hand-off.
 
 ## Decisions
 
-- [Architecture Decision Records](decisions/): locked-in decisions and ADR triggers.
-- [Agent Guide](../AGENTS.md): agent-facing architecture, UX, verification, and Git rules.
+- [Architecture decision records](decisions/): locked-in decisions and ADR triggers.
+- [Agent guide](../AGENTS.md): agent-facing architecture, GPUI Kit rules, UX rules, verification, and Git workflow.
 
 ## Tracking
 
-- [Roadmap](../ROADMAP.md): phases, budgets, and non-negotiables.
-- [TODOs](../TODOS.md): near-term implementation backlog.
-- [Release Flow](release.md): release readiness and future publishing checklist.
+- [Roadmap](../ROADMAP.md): feature order, phases, budgets, and non-negotiables.
+- [TODOs](../TODOS.md): near-term backlog.
+- [Release flow](release.md): the release readiness gate. The release process is not defined yet.
 
 ## Shortcuts
 
-- UI shell behavior: read [Product Vision](product-vision.md), [Design Brief](../DESIGN.md), and [code organization](handbook/code-organization.md).
-- Rust filesystem behavior: read [Architecture Blueprint](architecture-blueprint.md), [Development Workflow](development-workflow.md), and [ADR 0001](decisions/0001-rust-owned-filesystem-boundary.md).
-- Finishing work: read the [PR / Agent Checklist](handbook/pr-checklist.md).
+- Shell and UI behavior: [product vision](product-vision.md), [design brief](../DESIGN.md), and [code organization](handbook/code-organization.md).
+- Filesystem and listing behavior: [architecture blueprint](architecture-blueprint.md), [development workflow](development-workflow.md), and [ADR 0002](decisions/0002-gpui-linux-first.md), which keeps the Rust-owned filesystem rule from ADR 0001.
+- Finishing work: [PR and agent checklist](handbook/pr-checklist.md).
