@@ -520,9 +520,7 @@ async fn foreign_remote_only_paste_reports_no_local_files(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
-async fn a_transfer_requested_during_a_foreign_read_runs_after_the_paste(
-    cx: &mut TestAppContext,
-) {
+async fn a_transfer_requested_during_a_foreign_read_runs_after_the_paste(cx: &mut TestAppContext) {
     let folders = Folders::new();
     let source = folders.write("file.txt");
     let elsewhere = folders.source.with_file_name("elsewhere");
