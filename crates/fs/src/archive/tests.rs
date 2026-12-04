@@ -256,13 +256,20 @@ fn cancelling_while_a_tar_is_decoding_stops_the_read() {
         inner: Cursor<Vec<u8>>,
         cancel: &'a CancelFlag,
         after: u64,
+        late_reads: &'a std::cell::Cell<usize>,
     }
     impl std::io::Read for CancelAfter<'_> {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.cancel.load(Ordering::Relaxed) {
+                self.late_reads.set(self.late_reads.get() + 1);
+            }
             let position = self.inner.position();
             if position >= self.after {
+                // Flip the flag and hand over one byte, so the read in progress
+                // still has bytes left to decode.
                 self.cancel.store(true, Ordering::Relaxed);
-                return self.inner.read(buf);
+                let len = buf.len().min(1);
+                return self.inner.read(&mut buf[..len]);
             }
             // Stop each read at the boundary, so the flag flips exactly there.
             let room = usize::try_from(self.after - position).unwrap_or(usize::MAX);
@@ -274,23 +281,31 @@ fn cancelling_while_a_tar_is_decoding_stops_the_read() {
     let tar = tar_with(&["one.txt", "two.txt", "three.txt"]);
     let read = |after| {
         let cancel = CancelFlag::default();
+        let late_reads = std::cell::Cell::new(0);
         let reader = CancelAfter {
             inner: Cursor::new(tar.clone()),
             cancel: &cancel,
             after,
+            late_reads: &late_reads,
         };
         let limits = readers::Limits {
             entries: 10,
             decoded_bytes: u64::MAX,
         };
         let result = readers::read_compressed_tar(reader, Path::new("t.tar"), &cancel, limits);
-        (result.map(|_| ()), cancel.load(Ordering::Relaxed))
+        (
+            result.map(|_| ()),
+            cancel.load(Ordering::Relaxed),
+            late_reads.get(),
+        )
     };
     // Reading past the end only cancels once nothing is left to decode.
-    assert!(matches!(read(u64::MAX), (Ok(()), false)));
-    // The flag flips after the first member's header and body have been read.
-    let (result, cancelled) = read(1024);
+    assert!(matches!(read(u64::MAX), (Ok(()), false, 0)));
+    // The flag flips partway through skipping the first member's body. The
+    // skip stops there: nothing reads the archive again.
+    let (result, cancelled, late_reads) = read(600);
     assert!(cancelled);
+    assert_eq!(late_reads, 0);
     assert_eq!(result.unwrap_err().to_string(), "cancelled");
 }
 
