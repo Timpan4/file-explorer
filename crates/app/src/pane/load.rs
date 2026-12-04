@@ -157,7 +157,8 @@ impl Pane {
         let generation = self.generation;
         let cancel = self.cancel.clone();
         let dir = self.dir().to_path_buf();
-        let previous = (self.listing.dir == dir).then(|| self.listing.entries.clone());
+        let previous = (self.listing.dir == dir)
+            .then(|| (self.listing.entries.clone(), self.listing.archive.clone()));
         let view = self.view.clone();
         self.in_flight = true;
         self.refresh_pending = false;
@@ -171,9 +172,15 @@ impl Pane {
                 let (dir, cancel) = (dir.clone(), cancel.clone());
                 cx.background_spawn(async move {
                     let (mut entries, source) = fs::archive::list_location(&dir, &cancel)?;
-                    if let Some(previous) = previous {
+                    // A path that switched between a folder and an archive holds
+                    // different entries, and archive folders have no recursive sizes.
+                    if let Some((previous, archive)) = previous
+                        && archive.as_deref() == source.archive_path()
+                    {
                         Entry::carry_metadata(&previous, &mut entries);
-                        Entry::carry_dir_sizes(&previous, &mut entries);
+                        if archive.is_none() {
+                            Entry::carry_dir_sizes(&previous, &mut entries);
+                        }
                     }
                     let projected = Projection::new(view, &entries);
                     Ok::<_, FsError>((Arc::<[Entry]>::from(entries), projected, source))

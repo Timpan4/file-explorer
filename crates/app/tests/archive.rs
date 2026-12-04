@@ -369,3 +369,40 @@ fn folder_sizes_leave_archive_folders_blank_instead_of_pending(cx: &mut TestAppC
     assert!(cx.debug_bounds("size-cell-docs=").is_some());
     assert!(cx.debug_bounds("size-cell-docs=…").is_none());
 }
+
+#[gpui_kit::test]
+fn a_folder_replaced_by_an_archive_drops_its_folder_sizes(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(Format::Zip.name());
+    std::fs::create_dir_all(path.join("docs")).unwrap();
+    std::fs::write(path.join("docs/big.bin"), vec![0; 4096]).unwrap();
+    let (workspace, cx, _) = open(cx, dir.path());
+    keys(cx, "down enter ctrl-shift-s");
+    assert_eq!(paths(&workspace, cx).0, path);
+    let docs_size = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |workspace, cx| {
+            let pane = workspace.active_pane(cx);
+            let pane = pane.read(cx);
+            assert!(!pane.entries().is_empty());
+            pane.entries()
+                .iter()
+                .find(|entry| entry.name == "docs")
+                .and_then(|entry| entry.dir_size)
+        })
+    };
+    assert!(docs_size(&workspace, cx).is_some_and(|size| size.bytes == 4096));
+
+    std::fs::remove_dir_all(&path).unwrap();
+    Format::Zip.write(dir.path());
+    keys(cx, "f5");
+    workspace.read_with(cx, |workspace, cx| {
+        let pane = workspace.active_pane(cx);
+        assert!(
+            pane.read(cx)
+                .entries()
+                .iter()
+                .any(|entry| entry.name == "license.txt")
+        );
+    });
+    assert_eq!(docs_size(&workspace, cx), None);
+}
