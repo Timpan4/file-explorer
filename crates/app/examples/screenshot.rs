@@ -9,10 +9,13 @@
 //!   --filter TEXT    type TEXT into the filter
 //!   --split          open a second panel
 //!   --rename         start renaming the cursor row (the second row when nothing is selected)
-//!   --batch-rename TEMPLATE  preview a batch rename (selects three rows by default)
+//!   --batch-rename TEMPLATE  preview a batch rename (selects three rows from the
+//!                            first by default, or N rows from the first with --select N)
 //!   --batch-find TEXT        set the batch find value
 //!   --batch-replace TEXT     set the batch replacement
 //!   --batch-regex            interpret the batch find value as a regular expression
+//!                            (each --batch-* flag opens the preview; without
+//!                            --batch-rename it uses the {name} template)
 //!   --visit DIR      navigate to DIR before the shot, so it lands in recent
 //!                    folders (repeatable; the last visit stays open)
 //!   --palette        open the command palette
@@ -114,7 +117,7 @@ impl Render for Desktop {
 
 fn parse_options() -> Options {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: screenshot <dir> <out.png> [--size WxH] [--scale F] [--light] [--select N] [--filter TEXT] [--split] [--rename] [--batch-rename TEMPLATE [--batch-find TEXT] [--batch-replace TEXT] [--batch-regex]] [--visit DIR]... [--palette] [--query TEXT] [--goto TEXT] [--inspector] [--search TEXT] [--grid] [--folder-sizes|--folder-sizes-pending] [--lock] [--glass] [--context-menu] [--menu-query TEXT] [--menu-pin ID] [--column-widths M,T,S] [--hover-at X,Y]";
+    let usage = "usage: screenshot <dir> <out.png> [--size WxH] [--scale F] [--light] [--select N] [--filter TEXT] [--split] [--rename] [--batch-rename TEMPLATE] [--batch-find TEXT] [--batch-replace TEXT] [--batch-regex] [--visit DIR]... [--palette] [--query TEXT] [--goto TEXT] [--inspector] [--search TEXT] [--grid] [--folder-sizes|--folder-sizes-pending] [--lock] [--glass] [--context-menu] [--menu-query TEXT] [--menu-pin ID] [--column-widths M,T,S] [--hover-at X,Y]";
     let dir = PathBuf::from(args.next().expect(usage));
     let out = PathBuf::from(args.next().expect(usage));
     let mut options = Options {
@@ -303,10 +306,11 @@ fn main() -> anyhow::Result<()> {
         }
         let pane = panel.read(cx).active_pane().clone();
         pane.update(cx, |pane, cx| {
-            // Batch rename needs two rows, so its default starts at the first row.
-            if options.select == 0 && options.batch_rename.is_some() {
+            // Batch rename needs two rows, so its selection starts at the first row.
+            if options.batch_rename.is_some() {
+                let last = options.select.checked_sub(1).unwrap_or(2);
                 pane.move_cursor_to(0, false, cx);
-                pane.move_cursor_to(2, true, cx);
+                pane.move_cursor_to(last, true, cx);
             } else if options.select > 0 {
                 pane.move_cursor_to(1, false, cx);
                 pane.move_cursor_to(options.select, true, cx);
