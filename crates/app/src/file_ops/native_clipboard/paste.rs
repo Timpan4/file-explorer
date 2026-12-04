@@ -261,18 +261,26 @@ impl FileOpsQueue {
         None
     }
 
+    /// Shows a paste problem in its pane while that pane still shows the paste's
+    /// folder. Otherwise the file-operations summary keeps it.
     fn report_paste_issue(
         &mut self,
         pane: &WeakEntity<Pane>,
-        _destination: &Path,
+        destination: &Path,
         message: String,
         failed: bool,
         cx: &mut Context<Self>,
     ) {
-        if pane
-            .update(cx, |_, cx| cx.emit(PaneEvent::Failed(message.clone())))
-            .is_err()
-        {
+        let shown = pane
+            .update(cx, |pane, cx| {
+                let showing = pane.dir() == destination;
+                if showing {
+                    cx.emit(PaneEvent::Failed(message.clone()));
+                }
+                showing
+            })
+            .unwrap_or(false);
+        if !shown {
             if failed {
                 self.summary.failed += 1;
             }

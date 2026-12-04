@@ -568,6 +568,26 @@ async fn a_transfer_requested_during_a_foreign_read_runs_after_the_paste(
 }
 
 #[gpui_kit::test]
+async fn a_delayed_paste_failure_skips_a_pane_that_left_its_folder(cx: &mut TestAppContext) {
+    let folders = Folders::new();
+    let (workspace, recorder, cx) = open_recorded(cx, &folders.destination);
+    let errors = errors(&workspace, cx);
+    recorder.set_foreign(None, Some(b"https://example.test/a".to_vec()), None);
+    let resume = recorder.pause_reads();
+
+    cx.simulate_keystrokes("ctrl-v");
+    cx.run_until_parked();
+    navigate(&workspace, &folders.source, cx);
+    resume.send(()).unwrap();
+    let queue = cx.update(|_, cx| workspace.read(cx).file_operations().clone());
+    cx.condition(&queue, |queue, _| !queue.is_busy()).await;
+    cx.run_until_parked();
+
+    assert!(errors.borrow().is_empty());
+    assert!(cx.debug_bounds("file-ops-outcome").is_some());
+}
+
+#[gpui_kit::test]
 async fn copy_and_paste_remain_available_without_a_global(cx: &mut TestAppContext) {
     let folders = Folders::new();
     let source = folders.write("local.txt");
