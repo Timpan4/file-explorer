@@ -3,7 +3,7 @@ use futures::channel::oneshot;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::io::{self as fd_io, Errno};
-use rustix::pipe::{PipeFlags, pipe_with};
+use rustix::pipe::{PipeFlags, fcntl_getpipe_size, fcntl_setpipe_size, pipe_with};
 use std::io;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
@@ -130,6 +130,12 @@ pub(super) fn serve(
 
 fn write(fd: OwnedFd, mut bytes: &[u8], deadline: Instant) -> io::Result<()> {
     nonblocking(&fd)?;
+    // A pipe with room for the whole payload takes it in one write, so a reader
+    // that stalls cannot see a URI cut short at the deadline. Only payloads past
+    // the user's pipe size limit (usually 1 MiB) can still end mid-record.
+    if fcntl_getpipe_size(&fd).is_ok_and(|size| size < bytes.len()) {
+        fcntl_setpipe_size(&fd, bytes.len()).ok();
+    }
     while !bytes.is_empty() {
         wait_for(&fd, PollFlags::OUT, deadline)?;
         match fd_io::write(&fd, bytes) {
@@ -194,6 +200,21 @@ mod tests {
         let deadline = Instant::now() + READ_TIMEOUT;
         write(writer, b"clipboard", deadline).unwrap();
         assert_eq!(read(reader, deadline, Mime::Gnome).unwrap(), b"clipboard");
+    }
+
+    #[test]
+    fn a_payload_within_the_pipe_limit_is_written_whole_without_a_reader() {
+        let (reader, writer) = reader_pipe().unwrap();
+        let payload = vec![b'x'; 256 * 1024];
+        // Nothing reads until the write has returned.
+        write(
+            writer,
+            &payload,
+            Instant::now() + std::time::Duration::from_millis(200),
+        )
+        .unwrap();
+        let deadline = Instant::now() + READ_TIMEOUT;
+        assert_eq!(read(reader, deadline, Mime::Gnome).unwrap(), payload);
     }
 
     #[test]
