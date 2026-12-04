@@ -130,7 +130,7 @@ fn read_plain_tar(
     Ok(index)
 }
 
-fn read_compressed_tar(
+pub(super) fn read_compressed_tar(
     decoder: impl Read,
     path: &Path,
     cancel: &CancelFlag,

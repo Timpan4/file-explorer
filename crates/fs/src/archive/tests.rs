@@ -251,6 +251,50 @@ fn cancelled_empty_archive_index_requests_fail() {
 }
 
 #[test]
+fn cancelling_while_a_tar_is_decoding_stops_the_read() {
+    struct CancelAfter<'a> {
+        inner: Cursor<Vec<u8>>,
+        cancel: &'a CancelFlag,
+        after: u64,
+    }
+    impl std::io::Read for CancelAfter<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let position = self.inner.position();
+            if position >= self.after {
+                self.cancel.store(true, Ordering::Relaxed);
+                return self.inner.read(buf);
+            }
+            // Stop each read at the boundary, so the flag flips exactly there.
+            let room = usize::try_from(self.after - position).unwrap_or(usize::MAX);
+            let len = buf.len().min(room);
+            self.inner.read(&mut buf[..len])
+        }
+    }
+
+    let tar = tar_with(&["one.txt", "two.txt", "three.txt"]);
+    let read = |after| {
+        let cancel = CancelFlag::default();
+        let reader = CancelAfter {
+            inner: Cursor::new(tar.clone()),
+            cancel: &cancel,
+            after,
+        };
+        let limits = readers::Limits {
+            entries: 10,
+            decoded_bytes: u64::MAX,
+        };
+        let result = readers::read_compressed_tar(reader, Path::new("t.tar"), &cancel, limits);
+        (result.map(|_| ()), cancel.load(Ordering::Relaxed))
+    };
+    // Reading past the end only cancels once nothing is left to decode.
+    assert!(matches!(read(u64::MAX), (Ok(()), false)));
+    // The flag flips after the first member's header and body have been read.
+    let (result, cancelled) = read(1024);
+    assert!(cancelled);
+    assert_eq!(result.unwrap_err().to_string(), "cancelled");
+}
+
+#[test]
 fn archive_index_bounds_the_bytes_of_new_names() {
     let mut index = Index::new(10).with_name_bytes_limit(8);
     let mut add = |path: &[u8]| {
