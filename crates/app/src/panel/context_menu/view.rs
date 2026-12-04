@@ -15,7 +15,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
     Anchor, App, AppContext as _, Bounds, Context, Div, Entity, EventEmitter, FocusHandle,
     Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, Render,
-    Role, ScrollHandle, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    Role, ScrollHandle, Size, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     anchored, div, px,
 };
 
@@ -44,6 +44,8 @@ pub(super) struct SearchMenu {
     /// the pointer rests on its trigger.
     submenu_open: bool,
     submenu_active: Option<usize>,
+    /// The window size of the last render, to recheck the flyout after a resize.
+    rendered_size: Option<Size<Pixels>>,
     scroll: ScrollHandle,
     submenu_scroll: ScrollHandle,
     _subscriptions: [Subscription; 3],
@@ -97,6 +99,7 @@ impl SearchMenu {
             active: None,
             submenu_open: false,
             submenu_active: None,
+            rendered_size: None,
             scroll: ScrollHandle::new(),
             submenu_scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
@@ -232,7 +235,11 @@ impl SearchMenu {
             cx.notify();
         }
         // Hovering shows the flyout but keeps the highlight, and so the pin
-        // shortcut, on the trigger under the pointer.
+        // shortcut, on the trigger under the pointer. Returning from the flyout
+        // moves the highlight back to the trigger and leaves the flyout open.
+        if self.submenu_active.take().is_some() {
+            cx.notify();
+        }
         if !self.submenu_open && self.can_open_submenu() {
             self.submenu_open = true;
             self.submenu_scroll.scroll_to_item(0);
@@ -300,6 +307,12 @@ impl SearchMenu {
 impl Render for SearchMenu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let size = window.viewport_size();
+        // A resize lays the list out during this frame, after the anchor below
+        // is read. One more frame checks the trigger against that layout.
+        if self.submenu_open && self.rendered_size.is_some_and(|rendered| rendered != size) {
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
+        }
+        self.rendered_size = Some(size);
         let anchor = self
             .submenu_open
             .then(|| self.visible_active_bounds())

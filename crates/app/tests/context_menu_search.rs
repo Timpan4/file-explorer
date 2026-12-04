@@ -258,6 +258,22 @@ fn hovering_open_with_shows_apps_but_alt_p_pins_the_trigger(cx: &mut TestAppCont
     // Right moves the highlight into the open flyout.
     keys(cx, "right");
     highlight(cx, "context-menu-item-open-with:editor.desktop");
+
+    // Pointing at an app and back at the trigger keeps the flyout open, and
+    // Alt+P again acts on the trigger under the pointer, not the app.
+    let app = bounds(cx, "context-menu-item-open-with:editor.desktop").center();
+    cx.simulate_mouse_move(app, None, Modifiers::none());
+    cx.run_until_parked();
+    highlight(cx, "context-menu-item-open-with:editor.desktop");
+    let trigger = bounds(cx, "context-menu-item-open-with").center();
+    cx.simulate_mouse_move(trigger, None, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("context-menu-submenu").is_some());
+    highlight(cx, "context-menu-item-open-with");
+    keys(cx, "alt-p");
+    workspace.read_with(cx, |workspace, cx| {
+        assert!(workspace.pinned_actions(cx).ids().is_empty())
+    });
 }
 
 #[gpui_kit::test]
@@ -268,14 +284,17 @@ fn a_flyout_hidden_by_a_resize_stays_closed_when_the_trigger_returns(cx: &mut Te
     keys(cx, "down right");
     assert!(cx.debug_bounds("context-menu-submenu").is_some());
 
-    cx.simulate_resize(size(px(960.0), px(40.0)));
-    // A frame lays out the list at the new size; the next one sees that layout.
-    cx.update(|window, _| window.refresh());
-    cx.run_until_parked();
+    // Tests have no frame loop, so deliver the frames the menu asked for. A
+    // resize draws once; the menu must request the frame that sees the new layout.
+    let resize = |cx: &mut VisualTestContext, height| {
+        cx.simulate_resize(size(px(960.0), px(height)));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+    };
+    resize(cx, 40.0);
     assert!(cx.debug_bounds("context-menu-submenu").is_none());
-    cx.simulate_resize(size(px(960.0), px(640.0)));
-    cx.update(|window, _| window.refresh());
-    cx.run_until_parked();
+    resize(cx, 640.0);
     assert!(cx.debug_bounds("context-menu-item-open-with").is_some());
     assert!(cx.debug_bounds("context-menu-submenu").is_none());
     assert!(recorder.take().is_empty());
