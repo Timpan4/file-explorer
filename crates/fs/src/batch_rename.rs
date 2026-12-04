@@ -42,6 +42,9 @@ struct Root {
 pub struct Error {
     pub cancelled: bool,
     pub rollback: Vec<String>,
+    /// A step moved an entry it could not verify afterwards, so that entry was
+    /// left at its new name.
+    pub left_moved: bool,
     problems: Vec<String>,
 }
 
@@ -50,6 +53,7 @@ impl Error {
         Self {
             cancelled: false,
             rollback: Vec::new(),
+            left_moved: false,
             problems: vec![problem.into()],
         }
     }
@@ -58,8 +62,34 @@ impl Error {
         Self {
             cancelled: true,
             rollback: Vec::new(),
+            left_moved: false,
             problems: vec!["Cancelled".into()],
         }
+    }
+
+    /// Any part of the folder this error leaves differently from before the run.
+    pub fn left_changes(&self) -> bool {
+        self.left_moved || !self.rollback.is_empty()
+    }
+}
+
+struct StepError {
+    moved: bool,
+    reason: String,
+}
+
+impl From<String> for StepError {
+    fn from(reason: String) -> Self {
+        Self {
+            moved: false,
+            reason,
+        }
+    }
+}
+
+impl fmt::Display for StepError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.reason)
     }
 }
 
@@ -353,25 +383,29 @@ impl<'a> Move<'a> {
         &self,
         folder: &Folder,
         #[cfg(test)] on_rename: &mut dyn FnMut(RenamePhase, &Path, &Path),
-    ) -> Result<(), String> {
+    ) -> Result<(), StepError> {
         let from = folder.access.join(self.from);
         let to = folder.access.join(self.to);
         match folder.entry_identity(self.from) {
             Ok(actual) if matches_identity(self.identity, actual) => {}
-            Ok(_) => return Err("source changed".into()),
-            Err(error) => return Err(format!("cannot check source: {error}")),
+            Ok(_) => return Err(String::from("source changed").into()),
+            Err(error) => return Err(format!("cannot check source: {error}").into()),
         }
         #[cfg(test)]
         on_rename(RenamePhase::Before, &from, &to);
-        rename_noreplace(&from, &to).map_err(|error| error.to_string())?;
+        rename_noreplace(&from, &to).map_err(|error| StepError::from(error.to_string()))?;
         #[cfg(test)]
         on_rename(RenamePhase::After, &from, &to);
         let unverified = "Move completed. Destination verification failed, so this move was left in place without rollback";
-        match folder.entry_identity(self.to) {
-            Ok(actual) if matches_identity(self.identity, actual) => Ok(()),
-            Ok(_) => Err(unverified.into()),
-            Err(error) => Err(format!("{unverified}: {error}")),
-        }
+        let reason = match folder.entry_identity(self.to) {
+            Ok(actual) if matches_identity(self.identity, actual) => return Ok(()),
+            Ok(_) => unverified.into(),
+            Err(error) => format!("{unverified}: {error}"),
+        };
+        Err(StepError {
+            moved: true,
+            reason,
+        })
     }
 }
 
@@ -413,7 +447,10 @@ fn execute(
                     #[cfg(test)]
                     on_rename,
                 )
-                .map_err(|reason| Error::problem(movement.show(&folder, reason)))?;
+                .map_err(|failure| Error {
+                    left_moved: failure.moved,
+                    ..Error::problem(movement.show(&folder, failure))
+                })?;
             // Only a move verified at both names is eligible for rollback.
             done.push(movement);
         }
@@ -468,6 +505,7 @@ fn revalidate(
         Err(Error {
             cancelled: false,
             rollback: Vec::new(),
+            left_moved: false,
             problems,
         })
     }

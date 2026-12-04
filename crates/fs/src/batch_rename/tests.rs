@@ -117,6 +117,7 @@ fn a_mid_batch_collision_restores_successful_steps_without_overwriting() {
     .unwrap_err();
     assert!(error.to_string().contains("/y"));
     assert!(error.rollback.is_empty());
+    assert!(!error.left_changes());
     assert_names(dir.path(), &[("a", "a"), ("b", "b"), ("y", "outside")]);
 }
 
@@ -197,6 +198,7 @@ fn a_source_swapped_between_check_and_rename_is_left_at_the_new_name() {
         )
     );
     assert!(error.rollback.is_empty());
+    assert!(error.left_moved && error.left_changes());
     assert_names(
         dir.path(),
         &[("a", "a"), ("y", "replacement"), ("aside", "b")],

@@ -257,14 +257,14 @@ impl Workspace {
                         let reason =
                             format!("Batch rename in {} failed. {error}", refresh.dir.display());
                         let cancelled = error.cancelled && error.rollback.is_empty();
-                        let rollback_failed = !error.rollback.is_empty();
+                        let keep_error = error.left_changes();
                         refresh.failed(cx);
                         if cancelled {
                             notice("Batch rename cancelled".into(), window, cx);
                         } else if current {
                             dialog
                                 .update(cx, |dialog, cx| {
-                                    dialog.failed(reason, rollback_failed, listing, cx)
+                                    dialog.failed(reason, keep_error, listing, cx)
                                 })
                                 .ok();
                         } else {

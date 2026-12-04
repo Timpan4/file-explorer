@@ -53,7 +53,7 @@ pub(super) struct Dialog {
     cancel_focus: FocusHandle,
     running: bool,
     error: Option<String>,
-    /// A failed rollback leaves names the user must see until they act.
+    /// An error that left entries renamed stays until the user acts.
     error_kept: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -359,13 +359,13 @@ impl Dialog {
     pub(super) fn failed(
         &mut self,
         error: String,
-        rollback_failed: bool,
+        keep: bool,
         listing: Option<Listing>,
         cx: &mut Context<Self>,
     ) {
         self.running = false;
         self.error = Some(error);
-        self.error_kept = rollback_failed;
+        self.error_kept = keep;
         if let Some(listing) = listing {
             self.updated_listing = Some(Arc::new(listing));
         }
