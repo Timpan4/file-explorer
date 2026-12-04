@@ -250,6 +250,25 @@ fn cancelled_empty_archive_index_requests_fail() {
     ));
 }
 
+#[test]
+fn archive_index_bounds_the_bytes_of_new_names() {
+    let mut index = Index::new(10).with_name_bytes_limit(8);
+    let mut add = |path: &[u8]| {
+        index.add(
+            path,
+            index::Separators::Slash,
+            EntryKind::File,
+            Metadata::default(),
+            Path::new("names.tar"),
+        )
+    };
+    add(b"abcd/efgh").unwrap();
+    // The shared folder name is stored once.
+    let error = add(b"abcd/x").unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "name byte limit of 8 exceeded");
+}
+
 #[cfg(unix)]
 #[test]
 fn opens_regular_archives_through_symlinks() {

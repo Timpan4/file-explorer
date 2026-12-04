@@ -6,10 +6,16 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, Write as _};
 use std::path::{Component, Path};
 
+// TAR long names and ZIP names can each be large, so the entry bound alone does
+// not bound an index's memory. New names count against this budget.
+const NAME_BYTES_LIMIT: usize = 64 * 1024 * 1024;
+
 pub(super) struct Index {
     nodes: Vec<Node>,
     members: usize,
     entry_limit: usize,
+    name_bytes: usize,
+    name_bytes_limit: usize,
 }
 
 #[derive(Default)]
@@ -30,7 +36,15 @@ impl Index {
             nodes: vec![Node::default()],
             members: 0,
             entry_limit,
+            name_bytes: 0,
+            name_bytes_limit: NAME_BYTES_LIMIT,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_name_bytes_limit(mut self, limit: usize) -> Self {
+        self.name_bytes_limit = limit;
+        self
     }
 
     pub(super) fn check_entry_count(&self, count: usize) -> io::Result<()> {
@@ -68,6 +82,13 @@ impl Index {
             } else {
                 // Include implicit directories in the bound and exclude the virtual root.
                 self.check_entry_count(next)?;
+                self.name_bytes += name.len();
+                if self.name_bytes > self.name_bytes_limit {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("name byte limit of {} exceeded", self.name_bytes_limit),
+                    ));
+                }
                 self.nodes[parent]
                     .children
                     .insert(name.to_os_string(), next);
