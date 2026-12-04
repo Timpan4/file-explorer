@@ -5,11 +5,15 @@ use std::sync::atomic::Ordering;
 
 pub use file_explorer_core::DirSize;
 
+// The walk keeps one open handle per level, so a deeper tree is counted only to
+// this depth and reported as a lower bound rather than exhausting descriptors.
+const MAX_OPEN_DIRS: usize = 256;
+
 /// Sums the apparent sizes of regular files below a directory.
 pub fn dir_size(path: &Path, cancel: &CancelFlag) -> Result<DirSize, FsError> {
     check_cancel(cancel)?;
     // Trailing slashes or dots would otherwise make the final link an ancestor.
-    let result = walk(path.components().as_path(), cancel)?;
+    let result = walk(path.components().as_path(), cancel, MAX_OPEN_DIRS)?;
     check_cancel(cancel)?;
     Ok(result)
 }
@@ -32,7 +36,7 @@ fn add_bytes(size: &mut DirSize, bytes: u64) {
 }
 
 #[cfg(unix)]
-fn walk(path: &Path, cancel: &CancelFlag) -> Result<DirSize, FsError> {
+fn walk(path: &Path, cancel: &CancelFlag, max_open: usize) -> Result<DirSize, FsError> {
     use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, openat, statat};
     use std::collections::HashSet;
 
@@ -44,7 +48,11 @@ fn walk(path: &Path, cancel: &CancelFlag) -> Result<DirSize, FsError> {
     let mut dirs = vec![root];
     let mut size = DirSize::default();
 
-    while let Some(dir) = dirs.last_mut() {
+    loop {
+        let depth = dirs.len();
+        let Some(dir) = dirs.last_mut() else {
+            break;
+        };
         check_cancel(cancel)?;
         let Some(entry) = dir.next() else {
             dirs.pop();
@@ -70,6 +78,7 @@ fn walk(path: &Path, cancel: &CancelFlag) -> Result<DirSize, FsError> {
         }
         let identity = (stat.st_dev, stat.st_ino);
         match FileType::from_raw_mode(stat.st_mode) {
+            FileType::Directory if depth >= max_open => size.partial = true,
             FileType::Directory if seen.insert(identity) => {
                 // Open relative to the parent so a renamed ancestor or symlink
                 // replacement cannot redirect traversal.
@@ -95,7 +104,7 @@ fn walk(path: &Path, cancel: &CancelFlag) -> Result<DirSize, FsError> {
 }
 
 #[cfg(not(unix))]
-fn walk(path: &Path, cancel: &CancelFlag) -> Result<DirSize, FsError> {
+fn walk(path: &Path, cancel: &CancelFlag, max_open: usize) -> Result<DirSize, FsError> {
     use std::fs;
 
     if !path.symlink_metadata()?.is_dir() {
@@ -103,7 +112,11 @@ fn walk(path: &Path, cancel: &CancelFlag) -> Result<DirSize, FsError> {
     }
     let mut dirs = vec![fs::read_dir(path)?];
     let mut size = DirSize::default();
-    while let Some(dir) = dirs.last_mut() {
+    loop {
+        let depth = dirs.len();
+        let Some(dir) = dirs.last_mut() else {
+            break;
+        };
         check_cancel(cancel)?;
         let Some(entry) = dir.next() else {
             dirs.pop();
@@ -117,7 +130,9 @@ fn walk(path: &Path, cancel: &CancelFlag) -> Result<DirSize, FsError> {
             size.partial = true;
             continue;
         };
-        if metadata.is_dir() {
+        if metadata.is_dir() && depth >= max_open {
+            size.partial = true;
+        } else if metadata.is_dir() {
             match fs::read_dir(entry.path()) {
                 Ok(child) => dirs.push(child),
                 Err(_) => size.partial = true,
@@ -170,6 +185,29 @@ mod tests {
         );
         assert!(dir_size(&nested.join("loop"), &CancelFlag::default()).is_err());
         assert!(dir_size(&nested.join("loop/"), &CancelFlag::default()).is_err());
+    }
+
+    #[test]
+    fn folders_below_the_open_handle_limit_make_a_partial_size() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("one/two")).unwrap();
+        fs::write(root.path().join("one/a"), b"12").unwrap();
+        fs::write(root.path().join("one/two/b"), b"345").unwrap();
+        let cancel = CancelFlag::default();
+        assert_eq!(
+            walk(root.path(), &cancel, 3).unwrap(),
+            DirSize {
+                bytes: 5,
+                partial: false
+            }
+        );
+        assert_eq!(
+            walk(root.path(), &cancel, 2).unwrap(),
+            DirSize {
+                bytes: 2,
+                partial: true
+            }
+        );
     }
 
     #[test]
