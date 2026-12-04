@@ -125,7 +125,9 @@ impl Pane {
         for (index, size) in batch {
             entries[index].dir_size = Some(size);
         }
-        self.changed(cx);
+        // Only the size cells change. Keeping the revision stops the inspector
+        // and cursor follower from treating each batch as a new listing.
+        cx.notify();
     }
 
     fn finish_folder_sizes(&mut self, generation: u64, cx: &mut Context<Self>) {

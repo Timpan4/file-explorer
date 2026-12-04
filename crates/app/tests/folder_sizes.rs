@@ -67,6 +67,23 @@ fn keyboard_toggle_fills_details_sizes_and_blanks_them_again(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn folder_size_results_keep_the_pane_revision(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    make_folder(root.path(), "a", b"12345");
+    make_folder(root.path(), "b", b"12");
+    let (workspace, cx) = open(cx, root.path());
+    let pane = cx.update(|_, cx| workspace.read(cx).active_pane(cx));
+    key_without_parking(cx, TOGGLE);
+    let revision = cx.update(|_, cx| pane.read(cx).revision());
+    cx.run_until_parked();
+    assert_cell(cx, "size-cell-a=5 B");
+    assert_cell(cx, "size-cell-b=2 B");
+    // The inspector keys its request on the revision, so a size result must not
+    // restart a preview of the cursor entry.
+    assert_eq!(cx.update(|_, cx| pane.read(cx).revision()), revision);
+}
+
+#[gpui_kit::test]
 fn navigation_during_a_pass_uses_the_new_folders_sizes(cx: &mut TestAppContext) {
     let root = tempfile::tempdir().unwrap();
     let current = root.path().join("current");

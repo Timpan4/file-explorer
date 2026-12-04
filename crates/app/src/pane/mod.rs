@@ -318,7 +318,7 @@ impl Pane {
 
     /// Increases whenever anything this pane renders changes: listing, metadata,
     /// rows, selection, load state, or the rename editor. Observers compare it to skip
-    /// work when nothing moved.
+    /// work when nothing moved. Folder size results only notify.
     pub fn revision(&self) -> u64 {
         self.revision
     }
