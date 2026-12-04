@@ -82,13 +82,14 @@ impl Index {
             } else {
                 // Include implicit directories in the bound and exclude the virtual root.
                 self.check_entry_count(next)?;
-                self.name_bytes += name.len();
-                if self.name_bytes > self.name_bytes_limit {
+                let name_bytes = self.name_bytes + name.len();
+                if name_bytes > self.name_bytes_limit {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("name byte limit of {} exceeded", self.name_bytes_limit),
                     ));
                 }
+                self.name_bytes = name_bytes;
                 self.nodes[parent]
                     .children
                     .insert(name.to_os_string(), next);

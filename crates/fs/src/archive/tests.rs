@@ -296,7 +296,7 @@ fn cancelling_while_a_tar_is_decoding_stops_the_read() {
 
 #[test]
 fn archive_index_bounds_the_bytes_of_new_names() {
-    let mut index = Index::new(10).with_name_bytes_limit(8);
+    let mut index = Index::new(10).with_name_bytes_limit(9);
     let mut add = |path: &[u8]| {
         index.add(
             path,
@@ -307,10 +307,12 @@ fn archive_index_bounds_the_bytes_of_new_names() {
         )
     };
     add(b"abcd/efgh").unwrap();
-    // The shared folder name is stored once.
-    let error = add(b"abcd/x").unwrap_err();
+    // A refused name is not charged, and the shared folder name is stored once.
+    let error = add(b"abcd/yy").unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-    assert_eq!(error.to_string(), "name byte limit of 8 exceeded");
+    assert_eq!(error.to_string(), "name byte limit of 9 exceeded");
+    add(b"abcd/x").unwrap();
+    assert!(add(b"abcd/y").is_err());
 }
 
 #[cfg(unix)]
