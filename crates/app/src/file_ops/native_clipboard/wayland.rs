@@ -157,19 +157,28 @@ impl Adapter for WaylandClipboard {
     }
 }
 
-fn connect_to_display() -> io::Result<Connection> {
-    let display = std::env::var_os("WAYLAND_DISPLAY")
+/// The socket libwayland would pick: `WAYLAND_DISPLAY`, or `wayland-0` when it is
+/// unset, relative to `XDG_RUNTIME_DIR` unless absolute.
+fn display_path(
+    display: Option<std::ffi::OsString>,
+    runtime: Option<std::ffi::OsString>,
+) -> io::Result<PathBuf> {
+    let display = display.map_or_else(|| PathBuf::from("wayland-0"), PathBuf::from);
+    if display.is_absolute() {
+        return Ok(display);
+    }
+    let runtime = runtime
         .map(PathBuf::from)
-        .ok_or_else(|| io::Error::other("no Wayland display"))?;
-    let path = if display.is_absolute() {
-        display
-    } else {
-        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .ok_or_else(|| io::Error::other("no Wayland runtime directory"))?;
-        runtime.join(display)
-    };
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| io::Error::other("no Wayland runtime directory"))?;
+    Ok(runtime.join(display))
+}
+
+fn connect_to_display() -> io::Result<Connection> {
+    let path = display_path(
+        std::env::var_os("WAYLAND_DISPLAY"),
+        std::env::var_os("XDG_RUNTIME_DIR"),
+    )?;
     // GPUI owns any inherited WAYLAND_SOCKET. This client connects independently.
     let addr = SocketAddrUnix::new(&path)?;
     let fd = socket_with(
@@ -418,6 +427,25 @@ delegate_noop!(State: ignore wl_seat::WlSeat);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_path_defaults_to_wayland_0_in_the_runtime_directory() {
+        use std::path::Path;
+        let runtime = Some("/run/user/1000".into());
+        assert_eq!(
+            display_path(None, runtime.clone()).unwrap(),
+            Path::new("/run/user/1000/wayland-0")
+        );
+        assert_eq!(
+            display_path(Some("wayland-1".into()), runtime.clone()).unwrap(),
+            Path::new("/run/user/1000/wayland-1")
+        );
+        assert_eq!(
+            display_path(Some("/tmp/compositor".into()), None).unwrap(),
+            Path::new("/tmp/compositor")
+        );
+        assert!(display_path(None, Some("relative".into())).is_err());
+    }
     use crate::file_ops::native_clipboard::NativeClipboard;
     use file_explorer_core::clipboard_formats::{ClipboardMode, encode};
 
