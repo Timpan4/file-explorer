@@ -143,15 +143,24 @@ impl Render for Dialog {
             .on_action(cx.listener(|this, _: &BatchApply, window, cx| {
                 // Enter activates the focused button; elsewhere it applies. A run
                 // moves focus to Cancel, so Enter then does nothing and a repeated
-                // Enter cannot cancel the batch it started. Escape still cancels.
+                // Enter cannot cancel the batch it started, nor close the dialog
+                // over its error once it fails. Escape still cancels.
                 if this.recheck_focus.is_focused(window) {
                     this.recheck(true, cx);
                 } else if this.cancel_focus.is_focused(window) {
-                    if !this.running {
+                    if !this.running && this.enter_released {
                         this.cancel(cx);
                     }
                 } else {
+                    if this.can_apply() {
+                        this.enter_released = false;
+                    }
                     this.apply(cx);
+                }
+            }))
+            .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
+                if event.keystroke.key == "enter" {
+                    this.enter_released = true;
                 }
             }))
             .gap_3()

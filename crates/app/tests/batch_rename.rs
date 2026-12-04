@@ -475,6 +475,27 @@ fn an_apply_error_clears_once_a_reload_resolves_it(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_held_enter_cannot_close_the_dialog_over_a_failed_apply(cx: &mut TestAppContext) {
+    let (folder, workspace, cx) = open(cx, &["a", "b"]);
+    keys(cx, "down shift-down f2");
+    type_text(cx, "new-{n}");
+    fs::write(folder.path().join("new-2"), "outside").unwrap();
+    keys(cx, "enter");
+    assert!(painted(cx, "already exists"));
+
+    // Key repeats of the Enter that started the run land on Cancel.
+    keys(cx, "enter");
+    assert!(cx.update(|_, cx| workspace.read(cx).overlay_open()));
+    assert!(painted(cx, "already exists"));
+
+    cx.simulate_event(KeyUpEvent {
+        keystroke: Keystroke::parse("enter").unwrap(),
+    });
+    keys(cx, "enter");
+    assert!(!cx.update(|_, cx| workspace.read(cx).overlay_open()));
+}
+
+#[gpui_kit::test]
 fn a_deleted_sibling_clears_the_conflict_after_recheck_and_pane_reload(cx: &mut TestAppContext) {
     let (folder, workspace, cx) = open(cx, &["a", "b", "new-2"]);
     keys(cx, "down shift-down f2");
