@@ -28,10 +28,26 @@ pub fn size(bytes: u64) -> String {
     format!("{value:.1} {}", UNITS[unit])
 }
 
+/// A lower bound rounds down, so the shown value never exceeds what was counted.
+fn size_at_least(bytes: u64) -> String {
+    const UNITS: [&str; 6] = ["B", "kB", "MB", "GB", "TB", "PB"];
+    let mut unit = 0;
+    let mut divisor = 1u64;
+    while bytes / divisor >= 1000 && unit < UNITS.len() - 1 {
+        divisor *= 1000;
+        unit += 1;
+    }
+    if unit == 0 {
+        return format!("≥ {bytes} B");
+    }
+    let tenths = u128::from(bytes) * 10 / u128::from(divisor);
+    format!("≥ {}.{} {}", tenths / 10, tenths % 10, UNITS[unit])
+}
+
 pub fn details_size(entry: &Entry, show_folder_sizes: bool) -> (String, bool) {
     match entry.kind {
         EntryKind::Directory if show_folder_sizes => match entry.dir_size {
-            Some(result) if result.partial => (format!("≥ {}", size(result.bytes)), false),
+            Some(result) if result.partial => (size_at_least(result.bytes), false),
             Some(result) => (size(result.bytes), false),
             None => ("…".into(), true),
         },
@@ -77,6 +93,19 @@ mod tests {
         });
         assert_eq!(details_size(&entry, true), ("≥ 1.2 kB".into(), false));
         assert_eq!(details_size(&entry, false), (String::new(), false));
+        for (bytes, shown) in [
+            (999, "≥ 999 B"),
+            (1_299, "≥ 1.2 kB"),
+            (1_300, "≥ 1.3 kB"),
+            (999_999, "≥ 999.9 kB"),
+            (u64::MAX, "≥ 18446.7 PB"),
+        ] {
+            entry.dir_size = Some(DirSize {
+                bytes,
+                partial: true,
+            });
+            assert_eq!(details_size(&entry, true).0, shown, "{bytes}");
+        }
     }
 
     #[test]
