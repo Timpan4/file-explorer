@@ -434,6 +434,29 @@ fn apply_revalidation_updates_the_preview_for_a_new_sibling(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn an_apply_error_clears_once_a_reload_resolves_it(cx: &mut TestAppContext) {
+    let (folder, workspace, cx) = open(cx, &["a", "b"]);
+    keys(cx, "down shift-down f2");
+    type_text(cx, "new-{n}");
+    let sibling = folder.path().join("new-2");
+    fs::write(&sibling, "outside").unwrap();
+    keys(cx, "enter");
+    assert!(painted(cx, "already exists"));
+
+    // A reload of the unchanged folder keeps the explanation.
+    let pane = cx.update(|_, cx| workspace.read(cx).active_pane(cx));
+    cx.update(|_, cx| pane.update(cx, |pane, cx| pane.refresh(cx)));
+    cx.run_until_parked();
+    assert!(painted(cx, "already exists"));
+
+    fs::remove_file(&sibling).unwrap();
+    cx.update(|_, cx| pane.update(cx, |pane, cx| pane.refresh(cx)));
+    cx.run_until_parked();
+    assert!(painted(cx, "2 of 2 names will change"));
+    assert!(!painted(cx, "already exists"));
+}
+
+#[gpui_kit::test]
 fn a_deleted_sibling_clears_the_conflict_after_recheck_and_pane_reload(cx: &mut TestAppContext) {
     let (folder, workspace, cx) = open(cx, &["a", "b", "new-2"]);
     keys(cx, "down shift-down f2");

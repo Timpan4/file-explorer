@@ -53,6 +53,8 @@ pub(super) struct Dialog {
     cancel_focus: FocusHandle,
     running: bool,
     error: Option<String>,
+    /// A failed rollback leaves names the user must see until they act.
+    error_kept: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -190,6 +192,7 @@ impl Dialog {
             cancel_focus: cx.focus_handle(),
             running: false,
             error: None,
+            error_kept: false,
             _subscriptions: subscriptions,
         };
         dialog.recheck(false, cx);
@@ -297,6 +300,11 @@ impl Dialog {
         match result {
             Ok(Checked::Captured(snapshot)) => self.snapshot = Some(Arc::new(snapshot)),
             Ok(Checked::Observed(listing)) if pending.is_none() => {
+                // A failed Apply describes the folder it saw. Once the folder
+                // changes, the rebuilt preview speaks for it instead.
+                if !self.error_kept && self.updated_listing.as_deref() != Some(&listing) {
+                    self.error = None;
+                }
                 self.updated_listing = Some(Arc::new(listing));
             }
             Err(error) if pending.is_none() => {
@@ -351,11 +359,13 @@ impl Dialog {
     pub(super) fn failed(
         &mut self,
         error: String,
+        rollback_failed: bool,
         listing: Option<Listing>,
         cx: &mut Context<Self>,
     ) {
         self.running = false;
         self.error = Some(error);
+        self.error_kept = rollback_failed;
         if let Some(listing) = listing {
             self.updated_listing = Some(Arc::new(listing));
         }

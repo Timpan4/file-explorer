@@ -19,7 +19,7 @@ pub struct Snapshot {
     pub listing: Listing,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Listing {
     pub names: HashSet<OsString>,
     pub changed: HashSet<OsString>,
