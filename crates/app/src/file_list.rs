@@ -238,17 +238,8 @@ fn row(
     let cut = interactions.clipboard.read(cx).is_cut(&path);
     let theme = cx.theme();
     let icon = entry_icon(entry, ICON_SIZE, cx);
-    let modified = entry
-        .metadata
-        .and_then(|metadata| metadata.modified)
-        .map(format::modified)
-        .unwrap_or_default();
     // Archive listings have no folder sizes, so they show none rather than pending.
-    let (size, pending) = format::details_size(
-        entry,
-        state.show_folder_sizes() && !state.listing_is_archive(),
-    );
-    let kind = format::entry_type(entry.kind, &entry.name);
+    let folder_sizes = state.show_folder_sizes() && !state.listing_is_archive();
 
     let row = div()
         .id(ElementId::Path(Path::new(&entry.raw_name).into()))
@@ -295,18 +286,25 @@ fn row(
                 .child(name_cell(pane, entry, cx)),
         )
         .when_some(columns.modified, |el, width| {
+            let modified = entry
+                .metadata
+                .and_then(|metadata| metadata.modified)
+                .map(format::modified)
+                .unwrap_or_default();
             el.child(
                 cell(modified, width, theme.muted_foreground)
                     .debug_selector(|| format!("modified-cell-{}", entry.name)),
             )
         })
         .when_some(columns.kind, |el, width| {
+            let kind = format::entry_type(entry.kind, &entry.name);
             el.child(
                 cell(kind, width, theme.muted_foreground)
                     .debug_selector(|| format!("type-cell-{}", entry.name)),
             )
         })
         .when_some(columns.size, |el, width| {
+            let (size, pending) = format::details_size(entry, folder_sizes);
             let color = if pending {
                 theme.muted_foreground.opacity(0.75)
             } else {
