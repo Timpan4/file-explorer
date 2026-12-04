@@ -233,38 +233,66 @@ fn preserves_original_suffix_bytes_and_treats_folder_names_as_stems() {
 
 #[test]
 fn intermediate_text_may_exceed_the_name_limit_but_not_the_work_bound() {
-    let shortened = preview_names(
-        &["a.txt"],
-        &[],
-        Rule {
-            template: "x".repeat(1000),
-            find: "x+".into(),
-            regex: true,
-            replace: "short".into(),
-            ..Rule::default()
-        },
+    // Find and replace shrinks each name back under 255 bytes, so only the
+    // work bound can make a row invalid here.
+    let shrink = |template: String| {
+        preview_names(
+            &["a.txt"],
+            &[],
+            Rule {
+                template,
+                find: "x+".into(),
+                regex: true,
+                replace: "short".into(),
+                ..Rule::default()
+            },
+        )
+        .remove(0)
+    };
+    assert_eq!(
+        shrink("x".repeat(WORK_MAX)).new.as_deref(),
+        Some(OsStr::new("short.txt"))
     );
-    assert_eq!(shortened[0].new.as_deref(), Some(OsStr::new("short.txt")));
+    assert_eq!(
+        shrink("x".repeat(WORK_MAX + 1)).status,
+        Status::Invalid(NAME_TOO_LONG.into())
+    );
 
-    // An empty match at every position copies the replacement each time.
-    let expanded = preview_names(
-        &["abcdef"],
-        &[],
-        Rule {
-            find: "z*".into(),
-            regex: true,
-            replace: "y".repeat(WORK_MAX / 4),
-            ..Rule::default()
-        },
+    // Trimming shrinks a literal replacement of both dashes back to `a`.
+    let pad = |spaces: usize| {
+        preview_names(
+            &["-a-"],
+            &[],
+            Rule {
+                find: "-".into(),
+                replace: " ".repeat(spaces),
+                ..Rule::default()
+            },
+        )
+        .remove(0)
+    };
+    assert_eq!(pad(1000).new.as_deref(), Some(OsStr::new("a")));
+    assert_eq!(
+        pad(WORK_MAX / 2).status,
+        Status::Invalid(NAME_TOO_LONG.into())
     );
-    assert_eq!(expanded[0].status, Status::Invalid(NAME_TOO_LONG.into()));
-    let template = preview_names(
-        &["a"],
-        &[],
-        Rule {
-            template: "{name}".repeat(WORK_MAX),
-            ..Rule::default()
-        },
-    );
-    assert_eq!(template[0].status, Status::Invalid(NAME_TOO_LONG.into()));
+
+    // Each `$0` copies 1000 spaces. The longest expansion passes the bound
+    // before any of it is built, though trimming would leave `a` unchanged.
+    let expand = |references: usize| {
+        preview_names(
+            &["a"],
+            &[],
+            Rule {
+                template: format!("{}{{name}}", " ".repeat(1000)),
+                find: "^ +".into(),
+                regex: true,
+                replace: "${0}".repeat(references),
+                ..Rule::default()
+            },
+        )
+        .remove(0)
+    };
+    assert_eq!(expand(2).status, Status::Unchanged);
+    assert_eq!(expand(66).status, Status::Invalid(NAME_TOO_LONG.into()));
 }

@@ -26,7 +26,7 @@ Single rename (`crates/fs/src/ops.rs`, `rename`) validates the name and publishe
 
 - A pure function in `crates/core` turns the entries, in the list's visible order, and a rule into a plan: one row per entry with the old name, the new name, and a status. The rule has a name template with tokens for the original stem, the extension, and a counter with a start value and zero padding. It also has find and replace, either literal or as a regular expression, and a case change. By default the rule edits the stem and keeps the extension.
 - The dialog shows the whole plan live as the rule changes. Each row is one of: unchanged, renamed, invalid, or conflicting. An invalid name fails the same checks as single rename (empty, `.` or `..`, `/`, or NUL). A conflicting name either duplicates another row's new name or names an existing entry outside the batch.
-- Applying a rule never builds more than 64 KiB of intermediate text for one name. A rule that would, such as a long replacement at every match, makes the row invalid as too long.
+- Applying a rule never builds more than 64 KiB of intermediate text for one name. A rule that would, such as a long replacement at every match, makes the row invalid as too long. Each piece is checked before it is appended. A regular-expression replacement is checked against its longest possible expansion, every `$` reference counted as the whole match.
 - Apply stays disabled while any row is invalid or conflicting. Conflicts are shown, never resolved automatically. There is no Keep Both and no overwrite. Unchanged rows are skipped.
 
 ### Apply

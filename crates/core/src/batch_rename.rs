@@ -179,9 +179,9 @@ impl<'a> CompiledRule<'a> {
         let mut name = String::new();
         for token in &self.template {
             match token {
-                Token::Text(text) => name.push_str(text),
-                Token::Name => name.push_str(stem),
-                Token::Extension => name.push_str(extension),
+                Token::Text(text) => push_within(&mut name, text)?,
+                Token::Name => push_within(&mut name, stem)?,
+                Token::Extension => push_within(&mut name, extension)?,
                 Token::Counter(width) => {
                     use std::fmt::Write as _;
                     let n = self
@@ -189,11 +189,11 @@ impl<'a> CompiledRule<'a> {
                         .start
                         .checked_add(index)
                         .ok_or("Counter is too large")?;
+                    // A counter adds at most 255 bytes of padding and 20 digits,
+                    // so checking after the write keeps the bound.
                     let _ = write!(name, "{n:0width$}");
+                    within_work(name.len(), 0)?;
                 }
-            }
-            if name.len() > WORK_MAX {
-                return Err(NAME_TOO_LONG.into());
             }
         }
         if self.rule.include_extension && self.rule.template == "{name}" {
@@ -226,28 +226,52 @@ impl<'a> CompiledRule<'a> {
 }
 
 impl CompiledRule<'_> {
-    /// `Regex::replace_all`, stopping once the result passes the work bound.
+    /// `Regex::replace_all`, refusing any append that would pass the work bound.
     fn replace(&self, find: &Regex, name: &str) -> Result<String, String> {
+        let replace = &self.rule.replace;
+        let references = if self.rule.regex {
+            replace.matches('$').count()
+        } else {
+            0
+        };
         let mut result = String::new();
         let mut last = 0;
         for captures in find.captures_iter(name) {
             let Some(found) = captures.get(0) else {
                 continue;
             };
-            result.push_str(&name[last..found.start()]);
+            push_within(&mut result, &name[last..found.start()])?;
             if self.rule.regex {
-                captures.expand(&self.rule.replace, &mut result);
+                // Every group lies inside the match, so each `$` reference adds
+                // at most the match's length. Refuse before expanding, even when
+                // the actual expansion would have been shorter.
+                let longest = replace
+                    .len()
+                    .saturating_add(references.saturating_mul(found.len()));
+                within_work(result.len(), longest)?;
+                captures.expand(replace, &mut result);
             } else {
-                result.push_str(&self.rule.replace);
+                push_within(&mut result, replace)?;
             }
             last = found.end();
-            if result.len() > WORK_MAX {
-                return Err(NAME_TOO_LONG.into());
-            }
         }
-        result.push_str(&name[last..]);
+        push_within(&mut result, &name[last..])?;
         Ok(result)
     }
+}
+
+fn within_work(len: usize, extra: usize) -> Result<(), String> {
+    if len.saturating_add(extra) > WORK_MAX {
+        Err(NAME_TOO_LONG.into())
+    } else {
+        Ok(())
+    }
+}
+
+fn push_within(text: &mut String, piece: &str) -> Result<(), String> {
+    within_work(text.len(), piece.len())?;
+    text.push_str(piece);
+    Ok(())
 }
 
 #[derive(Debug)]
