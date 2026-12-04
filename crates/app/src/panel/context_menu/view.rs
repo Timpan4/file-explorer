@@ -40,6 +40,9 @@ pub(super) struct SearchMenu {
     items: Vec<Item>,
     rows: Rows,
     active: Option<usize>,
+    /// The flyout can be open with nothing in it highlighted, for example while
+    /// the pointer rests on its trigger.
+    submenu_open: bool,
     submenu_active: Option<usize>,
     scroll: ScrollHandle,
     submenu_scroll: ScrollHandle,
@@ -92,6 +95,7 @@ impl SearchMenu {
             items,
             rows: Rows::default(),
             active: None,
+            submenu_open: false,
             submenu_active: None,
             scroll: ScrollHandle::new(),
             submenu_scroll: ScrollHandle::new(),
@@ -121,7 +125,7 @@ impl SearchMenu {
             self.active = self.rows.main.iter().find_map(|row| row.selectable(&specs));
         }
         if !keep_highlight {
-            self.submenu_active = None;
+            self.close_submenu();
         }
         if let Some(position) = self.active_position(&self.rows.main, self.active) {
             self.scroll.scroll_to_item(position);
@@ -137,17 +141,23 @@ impl SearchMenu {
     /// The open submenu's highlight, closing the submenu first if its trigger has
     /// left the visible list, for example after the window shrank without a scroll.
     fn live_submenu(&mut self, cx: &mut Context<Self>) -> Option<usize> {
-        if self.submenu_active.is_some() && self.visible_active_bounds().is_none() {
-            self.submenu_active = None;
+        if self.submenu_open && self.visible_active_bounds().is_none() {
+            self.close_submenu();
             cx.notify();
         }
         self.submenu_active
     }
 
+    pub(super) fn close_submenu(&mut self) {
+        self.submenu_open = false;
+        self.submenu_active = None;
+    }
+
     fn step(&mut self, down: bool, cx: &mut Context<Self>) {
         self.live_submenu(cx);
         let specs: Vec<_> = self.items.iter().map(Item::spec).collect();
-        let (rows, active, scroll) = if self.submenu_active.is_some() {
+        let in_submenu = self.submenu_active.is_some();
+        let (rows, active, scroll) = if in_submenu {
             (
                 &self.rows.submenu,
                 &mut self.submenu_active,
@@ -176,17 +186,16 @@ impl SearchMenu {
         let (position, index) = selectable[next];
         *active = Some(index);
         scroll.scroll_to_item(position);
+        // The flyout belongs to the trigger the highlight just left.
+        if !in_submenu {
+            self.close_submenu();
+        }
         cx.notify();
     }
 
+    /// Opens the flyout of the highlighted trigger and highlights its first item.
     fn open_submenu(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(index) = self.active else {
-            return false;
-        };
-        if !matches!(self.items[index].group, Group::SubmenuTrigger(_))
-            || self.submenu_active.is_some()
-            || self.visible_active_bounds().is_none()
-        {
+        if self.submenu_active.is_some() || !self.can_open_submenu() {
             return false;
         }
         let Some(first) = self.rows.submenu.iter().find_map(|row| match *row {
@@ -195,10 +204,18 @@ impl SearchMenu {
         }) else {
             return false;
         };
+        self.submenu_open = true;
         self.submenu_active = Some(first);
         self.submenu_scroll.scroll_to_item(0);
         cx.notify();
         true
+    }
+
+    fn can_open_submenu(&self) -> bool {
+        self.active.is_some_and(|index| {
+            matches!(self.items[index].group, Group::SubmenuTrigger(_))
+                && self.visible_active_bounds().is_some()
+        })
     }
 
     fn hover(&mut self, index: usize, in_submenu: bool, cx: &mut Context<Self>) {
@@ -211,10 +228,16 @@ impl SearchMenu {
         }
         if self.active != Some(index) {
             self.active = Some(index);
-            self.submenu_active = None;
+            self.close_submenu();
             cx.notify();
         }
-        self.open_submenu(cx);
+        // Hovering shows the flyout but keeps the highlight, and so the pin
+        // shortcut, on the trigger under the pointer.
+        if !self.submenu_open && self.can_open_submenu() {
+            self.submenu_open = true;
+            self.submenu_scroll.scroll_to_item(0);
+            cx.notify();
+        }
     }
 
     fn run(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -231,11 +254,11 @@ impl SearchMenu {
     }
 
     fn toggle_pin(&mut self, index: usize, cx: &mut Context<Self>) {
-        let item = &self.items[index];
         // Moving the trigger to the pinned group also moves the flyout's anchor.
-        if matches!(item.group, Group::SubmenuTrigger(_)) {
-            self.submenu_active = None;
+        if matches!(self.items[index].group, Group::SubmenuTrigger(_)) {
+            self.close_submenu();
         }
+        let item = &self.items[index];
         self.pins.update(cx, |pins, cx| {
             pins.toggle(item.id());
             cx.notify();
@@ -278,8 +301,14 @@ impl Render for SearchMenu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let size = window.viewport_size();
         let anchor = self
-            .submenu_active
-            .and_then(|_| self.visible_active_bounds());
+            .submenu_open
+            .then(|| self.visible_active_bounds())
+            .flatten();
+        // A flyout whose trigger left the list stays closed, even when a later
+        // resize brings the trigger back.
+        if self.submenu_open && anchor.is_none() {
+            self.close_submenu();
+        }
         let submenu = anchor.map(|target| {
             anchored()
                 .attach(target, Anchor::TopRight)
@@ -312,7 +341,8 @@ impl Render for SearchMenu {
                 }
             }))
             .capture_action(cx.listener(|menu, _: &MoveLeft, _, cx| {
-                if menu.submenu_active.take().is_some() {
+                if menu.submenu_open {
+                    menu.close_submenu();
                     cx.stop_propagation();
                     cx.notify();
                 }

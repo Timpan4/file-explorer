@@ -88,9 +88,9 @@ impl SearchMenu {
             .when(!in_submenu, |list| {
                 list.on_scroll(cx.listener(|menu, _, _, cx| {
                     // The flyout anchors to the trigger, so any scroll moves it.
-                    if menu.submenu_active.is_some() {
+                    if menu.submenu_open {
                         if menu.visible_active_bounds().is_none() {
-                            menu.submenu_active = None;
+                            menu.close_submenu();
                         }
                         cx.notify();
                     }

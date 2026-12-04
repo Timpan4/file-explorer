@@ -240,6 +240,48 @@ fn scrolling_open_with_out_of_view_closes_its_submenu(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn hovering_open_with_shows_apps_but_alt_p_pins_the_trigger(cx: &mut TestAppContext) {
+    let (dir, _, _) = files();
+    let (workspace, cx, _) = open(cx, dir.path(), &[("editor.desktop", "Text Editor")]);
+    keys(cx, "down shift-f10");
+    let trigger = bounds(cx, "context-menu-item-open-with").center();
+    cx.simulate_mouse_move(trigger, None, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("context-menu-submenu").is_some());
+    highlight(cx, "context-menu-item-open-with");
+
+    keys(cx, "alt-p");
+    workspace.read_with(cx, |workspace, cx| {
+        assert_eq!(workspace.pinned_actions(cx).ids(), ["open-with"])
+    });
+
+    // Right moves the highlight into the open flyout.
+    keys(cx, "right");
+    highlight(cx, "context-menu-item-open-with:editor.desktop");
+}
+
+#[gpui_kit::test]
+fn a_flyout_hidden_by_a_resize_stays_closed_when_the_trigger_returns(cx: &mut TestAppContext) {
+    let (dir, _, _) = files();
+    let (_, cx, recorder) = open(cx, dir.path(), &[("editor.desktop", "Text Editor")]);
+    keys(cx, "down shift-f10");
+    keys(cx, "down right");
+    assert!(cx.debug_bounds("context-menu-submenu").is_some());
+
+    cx.simulate_resize(size(px(960.0), px(40.0)));
+    // A frame lays out the list at the new size; the next one sees that layout.
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("context-menu-submenu").is_none());
+    cx.simulate_resize(size(px(960.0), px(640.0)));
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("context-menu-item-open-with").is_some());
+    assert!(cx.debug_bounds("context-menu-submenu").is_none());
+    assert!(recorder.take().is_empty());
+}
+
+#[gpui_kit::test]
 fn right_arrow_moves_the_search_caret_without_a_submenu(cx: &mut TestAppContext) {
     let (dir, _, _) = files();
     let (_, cx, _) = open(cx, dir.path(), &[]);
