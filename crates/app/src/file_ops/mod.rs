@@ -46,6 +46,13 @@ struct Job {
     cut: Option<CutGeneration>,
 }
 
+/// A queued transfer, or the place held for a foreign paste whose clipboard read
+/// has not finished. Holding the place keeps every transfer in request order.
+enum Pending {
+    Job(Job),
+    Paste(u64),
+}
+
 struct ActiveJob {
     cancel: Arc<CancelFlag>,
     reply: Option<blocking::Sender<ConflictResolution>>,
@@ -77,7 +84,7 @@ enum WorkerEvent {
 pub struct FileOpsQueue {
     clipboard: Entity<FileClipboard>,
     native: Option<NativePaste>,
-    pending: VecDeque<Job>,
+    pending: VecDeque<Pending>,
     active: Option<ActiveJob>,
     task: Option<Task<()>>,
     summary: TransferSummary,
@@ -110,11 +117,7 @@ impl FileOpsQueue {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.active.is_some()
-            || self
-                .native
-                .as_ref()
-                .is_some_and(NativePaste::has_pending_pastes)
+        self.active.is_some() || !self.pending.is_empty()
     }
 
     pub fn conflict(&self) -> Option<&Path> {
@@ -123,7 +126,7 @@ impl FileOpsQueue {
 
     fn push(&mut self, job: Job, cx: &mut Context<Self>) {
         if !job.request.sources.is_empty() {
-            self.pending.push_back(job);
+            self.pending.push_back(Pending::Job(job));
             self.start_next(cx);
             cx.notify();
         }
@@ -133,8 +136,12 @@ impl FileOpsQueue {
         if self.active.is_some() {
             return;
         }
-        let Some(Job { request, cut }) = self.pending.pop_front() else {
+        // A paste still reading the clipboard blocks everything requested after it.
+        if !matches!(self.pending.front(), Some(Pending::Job(_))) {
             self.clear_close_request_if_idle();
+            return;
+        }
+        let Some(Pending::Job(Job { request, cut })) = self.pending.pop_front() else {
             return;
         };
         let request = Arc::new(request);

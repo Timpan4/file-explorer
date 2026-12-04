@@ -1,32 +1,21 @@
 use super::{Adapter, NativeClipboard, Ownership, Source, read_files};
 use crate::file_ops::clipboard::CutGeneration;
-use crate::file_ops::{FileOpsQueue, Job};
+use crate::file_ops::{FileOpsQueue, Job, Pending};
 use crate::pane::{Pane, PaneEvent};
 use file_explorer_core::clipboard_formats::{ClipboardFiles, ClipboardMode, encode};
 use file_explorer_core::{ItemReport, TransferKind, TransferRequest};
-use futures::{StreamExt as _, channel::mpsc};
+use futures::StreamExt as _;
 use gpui_kit::{AppContext as _, Context, Task, WeakEntity};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub(in crate::file_ops) struct NativePaste {
     adapter: Arc<dyn Adapter>,
     ownership: Arc<Ownership>,
     offered: Option<Source>,
-    pastes: mpsc::UnboundedSender<Paste>,
-    pending_pastes: usize,
-    _paste_listener: Task<()>,
+    next_paste: u64,
     _loss_listener: Option<Task<()>>,
-}
-
-enum Paste {
-    Local(Job),
-    Foreign {
-        destination: PathBuf,
-        pane: WeakEntity<Pane>,
-        task: Task<io::Result<Option<ClipboardFiles>>>,
-    },
 }
 
 impl NativePaste {
@@ -35,31 +24,6 @@ impl NativePaste {
         let adapter = global.adapter.clone();
         let ownership = global.ownership.clone();
         let losses = global.losses.borrow_mut().take();
-        let (pastes, mut pending) = mpsc::unbounded();
-        let paste_listener = cx.spawn(async move |queue, cx| {
-            while let Some(paste) = pending.next().await {
-                let dispatched = match paste {
-                    Paste::Local(job) => queue.update(cx, |queue, cx| {
-                        queue.push(job, cx);
-                        queue.finish_paste_dispatch(cx);
-                    }),
-                    Paste::Foreign {
-                        destination,
-                        pane,
-                        task,
-                    } => {
-                        let result = task.await;
-                        queue.update(cx, |queue, cx| {
-                            queue.paste_foreign(destination, pane, result, cx);
-                            queue.finish_paste_dispatch(cx);
-                        })
-                    }
-                };
-                if dispatched.is_err() {
-                    break;
-                }
-            }
-        });
         let loss_listener = losses.map(|mut losses| {
             cx.spawn(async move |queue, cx| {
                 while let Some(generation) = losses.next().await {
@@ -76,22 +40,9 @@ impl NativePaste {
             adapter,
             ownership,
             offered: None,
-            pastes,
-            pending_pastes: 0,
-            _paste_listener: paste_listener,
+            next_paste: 0,
             _loss_listener: loss_listener,
         })
-    }
-
-    pub(in crate::file_ops) fn has_pending_pastes(&self) -> bool {
-        self.pending_pastes > 0
-    }
-
-    fn queue_paste(&mut self, paste: Paste, cx: &mut Context<FileOpsQueue>) {
-        if self.pastes.unbounded_send(paste).is_ok() {
-            self.pending_pastes += 1;
-            cx.notify();
-        }
     }
 
     fn source(&self, generation: u64) -> Option<&Source> {
@@ -150,16 +101,15 @@ impl FileOpsQueue {
                     },
                     cut,
                 };
-                if let Some(native) = &mut self.native {
-                    if let Some(cut) = cut
-                        && let Some(source) = native.source(cut.get())
-                    {
-                        source.set_payloads(None);
-                    }
-                    native.queue_paste(Paste::Local(job), cx);
-                } else {
-                    self.push(job, cx);
+                if let Some(cut) = cut
+                    && let Some(source) = self
+                        .native
+                        .as_ref()
+                        .and_then(|native| native.source(cut.get()))
+                {
+                    source.set_payloads(None);
                 }
+                self.push(job, cx);
             }
             return;
         }
@@ -171,24 +121,40 @@ impl FileOpsQueue {
             return;
         }
         let adapter = native.adapter.clone();
-        // The background read starts independently of the listener's ordered wait.
-        let task = cx.background_spawn(async move { read_files(adapter.as_ref()).await });
-        native.queue_paste(
-            Paste::Foreign {
-                destination,
-                pane,
-                task,
-            },
-            cx,
-        );
+        let id = native.next_paste;
+        native.next_paste += 1;
+        // Hold this paste's place now, so a transfer requested while the
+        // clipboard is read still runs after it.
+        self.pending.push_back(Pending::Paste(id));
+        let read = cx.background_spawn(async move { read_files(adapter.as_ref()).await });
+        cx.spawn(async move |queue, cx| {
+            let result = read.await;
+            queue
+                .update(cx, |queue, cx| {
+                    let job = queue.paste_foreign(&destination, &pane, result, cx);
+                    queue.fill_paste(id, job, cx);
+                })
+                .ok();
+        })
+        .detach();
+        cx.notify();
     }
 
-    fn finish_paste_dispatch(&mut self, cx: &mut Context<Self>) {
-        // Keep the paste busy until its transfer or read failure has been handed off.
-        if let Some(native) = &mut self.native {
-            native.pending_pastes -= 1;
+    fn fill_paste(&mut self, id: u64, job: Option<Job>, cx: &mut Context<Self>) {
+        let Some(index) = self
+            .pending
+            .iter()
+            .position(|pending| matches!(pending, Pending::Paste(slot) if *slot == id))
+        else {
+            return;
+        };
+        match job {
+            Some(job) => self.pending[index] = Pending::Job(job),
+            None => {
+                self.pending.remove(index);
+            }
         }
-        self.clear_close_request_if_idle();
+        self.start_next(cx);
         cx.notify();
     }
 
@@ -246,16 +212,17 @@ impl FileOpsQueue {
 
     fn paste_foreign(
         &mut self,
-        destination: PathBuf,
-        pane: WeakEntity<Pane>,
+        destination: &Path,
+        pane: &WeakEntity<Pane>,
         result: io::Result<Option<ClipboardFiles>>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<Job> {
         let message = match result {
             Ok(Some(files)) if !files.paths.is_empty() => {
                 if files.skipped > 0 {
                     self.report_paste_issue(
-                        &pane,
+                        pane,
+                        destination,
                         format!(
                             "Paste into {} skipped {} non-local or invalid clipboard entries.",
                             destination.display(),
@@ -269,16 +236,15 @@ impl FileOpsQueue {
                     ClipboardMode::Copy => TransferKind::Copy,
                     ClipboardMode::Cut => TransferKind::Move,
                 };
-                self.enqueue(
-                    TransferRequest {
+                return Some(Job {
+                    request: TransferRequest {
                         id: 0,
                         kind,
                         sources: files.paths,
-                        destination: Some(destination),
+                        destination: Some(destination.to_path_buf()),
                     },
-                    cx,
-                );
-                return;
+                    cut: None,
+                });
             }
             Ok(files) => {
                 let skipped = files.map_or(0, |files| files.skipped);
@@ -291,12 +257,14 @@ impl FileOpsQueue {
             }
             Err(error) => format!("Paste into {} failed: {error}.", destination.display()),
         };
-        self.report_paste_issue(&pane, message, true, cx);
+        self.report_paste_issue(pane, destination, message, true, cx);
+        None
     }
 
     fn report_paste_issue(
         &mut self,
         pane: &WeakEntity<Pane>,
+        _destination: &Path,
         message: String,
         failed: bool,
         cx: &mut Context<Self>,

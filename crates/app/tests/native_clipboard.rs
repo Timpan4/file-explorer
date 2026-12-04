@@ -3,6 +3,7 @@
 use file_explorer::pane::{LiveRefresh, PaneEvent};
 use file_explorer::{ClipboardRecorder, NativeClipboard, Workspace};
 use file_explorer_core::clipboard_formats::KDE_CUT_SELECTION;
+use file_explorer_core::{TransferKind, TransferRequest};
 use gpui_kit::base::Root;
 use gpui_kit::{
     AppContext as _, Decorations, Entity, Modifiers, TestAppContext, Tiling, VisualTestContext, px,
@@ -516,6 +517,54 @@ async fn foreign_remote_only_paste_reports_no_local_files(cx: &mut TestAppContex
     assert_eq!(fs::read_dir(&folders.destination).unwrap().count(), 0);
     assert!(!cx.update(|_, cx| workspace.read(cx).file_operations().read(cx).is_busy()));
     assert!(cx.debug_bounds("file-ops-outcome").is_none());
+}
+
+#[gpui_kit::test]
+async fn a_transfer_requested_during_a_foreign_read_runs_after_the_paste(
+    cx: &mut TestAppContext,
+) {
+    let folders = Folders::new();
+    let source = folders.write("file.txt");
+    let elsewhere = folders.source.with_file_name("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let (workspace, recorder, cx) = open_recorded(cx, &folders.destination);
+    recorder.set_foreign(
+        None,
+        Some(format!("file://{}", source.display()).into_bytes()),
+        None,
+    );
+    let resume = recorder.pause_reads();
+
+    cx.simulate_keystrokes("ctrl-v");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.enqueue(
+                TransferRequest {
+                    id: 0,
+                    kind: TransferKind::Move,
+                    sources: vec![source.clone()],
+                    destination: Some(elsewhere.clone()),
+                },
+                cx,
+            )
+        })
+    });
+    cx.run_until_parked();
+    assert!(source.exists(), "the move must wait for the earlier paste");
+
+    resume.send(()).unwrap();
+    let queue = cx.update(|_, cx| workspace.read(cx).file_operations().clone());
+    cx.condition(&queue, |queue, _| !queue.is_busy()).await;
+    assert_eq!(
+        fs::read_to_string(folders.destination.join("file.txt")).unwrap(),
+        "file.txt"
+    );
+    assert_eq!(
+        fs::read_to_string(elsewhere.join("file.txt")).unwrap(),
+        "file.txt"
+    );
+    assert!(!source.exists());
 }
 
 #[gpui_kit::test]
