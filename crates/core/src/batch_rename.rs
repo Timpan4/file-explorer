@@ -2,13 +2,17 @@
 
 use crate::Entry;
 pub use crate::entry::EntryIdentity;
-use regex::{NoExpand, Regex, RegexBuilder};
+use regex::{Regex, RegexBuilder};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
 const NAME_MAX: usize = 255;
 const NAME_TOO_LONG: &str = "Name exceeds 255 bytes";
+// Find and replace can shorten a name, so the intermediate text may exceed
+// NAME_MAX. This bounds it, so pasted templates or replacements that expand at
+// every match cannot grow without limit.
+const WORK_MAX: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Case {
@@ -188,17 +192,15 @@ impl<'a> CompiledRule<'a> {
                     let _ = write!(name, "{n:0width$}");
                 }
             }
+            if name.len() > WORK_MAX {
+                return Err(NAME_TOO_LONG.into());
+            }
         }
         if self.rule.include_extension && self.rule.template == "{name}" {
             name.push_str(suffix);
         }
         if let Some(find) = &self.find {
-            name = if self.rule.regex {
-                find.replace_all(&name, self.rule.replace.as_str())
-            } else {
-                find.replace_all(&name, NoExpand(&self.rule.replace))
-            }
-            .into_owned();
+            name = self.replace(find, &name)?;
         }
         name = change_case(name, self.rule.case);
         let original = if self.rule.include_extension {
@@ -220,6 +222,31 @@ impl<'a> CompiledRule<'a> {
         }
         name.push_str(suffix);
         Ok(name.into())
+    }
+}
+
+impl CompiledRule<'_> {
+    /// `Regex::replace_all`, stopping once the result passes the work bound.
+    fn replace(&self, find: &Regex, name: &str) -> Result<String, String> {
+        let mut result = String::new();
+        let mut last = 0;
+        for captures in find.captures_iter(name) {
+            let Some(found) = captures.get(0) else {
+                continue;
+            };
+            result.push_str(&name[last..found.start()]);
+            if self.rule.regex {
+                captures.expand(&self.rule.replace, &mut result);
+            } else {
+                result.push_str(&self.rule.replace);
+            }
+            last = found.end();
+            if result.len() > WORK_MAX {
+                return Err(NAME_TOO_LONG.into());
+            }
+        }
+        result.push_str(&name[last..]);
+        Ok(result)
     }
 }
 

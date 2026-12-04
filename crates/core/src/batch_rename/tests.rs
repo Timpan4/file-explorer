@@ -230,3 +230,41 @@ fn preserves_original_suffix_bytes_and_treats_folder_names_as_stems() {
     assert_eq!(rows[0].new.as_deref(), Some(OsStr::new("renamed-1.txt ")));
     assert_eq!(rows[1].new.as_deref(), Some(OsStr::new("renamed-2")));
 }
+
+#[test]
+fn intermediate_text_may_exceed_the_name_limit_but_not_the_work_bound() {
+    let shortened = preview_names(
+        &["a.txt"],
+        &[],
+        Rule {
+            template: "x".repeat(1000),
+            find: "x+".into(),
+            regex: true,
+            replace: "short".into(),
+            ..Rule::default()
+        },
+    );
+    assert_eq!(shortened[0].new.as_deref(), Some(OsStr::new("short.txt")));
+
+    // An empty match at every position copies the replacement each time.
+    let expanded = preview_names(
+        &["abcdef"],
+        &[],
+        Rule {
+            find: "z*".into(),
+            regex: true,
+            replace: "y".repeat(WORK_MAX / 4),
+            ..Rule::default()
+        },
+    );
+    assert_eq!(expanded[0].status, Status::Invalid(NAME_TOO_LONG.into()));
+    let template = preview_names(
+        &["a"],
+        &[],
+        Rule {
+            template: "{name}".repeat(WORK_MAX),
+            ..Rule::default()
+        },
+    );
+    assert_eq!(template[0].status, Status::Invalid(NAME_TOO_LONG.into()));
+}
