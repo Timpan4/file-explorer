@@ -398,7 +398,7 @@ fn pane_reload_retries_a_failed_initial_capture(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn tab_and_shift_tab_keep_cancel_focused_during_apply(cx: &mut TestAppContext) {
-    let (_folder, _workspace, cx) = open(cx, &["a", "b"]);
+    let (folder, _workspace, cx) = open(cx, &["a", "b"]);
     keys(cx, "down shift-down f2");
     type_text(cx, "new-{n}");
     assert!(painted(cx, "2 of 2 names will change"));
@@ -414,7 +414,12 @@ fn tab_and_shift_tab_keep_cancel_focused_during_apply(cx: &mut TestAppContext) {
             assert!(cancel.is_focused(window), "{key} moved focus off Cancel");
         });
     }
+    // A repeated Enter lands on the focused Cancel and must not cancel the run.
+    cx.update(|window, cx| {
+        window.dispatch_keystroke(Keystroke::parse("enter").unwrap(), cx);
+    });
     cx.run_until_parked();
+    assert_contents(folder.path(), &[("new-1", "a"), ("new-2", "b")]);
 }
 
 #[gpui_kit::test]
