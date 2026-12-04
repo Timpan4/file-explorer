@@ -16,6 +16,15 @@ pub(super) struct Overlay {
     _subscriptions: Vec<Subscription>,
 }
 
+impl Overlay {
+    pub(super) fn new(view: AnyView, subscriptions: Vec<Subscription>) -> Self {
+        Self {
+            view,
+            _subscriptions: subscriptions,
+        }
+    }
+}
+
 impl Workspace {
     /// Whether the command palette, GoTo bar or search is open.
     pub fn overlay_open(&self) -> bool {
@@ -62,7 +71,14 @@ impl Workspace {
     /// Opens a recursive search below the active tab's folder, or closes it if it
     /// is open.
     pub fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let root = self.active_pane(cx).read(cx).dir().to_path_buf();
+        let pane = self.active_pane(cx);
+        let pane = pane.read(cx);
+        if let Some(message) = pane.archive_action_error("Search", pane.dir()) {
+            self.active_panel()
+                .update(cx, |panel, cx| panel.show_action_error(message, cx));
+            return;
+        }
+        let root = pane.dir().to_path_buf();
         let opened = self.toggle_overlay(window, cx, move |window, cx| {
             Search::new(root, file_explorer_fs::home_dir(), window, cx)
         });
@@ -81,6 +97,9 @@ impl Workspace {
         cx: &mut Context<Self>,
         build: impl FnOnce(&mut Window, &mut Context<V>) -> V,
     ) -> Option<Entity<V>> {
+        if self.batch_dialog_open() {
+            return None;
+        }
         let was_open = self
             .overlay
             .take()
@@ -91,10 +110,7 @@ impl Workspace {
         } else {
             let view = cx.new(|cx| build(window, cx));
             let subscription = cx.subscribe_in(&view, window, Self::on_overlay_event);
-            self.overlay = Some(Overlay {
-                view: view.clone().into(),
-                _subscriptions: vec![subscription],
-            });
+            self.overlay = Some(Overlay::new(view.clone().into(), vec![subscription]));
             Some(view)
         };
         cx.notify();

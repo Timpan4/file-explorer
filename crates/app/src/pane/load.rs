@@ -6,8 +6,8 @@ use file_explorer_fs::{self as fs, FsError};
 use gpui_kit::{AppContext as _, Context, ScrollStrategy, Task};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 // In a debug projection timing with mixed names and extensions, type sorting
@@ -72,7 +72,7 @@ impl Pane {
 
     fn spawn_reprojection(&mut self, scroll: bool, cx: &mut Context<Self>) {
         let entries = self.listing.entries.clone();
-        let source = Arc::downgrade(&entries);
+        let metadata_revision = self.metadata_revision;
         let worker = self.reproject_worker.clone();
         let view = self.view.clone();
         let listing_generation = self.generation;
@@ -90,7 +90,7 @@ impl Pane {
                 pane.apply_reprojection(
                     listing_generation,
                     reproject_generation,
-                    source,
+                    metadata_revision,
                     projected,
                     scroll,
                     cx,
@@ -104,7 +104,7 @@ impl Pane {
         &mut self,
         listing_generation: u64,
         reproject_generation: u64,
-        source: Weak<[Entry]>,
+        metadata_revision: u64,
         projected: Projection,
         scroll: bool,
         cx: &mut Context<Self>,
@@ -116,10 +116,9 @@ impl Pane {
             return;
         }
         self.reproject_task = None;
-        // Metadata replaces the entries in place. A pending metadata sort must use
-        // that new snapshot even though the view and listing generation still match.
-        if self.view.orders_by_metadata() && !source.ptr_eq(&Arc::downgrade(&self.listing.entries))
-        {
+        // Metadata can land during a sort. Folder size batches, on the other
+        // hand, deliberately wait until their pass finishes to change the order.
+        if self.view.orders_by_metadata() && metadata_revision != self.metadata_revision {
             self.spawn_reprojection(scroll, cx);
             return;
         }
@@ -145,9 +144,15 @@ impl Pane {
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
         self.generation += 1;
+        // The size pass keeps its handle until the walker exits, so repeated
+        // refreshes coalesce into one restart on the newest listing.
+        self.cancel_folder_sizes();
         self.load = LoadState::Loading {
             since: Instant::now(),
         };
+        if self.is_inside_archive() {
+            self.watcher = None;
+        }
 
         let generation = self.generation;
         let cancel = self.cancel.clone();
@@ -165,16 +170,17 @@ impl Pane {
             let listing = {
                 let (dir, cancel) = (dir.clone(), cancel.clone());
                 cx.background_spawn(async move {
-                    let mut entries = fs::list_directory(&dir, &cancel)?;
+                    let (mut entries, source) = fs::archive::list_location(&dir, &cancel)?;
                     if let Some(previous) = previous {
                         Entry::carry_metadata(&previous, &mut entries);
+                        Entry::carry_dir_sizes(&previous, &mut entries);
                     }
                     let projected = Projection::new(view, &entries);
-                    Ok::<_, FsError>((Arc::<[Entry]>::from(entries), projected))
+                    Ok::<_, FsError>((Arc::<[Entry]>::from(entries), projected, source))
                 })
                 .await
             };
-            let (entries, mut projected) = match listing {
+            let (entries, mut projected, source) = match listing {
                 Ok(result) => result,
                 Err(FsError::Cancelled) => return,
                 Err(error) => {
@@ -192,7 +198,17 @@ impl Pane {
                     if projected.view != pane.view {
                         return ControlFlow::Continue(pane.view.clone());
                     }
-                    pane.apply_listing(dir.clone(), entries.clone(), projected, started, cx);
+                    pane.apply_listing(
+                        Listing {
+                            dir: dir.clone(),
+                            entries: entries.clone(),
+                            archive: source.archive_path().map(Path::to_path_buf),
+                            resolved: true,
+                        },
+                        projected,
+                        started,
+                        cx,
+                    );
                     ControlFlow::Break(true)
                 });
                 match applied {
@@ -222,11 +238,8 @@ impl Pane {
             };
             let enriched = cx
                 .background_spawn(async move {
-                    let metadata = fs::read_metadata(&dir, &entries, &cancel)?;
                     let mut entries = entries.to_vec();
-                    for (entry, metadata) in entries.iter_mut().zip(metadata) {
-                        entry.metadata = metadata;
-                    }
+                    source.populate_metadata(&mut entries, &cancel)?;
                     let projected = view
                         .orders_by_metadata()
                         .then(|| Projection::new(view, &entries));
@@ -244,23 +257,34 @@ impl Pane {
 
     fn apply_listing(
         &mut self,
-        dir: PathBuf,
-        entries: Arc<[Entry]>,
+        listing: Listing,
         projected: Projection,
         started: Instant,
         cx: &mut Context<Self>,
     ) {
         self.cancel_reprojection();
-        let same_folder = self.listing.dir == dir;
+        let same_folder = self.listing.dir == listing.dir;
+        let batch_selection = self
+            .batch_selection
+            .take()
+            .filter(|_| self.batch_selection_revision == self.selection_revision);
         self.selection = if same_folder {
-            self.selection.remap(&self.listing.entries, &entries)
+            batch_selection.as_ref().map_or_else(
+                || {
+                    self.selection
+                        .remap(&self.listing.entries, &listing.entries)
+                },
+                |batch| batch.remap(&listing.entries),
+            )
         } else {
             Selection::default()
         };
-        if !same_folder || self.watcher.is_none() {
-            self.watch(&dir, cx);
+        if listing.archive.is_some() {
+            self.watcher = None;
+        } else if !same_folder || self.watcher.is_none() {
+            self.watch(&listing.dir, cx);
         }
-        self.listing = Listing { dir, entries };
+        self.listing = listing;
         let selected_by_name = self
             .select_after_load
             .take()
@@ -281,7 +305,7 @@ impl Pane {
             self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
         // A background refresh must not yank the view back to the cursor.
-        if !same_folder || selected_by_name {
+        if !same_folder || selected_by_name || batch_selection.is_some() {
             self.scroll_to_cursor();
         }
         self.load = LoadState::Ready {
@@ -302,6 +326,7 @@ impl Pane {
         }
         // Same entries in the same order, now with metadata, so selection indices hold.
         self.listing.entries = entries;
+        self.metadata_revision += 1;
         if self.view.orders_by_metadata() && self.reproject_task.is_none() {
             match projected {
                 Some(projected) if projected.view == self.view => self.set_projection(projected),
@@ -317,6 +342,7 @@ impl Pane {
         if self.refresh_pending {
             self.load(cx);
         } else {
+            self.start_folder_sizes(cx);
             self.changed(cx);
         }
     }
@@ -387,10 +413,19 @@ impl Pane {
             return;
         }
         self.cancel_reprojection();
-        let message = format!("Cannot open {}: {error}", self.dir().display());
+        self.cancel_folder_sizes();
+        let (message, archive) = match error {
+            FsError::Archive { path, .. } => (error.to_string(), Some(path.clone())),
+            _ => (
+                format!("Cannot open {}: {error}", self.dir().display()),
+                None,
+            ),
+        };
         self.listing = Listing {
             dir: self.dir().to_path_buf(),
             entries: Arc::default(),
+            archive,
+            resolved: true,
         };
         self.rows.clear();
         self.counts = Counts::default();
@@ -456,7 +491,7 @@ mod tests {
                     pane.apply_reprojection(
                         listing_generation,
                         reproject_generation,
-                        Arc::downgrade(&pane.listing.entries),
+                        pane.metadata_revision,
                         Projection {
                             view,
                             rows: Vec::new(),

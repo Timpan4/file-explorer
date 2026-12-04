@@ -2,6 +2,10 @@
 //! actions (split, switch panel) live here; everything about a folder view lives in
 //! `Panel` and `Pane`.
 
+#[path = "batch_rename/mod.rs"]
+mod batch_rename;
+mod details;
+mod folder_sizes;
 mod overlays;
 pub mod titlebar;
 
@@ -14,9 +18,10 @@ use crate::motion::{self, Speed};
 use crate::pane::Pane;
 use crate::panel::{BAR_HEIGHT, FrameEdge, Panel, PanelEvent};
 use crate::persistence::{self, Persistence, StartupState};
+use file_explorer_core::menu::PinnedActions;
 use file_explorer_core::state::{
-    Bookmark, PanelSnapshot, SessionSnapshot, TabSnapshot, add_bookmark, move_bookmark,
-    remove_bookmark,
+    Bookmark, ColumnWidths, PanelSnapshot, SessionSnapshot, TabSnapshot, add_bookmark,
+    move_bookmark, remove_bookmark,
 };
 use file_explorer_core::{RecentFolders, TransferRequest};
 use file_explorer_fs::{Place, PlaceKind, Usage, places, usage};
@@ -65,6 +70,8 @@ pub struct Workspace {
     /// Capacity of each device place, filled in by a background read.
     usage: HashMap<PathBuf, Usage>,
     sidebar_open: bool,
+    show_folder_sizes: bool,
+    column_widths: Entity<ColumnWidths>,
     /// Narrows every sidebar section to the rows whose label contains its text.
     sidebar_filter: Entity<InputState>,
     recents_open: bool,
@@ -83,11 +90,13 @@ pub struct Workspace {
     /// Folders visited this session in any panel.
     recent: RecentFolders,
     overlay: Option<overlays::Overlay>,
+    batch_rename: batch_rename::BatchRename,
     /// The right-hand dock, following the active pane. `None` while hidden.
     inspector: Option<Entity<Inspector>>,
     clipboard: Entity<FileClipboard>,
+    menu_pins: Entity<PinnedActions>,
     file_ops: Entity<FileOpsQueue>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 4],
 }
 
 fn is_device(place: &Place) -> bool {
@@ -140,9 +149,23 @@ impl Workspace {
         let clipboard = cx.new(|_| FileClipboard::default());
         let file_ops = cx.new(|cx| FileOpsQueue::new(clipboard.clone(), cx));
         let sidebar_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter..."));
+        let column_widths = cx.new(|_| {
+            session
+                .as_ref()
+                .map(|session| session.column_widths)
+                .unwrap_or_default()
+        });
+        let menu_pins = cx.new(|_| {
+            session
+                .as_ref()
+                .map(|session| session.pinned_menu_actions.clone())
+                .unwrap_or_default()
+        });
         let subscriptions = [
             cx.subscribe(&file_ops, Self::on_file_ops_finished),
             cx.subscribe_in(&sidebar_filter, window, Self::on_sidebar_filter_event),
+            cx.observe(&column_widths, |this, _, cx| this.remember_session(cx)),
+            cx.observe(&menu_pins, |this, _, cx| this.remember_session(cx)),
         ];
         let persistence = locations.map(|locations| Persistence::attach(locations, cx));
         let persistence_subscription = persistence
@@ -158,6 +181,8 @@ impl Workspace {
             places: places(),
             usage: HashMap::new(),
             sidebar_open: true,
+            show_folder_sizes: session.as_ref().is_some_and(|session| session.folder_sizes),
+            column_widths,
             sidebar_filter,
             recents_open: true,
             bookmarks_open: true,
@@ -174,8 +199,10 @@ impl Workspace {
             _persistence_subscription: persistence_subscription,
             recent: RecentFolders::default(),
             overlay: None,
+            batch_rename: batch_rename::BatchRename::default(),
             inspector: None,
             clipboard,
+            menu_pins,
             file_ops,
             _subscriptions: subscriptions,
         };
@@ -257,6 +284,9 @@ impl Workspace {
             active_panel: self.active,
             sidebar_collapsed: !self.sidebar_open,
             inspector_open: self.inspector.is_some(),
+            column_widths: self.column_widths(cx),
+            folder_sizes: self.show_folder_sizes(),
+            pinned_menu_actions: self.pinned_actions(cx).clone(),
         }
     }
 
@@ -306,6 +336,17 @@ impl Workspace {
         self.active_panel().read(cx).active_pane().clone()
     }
 
+    pub fn pinned_actions<'a>(&self, cx: &'a gpui_kit::App) -> &'a PinnedActions {
+        self.menu_pins.read(cx)
+    }
+
+    pub fn set_pinned_actions(&mut self, pins: PinnedActions, cx: &mut Context<Self>) {
+        self.menu_pins.update(cx, |current, cx| {
+            *current = pins;
+            cx.notify();
+        });
+    }
+
     pub fn file_operations(&self) -> &Entity<FileOpsQueue> {
         &self.file_ops
     }
@@ -320,15 +361,16 @@ impl Workspace {
         self.clipboard.read(cx).is_cut(path)
     }
 
-    fn file_operation(&self, command: &FileCommand, cx: &mut Context<Self>) {
+    fn file_operation(&self, panel: &Entity<Panel>, command: &FileCommand, cx: &mut Context<Self>) {
         match command {
-            FileCommand::Capture(mode, paths) => self.clipboard.update(cx, |clipboard, cx| {
-                clipboard.capture(*mode, paths.clone());
-                cx.notify();
+            FileCommand::Capture(mode, paths) => self.file_ops.update(cx, |queue, cx| {
+                queue.capture(*mode, paths.clone(), cx);
             }),
-            FileCommand::Paste(dir) => self.file_ops.update(cx, |queue, cx| {
-                queue.paste(dir.clone(), cx);
-            }),
+            FileCommand::Paste(dir) => {
+                let pane = panel.read(cx).active_pane().downgrade();
+                self.file_ops
+                    .update(cx, |queue, cx| queue.paste(dir.clone(), pane, cx));
+            }
             FileCommand::Transfer(kind, paths) => self.enqueue(
                 TransferRequest {
                     id: 0,
@@ -380,6 +422,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        panel.update(cx, |panel, cx| {
+            panel.attach_menu_pins(self.menu_pins.clone());
+            panel.attach_column_widths(self.column_widths.clone(), cx);
+        });
+        let pane = panel.read(cx).active_pane().clone();
+        self.sync_folder_sizes(&pane, cx);
         let focus = panel.read(cx).focus_handle().clone();
         let panel_events =
             cx.subscribe_in(
@@ -395,7 +443,7 @@ impl Workspace {
                         this.remember_session(cx);
                         cx.notify();
                     }
-                    PanelEvent::FileOperation(command) => this.file_operation(command, cx),
+                    PanelEvent::FileOperation(command) => this.file_operation(panel, command, cx),
                     PanelEvent::DropTransfer(request) => this.enqueue(request.clone(), cx),
                     PanelEvent::OpenInOtherPanel(dir) => {
                         this.open_in_other_panel(panel, dir.clone(), window, cx)
@@ -419,7 +467,9 @@ impl Workspace {
                 }
             }
         });
-        let changed = cx.observe(&panel, |this, _, cx| {
+        let changed = cx.observe(&panel, |this, panel, cx| {
+            let pane = panel.read(cx).active_pane().clone();
+            this.sync_folder_sizes(&pane, cx);
             this.sync_inspector(cx);
             this.remember_session(cx);
             cx.notify();
@@ -1353,12 +1403,19 @@ impl Render for Workspace {
         let content = self.render_content(window, cx).into_any_element();
         div()
             .id("workspace")
-            .key_context(WORKSPACE)
+            .when(!self.batch_dialog_open(), |root| {
+                root.key_context(WORKSPACE)
+            })
             .flex()
             .relative()
             .size_full()
             .text_color(cx.theme().foreground)
+            .capture_action(cx.listener(Self::batch_rename_on_f2))
+            .on_action(cx.listener(Self::batch_rename_command))
+            .on_action(cx.listener(Self::undo_batch_rename))
             .on_action(cx.listener(Self::toggle_split))
+            .on_action(cx.listener(Self::toggle_folder_sizes))
+            .on_action(cx.listener(Self::reset_column_widths))
             .on_action(cx.listener(Self::focus_other_panel))
             .on_action(cx.listener(Self::toggle_inspector))
             .on_action(cx.listener(Self::show_inspector))

@@ -1,4 +1,5 @@
 use crate::{CancelFlag, FsError};
+use file_explorer_core::batch_rename::EntryIdentity;
 use file_explorer_core::{Entry, EntryKind, Metadata};
 use std::fs::{self, FileType};
 use std::path::Path;
@@ -47,25 +48,96 @@ pub fn read_metadata(
     entries: &[Entry],
     cancel: &CancelFlag,
 ) -> Result<Vec<Option<Metadata>>, FsError> {
-    let mut metadata = Vec::with_capacity(entries.len());
+    entries
+        .iter()
+        .map(|entry| read_details(dir, entry, cancel).map(|(metadata, _)| metadata))
+        .collect()
+}
+
+pub(crate) fn populate_metadata(
+    dir: &Path,
+    entries: &mut [Entry],
+    cancel: &CancelFlag,
+) -> Result<(), FsError> {
     for entry in entries {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(FsError::Cancelled);
-        }
-        let path = dir.join(&entry.raw_name);
-        let stat = fs::metadata(&path).or_else(|_| fs::symlink_metadata(&path));
-        metadata.push(stat.ok().map(|stat| Metadata {
-            size: stat.len(),
-            modified: stat.modified().ok(),
-        }));
+        (entry.metadata, entry.identity) = read_details(dir, entry, cancel)?;
     }
-    Ok(metadata)
+    Ok(())
+}
+
+fn read_details(
+    dir: &Path,
+    entry: &Entry,
+    cancel: &CancelFlag,
+) -> Result<(Option<Metadata>, Option<EntryIdentity>), FsError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(FsError::Cancelled);
+    }
+    let path = dir.join(&entry.raw_name);
+    let stat = fs::symlink_metadata(&path).ok();
+    // A name whose type changed since the first pass now holds a different
+    // entry than the row shows, so it gets no identity until a fresh listing.
+    #[cfg(unix)]
+    let identity = stat
+        .as_ref()
+        .filter(|stat| same_type(entry.kind, stat.file_type()))
+        .map(identity_from_metadata);
+    #[cfg(not(unix))]
+    let identity = None;
+    let target = stat
+        .as_ref()
+        .filter(|stat| stat.is_symlink())
+        .and_then(|_| fs::metadata(&path).ok());
+    let metadata = target.as_ref().or(stat.as_ref()).map(|stat| Metadata {
+        size: stat.len(),
+        modified: stat.modified().ok(),
+    });
+    Ok((metadata, identity))
+}
+
+#[cfg(unix)]
+fn same_type(kind: EntryKind, file_type: FileType) -> bool {
+    match kind {
+        EntryKind::Directory => file_type.is_dir(),
+        EntryKind::File => file_type.is_file(),
+        EntryKind::Symlink | EntryKind::SymlinkToDirectory => file_type.is_symlink(),
+        EntryKind::Other => !file_type.is_dir() && !file_type.is_file() && !file_type.is_symlink(),
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn identity_from_metadata(stat: &fs::Metadata) -> EntryIdentity {
+    use std::os::unix::fs::MetadataExt as _;
+
+    EntryIdentity {
+        dev: stat.dev(),
+        ino: stat.ino(),
+        birth: stat.created().ok(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_whose_type_changed_between_passes_gets_no_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), b"a").unwrap();
+        fs::write(dir.path().join("b.txt"), b"b").unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut entries = list_directory(dir.path(), &cancel).unwrap();
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        fs::remove_file(dir.path().join("a.txt")).unwrap();
+        fs::create_dir(dir.path().join("a.txt")).unwrap();
+
+        populate_metadata(dir.path(), &mut entries, &cancel).unwrap();
+        assert_eq!(entries[0].kind, EntryKind::File);
+        assert_eq!(entries[0].identity, None);
+        assert!(entries[1].identity.is_some());
+    }
 
     #[test]
     fn lists_kinds_and_metadata_in_two_passes() {

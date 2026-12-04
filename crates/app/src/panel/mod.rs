@@ -3,12 +3,14 @@
 //! window shows one panel or two side by side.
 
 use crate::actions::*;
+use crate::file_list::HeaderResize;
 use crate::file_ops::{FileClipboard, FileCommand};
 use crate::glass::Glass;
 use crate::pane::{Pane, PaneEvent};
 use crate::thumbnails::Thumbnails;
 use context_menu::ContextMenu;
-use file_explorer_core::{GridDensity, TransferRequest, ViewMode};
+use file_explorer_core::state::ColumnWidths;
+use file_explorer_core::{GridDensity, TransferRequest, ViewMode, menu::PinnedActions};
 use gpui_kit::component::input::InputState;
 use gpui_kit::{
     AppContext as _, Context, Corners, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
@@ -76,6 +78,9 @@ pub struct Panel {
     /// Last failed action, shown in the bottom bar until the next navigation.
     error: Option<String>,
     context_menu: Option<ContextMenu>,
+    menu_pins: Entity<PinnedActions>,
+    header_resize: HeaderResize,
+    _column_widths_subscription: Subscription,
     clipboard: Entity<FileClipboard>,
     /// Details or grid, shared by the panel's tabs.
     view_mode: ViewMode,
@@ -121,6 +126,8 @@ impl Panel {
         let address = cx.new(|cx| InputState::new(window, cx));
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
         let thumbnails = cx.new(Thumbnails::new);
+        let column_widths = cx.new(|_| ColumnWidths::default());
+        let column_widths_subscription = cx.observe(&column_widths, |_, _, cx| cx.notify());
         let subscriptions = vec![
             cx.subscribe_in(&address, window, Self::on_address_event),
             cx.subscribe_in(&filter, window, Self::on_filter_event),
@@ -137,6 +144,9 @@ impl Panel {
             filter,
             error: None,
             context_menu: None,
+            menu_pins: cx.new(|_| PinnedActions::default()),
+            header_resize: HeaderResize::new(column_widths, cx.entity_id()),
+            _column_widths_subscription: column_widths_subscription,
             clipboard,
             view_mode: ViewMode::default(),
             density: GridDensity::default(),
@@ -151,6 +161,15 @@ impl Panel {
 
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus
+    }
+
+    pub(crate) fn attach_column_widths(
+        &mut self,
+        widths: Entity<ColumnWidths>,
+        cx: &mut Context<Self>,
+    ) {
+        self._column_widths_subscription = cx.observe(&widths, |_, _, cx| cx.notify());
+        self.header_resize = HeaderResize::new(widths, cx.entity_id());
     }
 
     pub(crate) fn set_frame_edge(&mut self, frame: FrameEdge, cx: &mut Context<Self>) {
@@ -216,13 +235,57 @@ impl Panel {
         &self.thumbnails
     }
 
-    fn file_operation(&self, cx: &mut Context<Self>, command: impl FnOnce(&Pane) -> FileCommand) {
+    /// The error currently shown in the panel's status bar.
+    pub fn action_error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    fn file_operation(
+        &mut self,
+        cx: &mut Context<Self>,
+        command: impl FnOnce(&Pane) -> FileCommand,
+    ) {
         let command = command(self.active_pane().read(cx));
         self.emit_file_command(command, cx);
     }
 
-    fn emit_file_command(&self, command: FileCommand, cx: &mut Context<Self>) {
+    fn emit_file_command(&mut self, command: FileCommand, cx: &mut Context<Self>) {
+        use crate::file_ops::ClipboardMode;
+        use file_explorer_core::TransferKind;
+
+        let (action, paths) = match &command {
+            FileCommand::Capture(ClipboardMode::Copy, paths) => ("Copy", paths.as_slice()),
+            FileCommand::Capture(ClipboardMode::Cut, paths) => ("Cut", paths.as_slice()),
+            FileCommand::Paste(dir) => ("Paste", std::slice::from_ref(dir)),
+            FileCommand::Transfer(kind, paths) => {
+                let action = match kind {
+                    TransferKind::Trash => "Move to trash",
+                    TransferKind::Duplicate => "Duplicate",
+                    TransferKind::Copy => "Copy",
+                    TransferKind::Move => "Move",
+                };
+                (action, paths.as_slice())
+            }
+        };
+        let pane = self.active_pane().read(cx);
+        if let Some(message) = paths
+            .iter()
+            .find_map(|path| pane.archive_action_error(action, path))
+        {
+            self.show_action_error(message, cx);
+            return;
+        }
         cx.emit(PanelEvent::FileOperation(command));
+    }
+
+    fn refuse_archive_action(&mut self, action: &str, cx: &mut Context<Self>) -> bool {
+        let pane = self.active_pane().read(cx);
+        if let Some(message) = pane.archive_action_error(action, pane.dir()) {
+            self.show_action_error(message, cx);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn navigate(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -265,6 +328,9 @@ impl Panel {
     }
 
     fn new_folder(&mut self, _: &NewFolder, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse_archive_action("New folder", cx) {
+            return;
+        }
         let pane = self.active_pane();
         let filtered = !pane.read(cx).filter().is_empty();
         let task = pane.update(cx, |pane, cx| pane.new_folder(window, cx));
@@ -358,7 +424,7 @@ impl Render for Panel {
                     .child(self.render_list(cx))
                     .child(self.render_bottom_bar(cx)),
             )
-            .children(self.context_menu.as_ref().map(|menu| menu.render(window)))
+            .children(self.context_menu.as_ref().map(ContextMenu::render))
     }
 }
 

@@ -2,7 +2,8 @@
 //! the background load that keeps it current.
 
 use crate::desktop_actions::{self, DesktopLaunch};
-use file_explorer_core::{Entry, History, Selection, SortField, SortSpec, View};
+use file_explorer_core::{Entry, EntryKind, History, Selection, SortField, SortSpec, View};
+use file_explorer_fs::archive::{could_be_archive, is_archive_name};
 use futures::lock::Mutex;
 use gpui_kit::{
     AnyWindowHandle, Context, EventEmitter, FocusHandle, ScrollStrategy, Task, TaskExt as _,
@@ -35,12 +36,17 @@ pub enum LoadState {
 struct Listing {
     dir: PathBuf,
     entries: Arc<[Entry]>,
+    archive: Option<PathBuf>,
+    /// False until the first listing classifies this location, even if it is empty.
+    resolved: bool,
 }
 
 mod create_file;
 mod file_ops;
+mod folder_sizes;
 mod load;
 mod rename;
+pub(crate) use rename::BatchSelection;
 mod reveal;
 
 pub struct Pane {
@@ -56,14 +62,19 @@ pub struct Pane {
     generation: u64,
     /// Also invalidates projections when the view changes within one load.
     reproject_generation: u64,
+    metadata_revision: u64,
     reproject_task: Option<Task<()>>,
     reproject_worker: Arc<Mutex<()>>,
     /// Bumped on every observable change; see `revision`.
     revision: u64,
     cancel: Arc<AtomicBool>,
+    size_pass: Option<folder_sizes::SizePass>,
     /// Name to select once the next listing arrives (the folder we came up from, a
     /// newly created entry).
     select_after_load: Option<OsString>,
+    batch_selection: Option<rename::BatchSelection>,
+    selection_revision: u64,
+    batch_selection_revision: u64,
     /// Folder and file totals, recomputed with the rows.
     counts: Counts,
     /// A load (listing or metadata pass) is running.
@@ -107,6 +118,13 @@ impl gpui_kit::Global for ReprojectThreshold {}
 
 impl EventEmitter<PaneEvent> for Pane {}
 
+impl Drop for Pane {
+    fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 impl Pane {
     pub fn new(dir: PathBuf, cx: &mut Context<Self>) -> Self {
         let mut pane = Self::new_deferred(dir, cx);
@@ -120,6 +138,8 @@ impl Pane {
             listing: Listing {
                 dir,
                 entries: Arc::default(),
+                archive: None,
+                resolved: false,
             },
             rows: Vec::new(),
             view: View::default(),
@@ -129,11 +149,16 @@ impl Pane {
             },
             generation: 0,
             reproject_generation: 0,
+            metadata_revision: 0,
             reproject_task: None,
             reproject_worker: Arc::default(),
             revision: 0,
             cancel: Arc::default(),
+            size_pass: None,
             select_after_load: None,
+            batch_selection: None,
+            selection_revision: 0,
+            batch_selection_revision: 0,
             counts: Counts::default(),
             in_flight: false,
             refresh_pending: false,
@@ -170,6 +195,20 @@ impl Pane {
         &self.selection
     }
 
+    pub(crate) fn selection_revision(&self) -> u64 {
+        self.selection_revision
+    }
+
+    pub(crate) fn refresh_batch_selection_at_revision(
+        &mut self,
+        selection: BatchSelection,
+        revision: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.batch_selection_revision = revision;
+        self.refresh_batch_selection(selection, cx);
+    }
+
     pub fn counts(&self) -> Counts {
         Counts {
             selected: self.selection.len(),
@@ -183,6 +222,11 @@ impl Pane {
 
     pub fn load_state(&self) -> &LoadState {
         &self.load
+    }
+
+    /// A listing or its metadata pass is still running.
+    pub fn is_loading(&self) -> bool {
+        self.in_flight
     }
 
     pub fn show_hidden(&self) -> bool {
@@ -216,6 +260,31 @@ impl Pane {
         self.listing.dir != self.dir()
     }
 
+    pub(crate) fn is_inside_archive(&self) -> bool {
+        if self.is_showing_previous_folder() || !self.listing.resolved {
+            could_be_archive(self.dir())
+        } else {
+            self.listing.archive.is_some()
+        }
+    }
+
+    pub(crate) fn listing_is_archive(&self) -> bool {
+        self.listing.archive.is_some()
+    }
+
+    pub(crate) fn archive_contains(&self, path: &Path) -> bool {
+        self.listing
+            .archive
+            .as_ref()
+            .is_some_and(|root| path.starts_with(root))
+            || path.starts_with(self.dir()) && self.is_inside_archive()
+    }
+
+    pub(crate) fn archive_action_error(&self, action: &str, path: &Path) -> Option<String> {
+        self.archive_contains(path)
+            .then(|| archive_action_error(action, path))
+    }
+
     pub fn entry_path(&self, entry: u32) -> PathBuf {
         self.listing
             .dir
@@ -239,6 +308,12 @@ impl Pane {
     pub fn active_target_path(&self) -> Option<PathBuf> {
         let position = self.selection.cursor_position(&self.rows)?;
         Some(self.entry_path(self.rows[position]))
+    }
+
+    pub(crate) fn active_archive_entry(&self) -> Option<&Entry> {
+        self.listing.archive.as_ref()?;
+        let position = self.selection.cursor_position(&self.rows)?;
+        Some(&self.listing.entries[self.rows[position] as usize])
     }
 
     /// Increases whenever anything this pane renders changes: listing, metadata,
@@ -296,9 +371,12 @@ impl Pane {
     }
 
     fn after_navigation(&mut self, cx: &mut Context<Self>) {
+        self.selection_revision += 1;
+        self.cancel_folder_sizes();
         self.leave_rename(cx);
         self.view.filter.clear();
         self.select_after_load = None;
+        self.batch_selection = None;
         self.rename_after_load = None;
         self.load(cx);
         cx.emit(PaneEvent::Navigated);
@@ -318,8 +396,17 @@ impl Pane {
             return;
         };
         let path = self.entry_path(entry);
-        if self.listing.entries[entry as usize].kind.is_navigable() {
+        let entry = &self.listing.entries[entry as usize];
+        let archive_file = self.listing.archive.is_none()
+            && matches!(entry.kind, EntryKind::File | EntryKind::Symlink)
+            && is_archive_name(&entry.raw_name);
+        if entry.kind.is_navigable() || archive_file {
             self.navigate(path, cx);
+        } else if self.listing.archive.is_some() {
+            cx.emit(PaneEvent::Failed(format!(
+                "Opening files inside an archive is not supported yet: {}",
+                path.display()
+            )));
         } else {
             desktop_actions::launch(DesktopLaunch::Default(path), cx).detach_and_log_err(cx);
         }
@@ -364,6 +451,7 @@ impl Pane {
             return;
         }
         self.view.filter = filter.to_string();
+        self.selection_revision += 1;
         self.request_reprojection(true, cx);
         self.changed(cx);
     }
@@ -380,14 +468,27 @@ impl Pane {
 
     pub fn toggle_hidden(&mut self, cx: &mut Context<Self>) {
         self.view.show_hidden = !self.view.show_hidden;
+        self.selection_revision += 1;
         self.request_reprojection(false, cx);
         self.changed(cx);
     }
 
     // Selection
 
+    fn update_selection<R>(&mut self, update: impl FnOnce(&mut Self) -> R) -> R {
+        let previous = self.selection.clone();
+        let result = update(self);
+        if self.selection != previous {
+            self.selection_revision += 1;
+        }
+        result
+    }
+
     pub fn move_cursor(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
-        if self.selection.move_by(&self.rows, delta, extend).is_some() {
+        if self
+            .update_selection(|pane| pane.selection.move_by(&pane.rows, delta, extend))
+            .is_some()
+        {
             self.scroll_to_cursor();
             self.changed(cx);
         }
@@ -395,8 +496,7 @@ impl Pane {
 
     pub fn move_cursor_to(&mut self, position: usize, extend: bool, cx: &mut Context<Self>) {
         if self
-            .selection
-            .move_to(&self.rows, position, extend)
+            .update_selection(|pane| pane.selection.move_to(&pane.rows, position, extend))
             .is_some()
         {
             self.scroll_to_cursor();
@@ -414,7 +514,7 @@ impl Pane {
         let sole_without_cursor =
             self.selection.len() == 1 && self.selection.cursor() != Some(entry);
         if !self.selection.is_selected(entry) || sole_without_cursor {
-            self.selection.select_only(entry);
+            self.update_selection(|pane| pane.selection.select_only(entry));
             self.changed(cx);
         }
     }
@@ -426,17 +526,18 @@ impl Pane {
         extend: bool,
         cx: &mut Context<Self>,
     ) {
-        self.selection.click(&self.rows, position, toggle, extend);
+        self.update_selection(|pane| pane.selection.click(&pane.rows, position, toggle, extend));
         self.changed(cx);
     }
 
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
-        self.selection.select_all(&self.rows);
+        self.update_selection(|pane| pane.selection.select_all(&pane.rows));
         self.changed(cx);
     }
 
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
-        if !self.selection.is_empty() || self.selection.cursor().is_some() {
+        self.selection_revision += 1;
+        if self.selection != Selection::default() {
             self.selection.clear();
             self.changed(cx);
         }
@@ -465,4 +566,11 @@ impl Pane {
             self.load(cx);
         }
     }
+}
+
+pub(crate) fn archive_action_error(action: &str, path: &Path) -> String {
+    format!(
+        "{action} is not available inside an archive: {}",
+        path.display()
+    )
 }

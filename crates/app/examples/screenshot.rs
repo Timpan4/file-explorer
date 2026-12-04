@@ -9,6 +9,10 @@
 //!   --filter TEXT    type TEXT into the filter
 //!   --split          open a second panel
 //!   --rename         start renaming the cursor row (the second row when nothing is selected)
+//!   --batch-rename TEMPLATE  preview a batch rename (selects three rows by default)
+//!   --batch-find TEXT        set the batch find value
+//!   --batch-replace TEXT     set the batch replacement
+//!   --batch-regex            interpret the batch find value as a regular expression
 //!   --visit DIR      navigate to DIR before the shot, so it lands in recent
 //!                    folders (repeatable; the last visit stays open)
 //!   --palette        open the command palette
@@ -16,21 +20,30 @@
 //!   --goto TEXT      open the GoTo bar with TEXT typed ("" shows recent folders)
 //!   --inspector      show the inspector dock for the cursor row
 //!   --grid           show the active panel as a grid, waiting for thumbnails to load
+//!   --folder-sizes   show computed folder sizes in Details
+//!   --folder-sizes-pending show Details before the folder size pass runs
+//!   --column-widths M,T,S  set Details widths for Modified, Type, and Size
+//!   --hover-at X,Y    move the offscreen pointer to logical pixel coordinates
 //!   --search TEXT    open the recursive folder search and type TEXT into it, waiting
 //!                    for the walk and ranking to settle
 //!   --lock           lock the active tab, as Ctrl+Shift+L does
+//!   --context-menu   open the context menu on the cursor row
+//!   --menu-query TEXT
+//!                    open the menu and type TEXT into its search field
+//!   --menu-pin ID    pin the action with ID before opening the menu
 //!   --glass          render as the live window does over a compositor without blur:
 //!                    a translucent sheet over light and dark desktop quadrants
 
 use file_explorer::Workspace;
 use file_explorer::glass::{self, Backdrop};
 use file_explorer::workspace::titlebar::SimulatedDecorations;
-use file_explorer_core::{GridDensity, ViewMode};
+use file_explorer_core::state::ColumnWidths;
+use file_explorer_core::{GridDensity, ViewMode, batch_rename::Rule};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{
     AnyView, App, AppContext as _, Context, Decorations, Entity, HeadlessAppContext, IntoElement,
     Keystroke, Modifiers, ParentElement as _, Render, Styled as _, Tiling, Window, base::Root,
-    black, div, px, size, white,
+    black, div, point, px, size, white,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -46,14 +59,25 @@ struct Options {
     filter: Option<String>,
     split: bool,
     rename: bool,
+    batch_rename: Option<Rule>,
     visit: Vec<PathBuf>,
     palette: Option<String>,
     goto: Option<String>,
     inspector: bool,
     search: Option<String>,
     grid: bool,
+    folder_sizes: Option<FolderSizes>,
+    column_widths: Option<ColumnWidths>,
+    hover_at: Option<(f32, f32)>,
     lock: bool,
     glass: bool,
+    context_menu: Option<String>,
+    menu_pin: Option<String>,
+}
+
+enum FolderSizes {
+    Computed,
+    Pending,
 }
 
 /// Stands in for the desktop behind a translucent window. The quadrants alternate
@@ -90,7 +114,7 @@ impl Render for Desktop {
 
 fn parse_options() -> Options {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: screenshot <dir> <out.png> [--size WxH] [--scale F] [--light] [--select N] [--filter TEXT] [--split] [--rename] [--visit DIR]... [--palette] [--query TEXT] [--goto TEXT] [--inspector] [--search TEXT] [--grid] [--lock] [--glass]";
+    let usage = "usage: screenshot <dir> <out.png> [--size WxH] [--scale F] [--light] [--select N] [--filter TEXT] [--split] [--rename] [--batch-rename TEMPLATE [--batch-find TEXT] [--batch-replace TEXT] [--batch-regex]] [--visit DIR]... [--palette] [--query TEXT] [--goto TEXT] [--inspector] [--search TEXT] [--grid] [--folder-sizes|--folder-sizes-pending] [--lock] [--glass] [--context-menu] [--menu-query TEXT] [--menu-pin ID] [--column-widths M,T,S] [--hover-at X,Y]";
     let dir = PathBuf::from(args.next().expect(usage));
     let out = PathBuf::from(args.next().expect(usage));
     let mut options = Options {
@@ -104,14 +128,20 @@ fn parse_options() -> Options {
         filter: None,
         split: false,
         rename: false,
+        batch_rename: None,
         visit: Vec::new(),
         palette: None,
         goto: None,
         inspector: false,
         search: None,
         grid: false,
+        folder_sizes: None,
+        column_widths: None,
+        hover_at: None,
         lock: false,
         glass: false,
+        context_menu: None,
+        menu_pin: None,
     };
     while let Some(flag) = args.next() {
         let mut value = || args.next().expect(usage);
@@ -128,6 +158,20 @@ fn parse_options() -> Options {
             "--filter" => options.filter = Some(value()),
             "--split" => options.split = true,
             "--rename" => options.rename = true,
+            "--batch-rename" => {
+                options
+                    .batch_rename
+                    .get_or_insert_with(Rule::default)
+                    .template = value()
+            }
+            "--batch-find" => options.batch_rename.get_or_insert_with(Rule::default).find = value(),
+            "--batch-replace" => {
+                options
+                    .batch_rename
+                    .get_or_insert_with(Rule::default)
+                    .replace = value()
+            }
+            "--batch-regex" => options.batch_rename.get_or_insert_with(Rule::default).regex = true,
             "--visit" => options.visit.push(PathBuf::from(value())),
             "--palette" => options.palette = Some(options.palette.unwrap_or_default()),
             "--query" => options.palette = Some(value()),
@@ -135,8 +179,37 @@ fn parse_options() -> Options {
             "--inspector" => options.inspector = true,
             "--search" => options.search = Some(value()),
             "--grid" => options.grid = true,
+            "--folder-sizes" => options.folder_sizes = Some(FolderSizes::Computed),
+            "--folder-sizes-pending" => options.folder_sizes = Some(FolderSizes::Pending),
+            "--column-widths" => {
+                let columns = value();
+                let parts: Vec<_> = columns.split(',').collect();
+                let [modified, kind, size] = parts.as_slice() else {
+                    panic!("{usage}");
+                };
+                options.column_widths = Some(ColumnWidths::new(
+                    modified.parse().expect(usage),
+                    kind.parse().expect(usage),
+                    size.parse().expect(usage),
+                ));
+            }
+            "--hover-at" => {
+                let coordinates = value();
+                let (x, y) = coordinates.split_once(',').expect(usage);
+                let (x, y): (f32, f32) = (x.parse().expect(usage), y.parse().expect(usage));
+                assert!(x.is_finite() && y.is_finite(), "{usage}");
+                options.hover_at = Some((x, y));
+            }
             "--lock" => options.lock = true,
             "--glass" => options.glass = true,
+            "--context-menu" => {
+                options.context_menu = Some(options.context_menu.unwrap_or_default())
+            }
+            "--menu-query" => options.context_menu = Some(value()),
+            "--menu-pin" => {
+                options.menu_pin = Some(value());
+                options.context_menu = Some(options.context_menu.unwrap_or_default());
+            }
             _ => panic!("{usage}"),
         }
     }
@@ -216,6 +289,9 @@ fn main() -> anyhow::Result<()> {
     }
 
     cx.update_window(window.into(), |_, window, cx| {
+        if let Some(widths) = options.column_widths {
+            workspace.update(cx, |workspace, cx| workspace.set_column_widths(widths, cx));
+        }
         let panel = workspace.read(cx).active_panel().clone();
         if options.grid {
             panel.update(cx, |panel, cx| {
@@ -227,7 +303,11 @@ fn main() -> anyhow::Result<()> {
         }
         let pane = panel.read(cx).active_pane().clone();
         pane.update(cx, |pane, cx| {
-            if options.select > 0 {
+            // Batch rename needs two rows, so its default starts at the first row.
+            if options.select == 0 && options.batch_rename.is_some() {
+                pane.move_cursor_to(0, false, cx);
+                pane.move_cursor_to(2, true, cx);
+            } else if options.select > 0 {
                 pane.move_cursor_to(1, false, cx);
                 pane.move_cursor_to(options.select, true, cx);
             }
@@ -282,6 +362,28 @@ fn main() -> anyhow::Result<()> {
         cx.run_until_parked();
     }
 
+    if let Some(query) = &options.context_menu {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.activate_window();
+            workspace.update(cx, |workspace, cx| {
+                if let Some(id) = &options.menu_pin {
+                    workspace.set_pinned_actions(
+                        file_explorer_core::menu::PinnedActions::from_ids([id.clone()]),
+                        cx,
+                    );
+                }
+                workspace.active_panel().update(cx, |panel, cx| {
+                    panel.focus_list(window, cx);
+                });
+            });
+            window.dispatch_action(Box::new(file_explorer::actions::OpenContextMenu), cx);
+        })?;
+        cx.run_until_parked();
+        cx.capture_screenshot(window.into())?;
+        cx.update_window(window.into(), |_, window, cx| type_text(window, query, cx))?;
+        cx.run_until_parked();
+    }
+
     cx.update_window(window.into(), |_, window, cx| {
         workspace.update(cx, |workspace, cx| {
             if let Some(query) = &options.palette {
@@ -292,6 +394,15 @@ fn main() -> anyhow::Result<()> {
             }
         })
     })?;
+    if let Some(rule) = options.batch_rename.clone() {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.activate_window();
+            workspace.update(cx, |workspace, cx| {
+                workspace.open_batch_rename(rule, window, cx)
+            });
+        })?;
+        cx.run_until_parked();
+    }
     if options.grid {
         // Tiles request their thumbnails while they render, so draw until a frame
         // starts no decode, letting each round of decodes finish in between.
@@ -310,6 +421,28 @@ fn main() -> anyhow::Result<()> {
     for _ in 0..2 {
         cx.run_until_parked();
         cx.capture_screenshot(window.into())?;
+    }
+
+    // Hover settles before folder sizes start, so a pending capture stays pending.
+    if let Some((x, y)) = options.hover_at {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.simulate_mouse_move(point(px(x), px(y)), cx);
+        })?;
+        cx.run_until_parked();
+    }
+
+    if let Some(folder_sizes) = options.folder_sizes {
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.set_show_folder_sizes(true, cx)
+            })
+        });
+        match folder_sizes {
+            FolderSizes::Computed => cx.run_until_parked(),
+            FolderSizes::Pending => {
+                cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+            }
+        }
     }
 
     let image = cx.capture_screenshot(window.into())?;

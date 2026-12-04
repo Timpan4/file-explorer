@@ -1,5 +1,5 @@
 use crate::file_type::{TypeLabel, type_label};
-use crate::{Entry, fuzzy::fuzzy_score, natural_cmp};
+use crate::{Entry, EntryKind, fuzzy::fuzzy_score, natural_cmp};
 use std::cmp::Ordering;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -56,11 +56,18 @@ pub struct View {
     pub filter: String,
     pub show_hidden: bool,
     pub sort: SortSpec,
+    pub show_folder_sizes: bool,
 }
 
 impl View {
     pub fn project(&self, entries: &[Entry]) -> Vec<u32> {
-        project(entries, &self.filter, self.show_hidden, self.sort)
+        project_rows(
+            entries,
+            &self.filter,
+            self.show_hidden,
+            self.sort,
+            self.show_folder_sizes,
+        )
     }
 
     /// Whether metadata (size, modified time) can change the row order.
@@ -74,6 +81,16 @@ impl View {
 /// Folders always group first regardless of direction. The filter matches names
 /// by case-insensitive substring or fuzzy subsequence without changing their order.
 pub fn project(entries: &[Entry], filter: &str, show_hidden: bool, sort: SortSpec) -> Vec<u32> {
+    project_rows(entries, filter, show_hidden, sort, false)
+}
+
+fn project_rows(
+    entries: &[Entry],
+    filter: &str,
+    show_hidden: bool,
+    sort: SortSpec,
+    show_folder_sizes: bool,
+) -> Vec<u32> {
     let needle = filter.trim().to_lowercase();
     let mut rows: Vec<u32> = entries
         .iter()
@@ -99,7 +116,13 @@ pub fn project(entries: &[Entry], filter: &str, show_hidden: bool, sort: SortSpe
     rows.sort_by(|&left, &right| {
         let (left, right) = (left as usize, right as usize);
         let by_type = || type_labels[left].cmp(&type_labels[right]);
-        compare(&entries[left], &entries[right], sort, by_type)
+        compare(
+            &entries[left],
+            &entries[right],
+            sort,
+            show_folder_sizes,
+            by_type,
+        )
     });
     rows
 }
@@ -108,6 +131,7 @@ fn compare(
     left: &Entry,
     right: &Entry,
     sort: SortSpec,
+    show_folder_sizes: bool,
     by_type: impl FnOnce() -> Ordering,
 ) -> Ordering {
     let folders_first = right.kind.is_navigable().cmp(&left.kind.is_navigable());
@@ -119,7 +143,7 @@ fn compare(
         SortField::Name => Ordering::Equal,
         SortField::Type => by_type(),
         SortField::Modified => modified(left).cmp(&modified(right)),
-        SortField::Size => size(left).cmp(&size(right)),
+        SortField::Size => size(left, show_folder_sizes).cmp(&size(right, show_folder_sizes)),
     };
     // Different raw names can share a display name; order those deterministically.
     let ordering = by_field
@@ -136,18 +160,19 @@ fn modified(entry: &Entry) -> Option<std::time::SystemTime> {
     entry.metadata.and_then(|metadata| metadata.modified)
 }
 
-fn size(entry: &Entry) -> Option<u64> {
-    // Folder sizes are not computed; keep them out of size ordering among themselves.
-    entry
-        .metadata
-        .filter(|_| !entry.kind.is_navigable())
-        .map(|metadata| metadata.size)
+fn size(entry: &Entry, show_folder_sizes: bool) -> Option<u64> {
+    match entry.kind {
+        // An unmeasured folder has no size, which sorts apart from a measured 0 B.
+        EntryKind::Directory if show_folder_sizes => entry.dir_size.map(|size| size.bytes),
+        EntryKind::Directory | EntryKind::SymlinkToDirectory => None,
+        _ => entry.metadata.map(|metadata| metadata.size),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{EntryKind, Metadata};
+    use crate::{DirSize, EntryKind, Metadata};
 
     fn names(entries: &[Entry], rows: &[u32]) -> Vec<String> {
         rows.iter()
@@ -229,6 +254,69 @@ mod tests {
         };
         let rows = project(&entries, "", false, sort);
         assert_eq!(names(&entries, &rows), ["c", "a", "b"]);
+    }
+
+    #[test]
+    fn size_sort_uses_recursive_sizes_inside_the_folder_group() {
+        let folder = |name, bytes| {
+            let mut entry = Entry::new(name, EntryKind::Directory);
+            entry.dir_size = Some(DirSize {
+                bytes,
+                partial: true,
+            });
+            entry
+        };
+        let entries = [
+            folder("a-large", 9),
+            folder("z-small", 1),
+            folder("y-empty", 0),
+            Entry::new("unknown", EntryKind::Directory),
+            Entry::new("link", EntryKind::SymlinkToDirectory).with_metadata(Metadata {
+                size: 15,
+                modified: None,
+            }),
+            file("tiny-file", 0),
+        ];
+        let mut view = View {
+            sort: SortSpec::default().clicked(SortField::Size),
+            show_folder_sizes: true,
+            ..View::default()
+        };
+        assert_eq!(
+            names(&entries, &view.project(&entries)),
+            [
+                "link",
+                "unknown",
+                "y-empty",
+                "z-small",
+                "a-large",
+                "tiny-file"
+            ]
+        );
+        view.sort.direction = SortDirection::Descending;
+        assert_eq!(
+            names(&entries, &view.project(&entries)),
+            [
+                "a-large",
+                "z-small",
+                "y-empty",
+                "unknown",
+                "link",
+                "tiny-file"
+            ]
+        );
+        view.show_folder_sizes = false;
+        assert_eq!(
+            names(&entries, &view.project(&entries)),
+            [
+                "z-small",
+                "y-empty",
+                "unknown",
+                "link",
+                "a-large",
+                "tiny-file"
+            ]
+        );
     }
 
     #[test]

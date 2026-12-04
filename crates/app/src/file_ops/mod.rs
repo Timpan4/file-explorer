@@ -1,7 +1,9 @@
 mod clipboard;
+pub(crate) mod native_clipboard;
 
 use clipboard::CutGeneration;
 pub(crate) use clipboard::{ClipboardMode, FileClipboard};
+use native_clipboard::NativePaste;
 
 use crate::glass::{Glass, GlassStyled as _};
 use crate::motion::{self, Enter, Speed};
@@ -74,6 +76,7 @@ enum WorkerEvent {
 
 pub struct FileOpsQueue {
     clipboard: Entity<FileClipboard>,
+    native: Option<NativePaste>,
     pending: VecDeque<Job>,
     active: Option<ActiveJob>,
     task: Option<Task<()>>,
@@ -89,6 +92,7 @@ impl EventEmitter<Finished> for FileOpsQueue {}
 impl FileOpsQueue {
     pub(crate) fn new(clipboard: Entity<FileClipboard>, cx: &mut Context<Self>) -> Self {
         Self {
+            native: NativePaste::attach(cx),
             clipboard,
             pending: VecDeque::new(),
             active: None,
@@ -107,25 +111,14 @@ impl FileOpsQueue {
 
     pub fn is_busy(&self) -> bool {
         self.active.is_some()
+            || self
+                .native
+                .as_ref()
+                .is_some_and(NativePaste::has_pending_pastes)
     }
 
     pub fn conflict(&self) -> Option<&Path> {
         self.active.as_ref()?.conflict.as_deref()
-    }
-
-    pub(crate) fn paste(&mut self, destination: PathBuf, cx: &mut Context<Self>) {
-        if let Some((kind, sources, cut)) = self
-            .clipboard
-            .update(cx, |clipboard, _| clipboard.begin_paste())
-        {
-            let request = TransferRequest {
-                id: 0,
-                kind,
-                sources,
-                destination: Some(destination),
-            };
-            self.push(Job { request, cut }, cx);
-        }
     }
 
     fn push(&mut self, job: Job, cx: &mut Context<Self>) {
@@ -137,11 +130,11 @@ impl FileOpsQueue {
     }
 
     fn start_next(&mut self, cx: &mut Context<Self>) {
-        if self.is_busy() {
+        if self.active.is_some() {
             return;
         }
         let Some(Job { request, cut }) = self.pending.pop_front() else {
-            self.close_requested = false;
+            self.clear_close_request_if_idle();
             return;
         };
         let request = Arc::new(request);
@@ -274,8 +267,7 @@ impl FileOpsQueue {
         self.active.take();
         self.task.take();
         if let Some(cut) = cut {
-            self.clipboard
-                .update(cx, |clipboard, _| clipboard.finish_cut(cut, &reports));
+            self.finish_cut(cut, &reports, cx);
         }
 
         let mut affected: HashSet<_> = request
@@ -347,8 +339,14 @@ impl FileOpsQueue {
         true
     }
 
+    fn clear_close_request_if_idle(&mut self) {
+        if !self.is_busy() {
+            self.close_requested = false;
+        }
+    }
+
     pub(crate) fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_busy() || self.summary != TransferSummary::default() {
+        if self.active.is_some() || self.summary != TransferSummary::default() {
             window.focus(&self.focus, cx);
         }
     }
@@ -536,7 +534,9 @@ impl Render for FileOpsQueue {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let glass = Glass::of(cx);
-        let idle = self.active.is_none() && self.summary == TransferSummary::default();
+        let idle = self.active.is_none()
+            && self.summary == TransferSummary::default()
+            && !self.close_requested;
         if idle {
             return div().into_any_element();
         }
@@ -583,6 +583,15 @@ impl Render for FileOpsQueue {
                     .bg(glass.content)
                     .map(|bar| match &self.active {
                         Some(job) => bar.child(self.active_strip(job, cx)),
+                        // A close vetoed by a paste that is still reading the
+                        // clipboard has no job to describe yet.
+                        None if self.close_requested => bar.child(
+                            div()
+                                .debug_selector(|| "file-ops-close-waiting".into())
+                                .child(
+                                    "A paste is waiting for the clipboard. Wait before closing.",
+                                ),
+                        ),
                         None => bar.child(self.outcome_strip(cx)),
                     }),
             );

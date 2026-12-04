@@ -168,7 +168,17 @@ impl Panel {
         let pane = self.active_pane().entity_id();
         let check = cx.background_spawn({
             let target = target.clone();
-            async move { std::fs::metadata(&target).map(|metadata| metadata.is_dir()) }
+            async move {
+                match std::fs::metadata(&target) {
+                    Ok(metadata) if metadata.is_dir() => Ok(true),
+                    // A path backed by a real archive file opens; the pane reports a
+                    // missing folder inside it.
+                    _ if file_explorer_fs::archive::containing_archive(&target).is_some() => {
+                        Ok(true)
+                    }
+                    result => result.map(|metadata| metadata.is_dir()),
+                }
+            }
         });
         self.address_check = Some(cx.spawn_in(window, async move |this, cx| {
             let result = check.await;

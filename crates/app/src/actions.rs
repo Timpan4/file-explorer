@@ -33,6 +33,8 @@ actions!(
         ClearSelection,
         OpenSelected,
         Rename,
+        OpenBatchRename,
+        UndoBatchRename,
         TrashSelected,
         CopyPath,
         CopySelection,
@@ -51,6 +53,7 @@ actions!(
         GoUp,
         Refresh,
         ToggleHidden,
+        ToggleFolderSizes,
         NewFile,
         NewFolder,
         OpenInTerminal,
@@ -78,6 +81,7 @@ actions!(
         ZoomIn,
         ZoomOut,
         ZoomReset,
+        ResetColumnWidths,
     ]
 );
 
@@ -105,6 +109,7 @@ macro_rules! commands {
             cx.bind_keys([
                 $($(KeyBinding::new($key, $action, Some($context)),)*)*
             ]);
+            bind_context_menu_keys(cx);
         }
     };
 }
@@ -119,11 +124,14 @@ commands! {
     "Go up" => GoUp [WORKSPACE: "alt-up", LIST: "backspace"],
     "Refresh" => Refresh [WORKSPACE: "f5", WORKSPACE: "ctrl-r"],
     "Toggle hidden files" => ToggleHidden [WORKSPACE: "ctrl-h"],
+    "Show folder sizes" => ToggleFolderSizes [WORKSPACE: "ctrl-shift-s"],
     "New file" => NewFile [PANEL: "ctrl-alt-n"],
     "New folder" => NewFolder [WORKSPACE: "ctrl-shift-n"],
     "Open in terminal" => OpenInTerminal [PANEL: "ctrl-shift-t"],
-    "Open context menu" => OpenContextMenu [LIST: "shift-f10"],
+    "Open context menu" => OpenContextMenu [LIST: "shift-f10", LIST: "menu"],
     "Rename" => Rename [LIST: "f2"],
+    "Batch rename" => OpenBatchRename [],
+    "Undo batch rename" => UndoBatchRename [LIST: "ctrl-z"],
     "Move to trash" => TrashSelected [LIST: "delete"],
     "Copy" => CopySelection [LIST: "ctrl-c"],
     "Cut" => CutSelection [LIST: "ctrl-x"],
@@ -140,6 +148,7 @@ commands! {
     "Larger grid tiles" => ZoomIn [PANEL: "ctrl-="],
     "Smaller grid tiles" => ZoomOut [PANEL: "ctrl--"],
     "Reset grid tile size" => ZoomReset [PANEL: "ctrl-0"],
+    "Reset column widths" => ResetColumnWidths [],
     "New tab" => NewTab [WORKSPACE: "ctrl-t"],
     "Close tab" => CloseTab [WORKSPACE: "ctrl-w"],
     "Lock or unlock tab" => ToggleTabLock [PANEL: "ctrl-shift-l"],
@@ -180,5 +189,46 @@ pub fn bind_search_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("alt-i", ToggleSearchIgnored, Some(SEARCH)),
         KeyBinding::new("alt-h", ToggleSearchHidden, Some(SEARCH)),
+    ]);
+}
+
+pub const CONTEXT_MENU: &str = "ContextMenu";
+pub const PIN_MENU_ACTION_KEY: &str = "alt-p";
+
+actions!(context_menu, [ToggleMenuPin]);
+
+fn bind_context_menu_keys(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new(
+        PIN_MENU_ACTION_KEY,
+        ToggleMenuPin,
+        Some(CONTEXT_MENU),
+    )]);
+}
+
+/// Key context of the batch rename dialog.
+pub const BATCH_RENAME: &str = "BatchRenameDialog";
+/// Key context of the focusable preview inside the batch rename dialog.
+pub const BATCH_RENAME_PREVIEW: &str = "BatchRenamePreview";
+
+actions!(
+    batch_rename,
+    [
+        BatchNextField,
+        BatchPreviousField,
+        BatchCancel,
+        BatchApply,
+        BatchPreviewUp,
+        BatchPreviewDown
+    ]
+);
+
+pub fn bind_batch_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("tab", BatchNextField, Some(BATCH_RENAME)),
+        KeyBinding::new("shift-tab", BatchPreviousField, Some(BATCH_RENAME)),
+        KeyBinding::new("escape", BatchCancel, Some(BATCH_RENAME)),
+        KeyBinding::new("enter", BatchApply, Some(BATCH_RENAME)),
+        KeyBinding::new("up", BatchPreviewUp, Some(BATCH_RENAME_PREVIEW)),
+        KeyBinding::new("down", BatchPreviewDown, Some(BATCH_RENAME_PREVIEW)),
     ]);
 }

@@ -1,50 +1,32 @@
+mod items;
+mod view;
+
 use super::{Panel, PanelEvent};
 use crate::actions::*;
-use crate::desktop_actions::{self, DesktopLaunch, OpenWithApp};
+use crate::desktop_actions::{self, DesktopLaunch};
 use crate::file_grid::GridLayout;
 use crate::file_list::ROW_HEIGHT;
 use crate::file_ops::{ClipboardMode, FileCommand};
 use crate::pane::Pane;
-use file_explorer_core::{EntryKind, TransferKind, ViewMode};
-use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+use file_explorer_core::{EntryKind, TransferKind, ViewMode, menu::PinnedActions};
 use gpui_kit::{
-    Action, App, AppContext as _, ClipboardItem, Context, DismissEvent, Entity, EntityId,
-    Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point,
-    SharedString, Styled as _, Subscription, WeakEntity, Window, anchored, deferred, div, point,
-    px,
+    App, AppContext as _, ClipboardItem, Context, Entity, EntityId, Focusable as _, IntoElement,
+    ParentElement as _, Pixels, Point, Subscription, Window, anchored, deferred, point, px,
 };
+use items::{MenuAction, menu_items};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::rc::Rc;
+use view::{MenuEvent, SearchMenu};
 
 pub(super) struct ContextMenu {
-    view: Entity<PopupMenu>,
-    position: Point<Pixels>,
-    _dismiss: Subscription,
+    view: Entity<SearchMenu>,
+    _subscription: Subscription,
 }
 
 impl ContextMenu {
-    pub(super) fn render(&self, window: &Window) -> impl IntoElement {
-        let size = window.viewport_size();
-        deferred(
-            anchored().child(
-                div()
-                    .w(size.width)
-                    .h(size.height)
-                    .on_scroll(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        anchored()
-                            .position(self.position)
-                            .snap_to_window_with_margin(px(8.))
-                            .child(
-                                div()
-                                    .debug_selector(|| "context-menu".into())
-                                    .child(self.view.clone()),
-                            ),
-                    ),
-            ),
-        )
-        .with_priority(gpui_kit::base::POPUP_PRIORITY)
+    pub(super) fn render(&self) -> impl IntoElement {
+        deferred(anchored().child(self.view.clone())).with_priority(gpui_kit::base::POPUP_PRIORITY)
     }
 }
 
@@ -57,6 +39,7 @@ struct RowTarget {
 struct Target {
     pane: EntityId,
     dir: PathBuf,
+    inside_archive: bool,
     row: Option<RowTarget>,
 }
 
@@ -75,25 +58,6 @@ impl RowTarget {
             entry.raw_name == self.name && entry.kind == self.kind
         })
     }
-}
-
-enum MenuAction {
-    Open,
-    OpenInNewTab,
-    OpenInOtherPanel,
-    ToggleBookmark,
-    OpenWith(OpenWithApp),
-    Properties,
-    Copy,
-    Cut,
-    Paste,
-    Duplicate,
-    CopyPath,
-    Rename,
-    Trash,
-    NewFile,
-    NewFolder,
-    OpenInTerminal,
 }
 
 impl Panel {
@@ -181,63 +145,78 @@ impl Panel {
         let target = Rc::new(Target {
             pane: pane_id,
             dir: pane.dir().to_path_buf(),
+            inside_archive: pane.is_inside_archive(),
             row,
         });
         let focus = pane.focus.clone();
-        let panel = cx.weak_entity();
+        let pins = self.menu_pins.clone();
         let label = if target.row.is_some() {
             "File actions"
         } else {
             "Folder actions"
         };
-        let view = PopupMenu::build(window, cx, |menu, window, cx| {
-            menu_items(
-                menu.action_context(focus).accessibility_label(label),
-                &panel,
-                &target,
-                Vec::new(),
+        let view = cx.new(|cx| {
+            SearchMenu::new(
+                at,
+                label,
+                focus,
+                pins,
+                menu_items(&target, Vec::new()),
                 window,
                 cx,
             )
         });
-        let dismiss = cx.subscribe_in(&view, window, |panel, view, _: &DismissEvent, _, cx| {
-            if panel
-                .context_menu
-                .as_ref()
-                .is_some_and(|menu| menu.view == *view)
-            {
+        let menu_target = target.clone();
+        let subscription = cx.subscribe_in(
+            &view,
+            window,
+            move |panel, view, event: &MenuEvent, window, cx| {
+                if !panel
+                    .context_menu
+                    .as_ref()
+                    .is_some_and(|menu| menu.view == *view)
+                {
+                    return;
+                }
                 panel.context_menu = None;
                 cx.notify();
-            }
-        });
+                match event {
+                    MenuEvent::Close { refocus } => {
+                        if *refocus {
+                            panel.focus_list(window, cx);
+                        }
+                    }
+                    MenuEvent::Run(action) => {
+                        panel.focus_list(window, cx);
+                        panel.run_menu_action(&menu_target, action, window, cx);
+                    }
+                }
+            },
+        );
         self.context_menu = Some(ContextMenu {
             view: view.clone(),
-            position: at,
-            _dismiss: dismiss,
+            _subscription: subscription,
         });
         view.focus_handle(cx).focus(window, cx);
         cx.notify();
 
-        if let Some(row) = &target.row
+        if !target.inside_archive
+            && let Some(row) = &target.row
             && !row.kind.is_navigable()
         {
             let path = target.dir.join(&row.name);
+            let task = desktop_actions::open_with_apps(path, cx);
             let view = view.downgrade();
             cx.spawn_in(window, async move |this, cx| {
-                let handlers = cx
-                    .background_spawn(async move { desktop_actions::list_open_with_apps(&path) })
-                    .await;
+                let handlers = task.await;
                 let Some(view) = view.upgrade() else {
                     return;
                 };
                 match handlers {
                     Ok(apps) if !apps.is_empty() => {
-                        view.update_in(cx, |menu, window, cx| {
-                            menu.rebuild(window, cx, |menu, window, cx| {
-                                menu_items(menu, &this, &target, apps, window, cx)
-                            });
-                        })
-                        .ok();
+                        view.update(cx, |menu, cx| {
+                            menu.replace_items(menu_items(&target, apps), cx)
+                        });
                     }
                     Err(error) => {
                         this.update(cx, |panel, cx| panel.show_action_error(error, cx))
@@ -248,6 +227,10 @@ impl Panel {
             })
             .detach();
         }
+    }
+
+    pub(crate) fn attach_menu_pins(&mut self, pins: Entity<PinnedActions>) {
+        self.menu_pins = pins;
     }
 
     fn run_menu_action(
@@ -311,6 +294,12 @@ impl Panel {
                     );
                 }
             }
+            MenuAction::BatchRename => {
+                if selection.is_some() {
+                    self.focus_list(window, cx);
+                    window.dispatch_action(Box::new(OpenBatchRename), cx);
+                }
+            }
             MenuAction::Properties => {
                 if position.is_some() {
                     self.focus_list(window, cx);
@@ -364,6 +353,9 @@ impl Panel {
     }
 
     pub(super) fn new_file(&mut self, _: &NewFile, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse_archive_action("New file", cx) {
+            return;
+        }
         let pane = self.active_pane();
         let dir = pane.read(cx).dir().to_path_buf();
         let filtered = !pane.read(cx).filter().is_empty();
@@ -392,6 +384,9 @@ impl Panel {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.refuse_archive_action("Open in terminal", cx) {
+            return;
+        }
         let dir = self.active_pane().read(cx).dir().to_path_buf();
         self.run_desktop_action(DesktopLaunch::Terminal(dir), cx);
     }
@@ -407,127 +402,10 @@ impl Panel {
         .detach();
     }
 
-    fn show_action_error(&mut self, message: String, cx: &mut Context<Self>) {
+    pub(crate) fn show_action_error(&mut self, message: String, cx: &mut Context<Self>) {
         self.error = Some(message);
         cx.notify();
     }
-}
-
-fn menu_items(
-    mut menu: PopupMenu,
-    panel: &WeakEntity<Panel>,
-    target: &Rc<Target>,
-    apps: Vec<OpenWithApp>,
-    window: &mut Window,
-    cx: &mut Context<PopupMenu>,
-) -> PopupMenu {
-    let item = |label: &str, action, hint: Box<dyn Action>| {
-        menu_item(label, action, panel, target).action(hint)
-    };
-    let single_folder = target.row.as_ref().is_some_and(RowTarget::is_single_folder);
-    if target.row.is_some() {
-        menu = menu.item(item("Open", MenuAction::Open, Box::new(OpenSelected)));
-        if single_folder {
-            menu = menu
-                .item(menu_item(
-                    "Open in new tab",
-                    MenuAction::OpenInNewTab,
-                    panel,
-                    target,
-                ))
-                .item(menu_item(
-                    "Open in other panel",
-                    MenuAction::OpenInOtherPanel,
-                    panel,
-                    target,
-                ));
-        }
-        if !apps.is_empty() {
-            let panel = panel.clone();
-            let target = target.clone();
-            menu = menu.submenu("Open with", window, cx, move |submenu, _, _| {
-                apps.iter().fold(submenu.scrollable(true), |submenu, app| {
-                    submenu.item(menu_item(
-                        app.name.as_str(),
-                        MenuAction::OpenWith(app.clone()),
-                        &panel,
-                        &target,
-                    ))
-                })
-            });
-        }
-        menu = menu
-            .separator()
-            .item(item("Cut", MenuAction::Cut, Box::new(CutSelection)))
-            .item(item("Copy", MenuAction::Copy, Box::new(CopySelection)))
-            .item(item("Paste", MenuAction::Paste, Box::new(PasteSelection)))
-            .item(item(
-                "Duplicate",
-                MenuAction::Duplicate,
-                Box::new(DuplicateSelection),
-            ))
-            .separator()
-            .item(item("Copy path", MenuAction::CopyPath, Box::new(CopyPath)))
-            .item(item("Rename", MenuAction::Rename, Box::new(Rename)))
-            .item(item("Move to trash", MenuAction::Trash, Box::new(TrashSelected)).danger())
-            .separator();
-    }
-    menu = menu
-        .item(item("New file", MenuAction::NewFile, Box::new(NewFile)))
-        .item(item(
-            "New folder",
-            MenuAction::NewFolder,
-            Box::new(NewFolder),
-        ))
-        .separator();
-    if target.row.is_some() {
-        if single_folder {
-            menu = menu.item(menu_item(
-                "Toggle bookmark",
-                MenuAction::ToggleBookmark,
-                panel,
-                target,
-            ));
-        }
-        menu = menu.item(item(
-            "Properties",
-            MenuAction::Properties,
-            Box::new(ShowInspector),
-        ));
-    } else {
-        menu = menu
-            .item(item("Paste", MenuAction::Paste, Box::new(PasteSelection)))
-            .separator()
-            .item(item(
-                "Open in terminal",
-                MenuAction::OpenInTerminal,
-                Box::new(OpenInTerminal),
-            ))
-            .item(item("Copy path", MenuAction::CopyPath, Box::new(CopyPath)))
-            .item(item(
-                "Toggle bookmark",
-                MenuAction::ToggleBookmark,
-                Box::new(ToggleBookmark),
-            ));
-    }
-    menu
-}
-
-fn menu_item(
-    label: &str,
-    action: MenuAction,
-    panel: &WeakEntity<Panel>,
-    target: &Rc<Target>,
-) -> PopupMenuItem {
-    let panel = panel.clone();
-    let target = target.clone();
-    PopupMenuItem::new(SharedString::from(label.to_owned())).on_click(move |_, window, cx| {
-        panel
-            .update(cx, |panel, cx| {
-                panel.run_menu_action(&target, &action, window, cx)
-            })
-            .ok();
-    })
 }
 
 pub(super) fn copy_paths(paths: &[PathBuf], cx: &mut App) {

@@ -1,5 +1,5 @@
 use chrono::{DateTime, Local};
-use file_explorer_core::{EntryKind, describe_entry_type};
+use file_explorer_core::{Entry, EntryKind, describe_entry_type};
 use gpui_kit::SharedString;
 use std::borrow::Cow;
 use std::time::SystemTime;
@@ -28,6 +28,24 @@ pub fn size(bytes: u64) -> String {
     format!("{value:.1} {}", UNITS[unit])
 }
 
+pub fn details_size(entry: &Entry, show_folder_sizes: bool) -> (String, bool) {
+    match entry.kind {
+        EntryKind::Directory if show_folder_sizes => match entry.dir_size {
+            Some(result) if result.partial => (format!("≥ {}", size(result.bytes)), false),
+            Some(result) => (size(result.bytes), false),
+            None => ("…".into(), true),
+        },
+        EntryKind::Directory | EntryKind::SymlinkToDirectory => (String::new(), false),
+        _ => (
+            entry
+                .metadata
+                .map(|metadata| size(metadata.size))
+                .unwrap_or_default(),
+            false,
+        ),
+    }
+}
+
 /// The second line of a grid tile: the type of a folder, or the size of anything
 /// else. Empty until the second listing pass has read the size.
 pub fn tile_subtitle(kind: EntryKind, name: &str, bytes: Option<u64>) -> SharedString {
@@ -46,8 +64,20 @@ pub fn modified(time: SystemTime) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{size, tile_subtitle};
-    use file_explorer_core::EntryKind;
+    use super::{details_size, size, tile_subtitle};
+    use file_explorer_core::{DirSize, Entry, EntryKind};
+
+    #[test]
+    fn details_folder_sizes_share_the_file_units_and_mark_lower_bounds() {
+        let mut entry = Entry::new("dir", EntryKind::Directory);
+        assert_eq!(details_size(&entry, true), ("…".into(), true));
+        entry.dir_size = Some(DirSize {
+            bytes: 1_234,
+            partial: true,
+        });
+        assert_eq!(details_size(&entry, true), ("≥ 1.2 kB".into(), false));
+        assert_eq!(details_size(&entry, false), (String::new(), false));
+    }
 
     #[test]
     fn tile_subtitles_name_folders_and_size_everything_else() {

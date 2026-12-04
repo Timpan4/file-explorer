@@ -40,6 +40,11 @@ fn main() -> ExitCode {
             // Must match `window_background` in `open_window`.
             file_explorer::glass::set_backdrop(Backdrop::Translucent, cx);
             cx.set_global(file_explorer::DesktopLauncher::System);
+            #[cfg(target_os = "linux")]
+            match file_explorer::NativeClipboard::wayland(cx) {
+                Ok(clipboard) => cx.set_global(clipboard),
+                Err(error) => eprintln!("Native file clipboard unavailable: {error}"),
+            }
             if let Some(locations) = Locations::from_environment() {
                 cx.set_global(AppLocations(locations));
             }

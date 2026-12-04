@@ -15,7 +15,6 @@ Build a keyboard-first, Linux-first file explorer in the spirit of File Pilot. T
 
 Nothing is in progress on the Linux track. These milestones are open:
 
-- **Native clipboard formats.** `text/uri-list` and the GNOME copy and cut format. Waits on clipboard support in the GPUI backend.
 - **Drive-wide index.** Needs an ADR before anything is stored on disk ([ADR triggers](docs/decisions/README.md)).
 - **Benchmark harness.** Phase 0. No harness measures the budgets below yet.
 
@@ -111,7 +110,7 @@ Goal: find files across the drive from one input.
 ## Phase 4: extras
 
 - [x] Preview inspector. Ctrl+I toggles the dock, and Space toggles it from the file list. The dock shows text and image previews and the properties of the cursor row. Image previews fit the dock by default and zoom in 50% steps from 100% to 200%. Text previews wrap long lines by default, with a toggle. Previews load in the background, and a superseded load never shows. Image files up to 16 MiB and decoded images up to 25 million pixels are previewed. Covered by `crates/app/tests/inspector.rs`.
-- [ ] Batch rename.
+- [x] Batch rename ([ADR 0007](docs/decisions/0007-batch-rename.md)). F2 with two or more rows selected, or the context menu, opens a dialog with a name template, find and replace (literal or regex), a counter, and a case change. The live preview marks invalid and conflicting names, and Apply stays disabled until none remain. Renames publish with `NOREPLACE` in dependency order, roll back on failure, and Ctrl+Z undoes the last batch. Covered by `crates/app/tests/batch_rename.rs`.
 - [ ] Saved layouts.
 - [ ] Themes. The app follows the system light or dark appearance at launch and while it runs. Custom themes are not built.
 
@@ -121,7 +120,7 @@ Safety and file operations:
 
 - [x] File operations run in `crates/fs` on background tasks.
 - [x] Queued copy, cut, paste, duplicate, and move to trash ([ADR 0003](docs/decisions/0003-queued-file-operations.md) is accepted). A workspace-owned queue runs the jobs with progress and cancel. A conflict prompt offers Skip and Keep Both, with a choice that applies to the remaining items. Each file is published with a no-overwrite rename (`NOREPLACE`) from a private staging directory. A close guard checks the queue before the window closes. Covered by `crates/app/tests/file_ops.rs` and the transfer tests in `crates/fs`.
-- [ ] Native clipboard formats: `text/uri-list` and the GNOME copy and cut format. Waits on clipboard support in the GPUI backend.
+- [x] Native clipboard formats ([ADR 0006](docs/decisions/0006-native-file-clipboard.md)). Copy and Cut offer `x-special/gnome-copied-files`, `text/uri-list`, the KDE cut marker, and plain-text paths through an in-process Wayland data-control client. Paste reads them from other apps. GNOME Mutter and X11 sessions keep in-app copy and paste only.
 - [ ] Confirmation or undo for delete. Trash is the only safety net today.
 - [x] Open With and Open in Terminal ([ADR 0004](docs/decisions/0004-desktop-process-launch.md) is accepted). Open With lists the GIO handlers for a file and launches the one picked. Open in Terminal runs `xdg-terminal-exec --dir=<path>` and falls back to a fixed list of terminals. Both are in the context menu.
 - [x] Persistent bookmarks and session restore ([ADR 0005](docs/decisions/0005-persistent-bookmarks-and-session.md) is accepted). Bookmarks live in the XDG config directory and the session in the XDG state directory, as versioned JSON with atomic writes. The session holds each panel's tabs, active tab, and view mode (with the grid tile size), the active panel, and the sidebar and inspector open states. Restore falls back to the nearest existing ancestor folder. A deleted or corrupt file resets only its own state.
@@ -136,7 +135,9 @@ UX and fidelity:
 - [ ] Sort and filter off the foreground thread for user changes. Initial loads already project off the foreground thread, and sort, filter, and hidden-toggle changes in folders of 500 or more entries do too. Smaller folders, and reveal at any size, still project on the foreground thread.
 - [ ] Clear the selection on an empty-space click. Escape clears it today.
 - [x] Symlinks carry a link mark after the name, and the Type column reads "Link" or "Folder link".
-- [x] Context menu for files and folders, opened with Shift+F10 or a right-click. It includes Open With, Open in Terminal, the clipboard actions, and Properties.
+- [x] Context menu for files and folders, opened with Shift+F10, the Menu key, or a right-click. It includes Open With, Open in Terminal, the clipboard actions, and Properties. Typing filters it, and Alt+P pins an action to the top. Pins persist in the session.
+- [x] Folder sizes (Ctrl+Shift+S). Folder rows compute their size in the background, on one device, without following links or counting hard links twice. Results are cancelable and generation-checked, and size sort uses them.
+- [x] Resizable Details columns. Drag a column edge to resize it. Widths persist in the session, and narrow windows still drop columns.
 - [x] Inactive split panels are dimmed under a translucent overlay.
 - [x] The sidebar runs the full window height, and its Recents section collapses.
 - [x] Row icons resolve through the freedesktop icon theme chain. A COSMIC session is detected from `XDG_CURRENT_DESKTOP`.
@@ -156,7 +157,8 @@ Maintainer discipline:
 
 These items have no phase yet. Items that touch the trigger list in [ADR triggers](docs/decisions/README.md) need an ADR first.
 
-- [ ] Archive browsing, extraction, and creation.
+- [x] Read-only archive browsing for zip, tar, tar.gz, tar.xz, and tar.zst. Archives open like folders, and actions that would change them are refused. Saved archive tabs restore inside the archive.
+- [ ] Archive extraction and creation, and opening member files.
 - [ ] File hashes. The inspector already shows file properties.
 - [ ] Tags.
 - [ ] Keyboard remapping.

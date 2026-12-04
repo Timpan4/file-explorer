@@ -139,6 +139,16 @@ impl Selection {
 
     /// Carries the selection to a new listing of the same folder by raw entry name.
     pub fn remap(&self, old: &[Entry], new: &[Entry]) -> Self {
+        self.remap_names(old, new, |name| name)
+    }
+
+    /// Remaps the selected names, cursor and anchor through a successful rename.
+    pub fn remap_names<'a>(
+        &self,
+        old: &'a [Entry],
+        new: &[Entry],
+        renamed: impl Fn(&'a OsStr) -> &'a OsStr,
+    ) -> Self {
         if self.selected.is_empty() && self.cursor.is_none() && self.anchor.is_none() {
             return Self::default();
         }
@@ -150,7 +160,7 @@ impl Selection {
             .chain(self.cursor.iter())
             .chain(self.anchor.iter())
             .filter_map(|&entry| old.get(entry as usize))
-            .map(|entry| (entry.raw_name.as_os_str(), None))
+            .map(|entry| (renamed(&entry.raw_name), None))
             .collect();
         for (index, entry) in new.iter().enumerate() {
             if let Some(slot) = by_name.get_mut(entry.raw_name.as_os_str()) {
@@ -159,7 +169,7 @@ impl Selection {
         }
         let translate = |entry: u32| {
             old.get(entry as usize)
-                .and_then(|entry| by_name.get(entry.raw_name.as_os_str()).copied().flatten())
+                .and_then(|entry| by_name.get(renamed(&entry.raw_name)).copied().flatten())
         };
         Self {
             selected: self.selected.iter().filter_map(|&e| translate(e)).collect(),

@@ -1,12 +1,15 @@
 //! Pure explorer model. No IO lives here: `file-explorer-fs` produces entries and
 //! the GPUI app renders the view this crate computes.
 
+pub mod batch_rename;
+pub mod clipboard_formats;
 mod entry;
 pub mod file_ops;
 pub mod file_type;
 mod fuzzy;
 mod goto;
 mod history;
+pub mod menu;
 mod natural;
 mod projection;
 pub mod search;
@@ -14,7 +17,7 @@ mod selection;
 pub mod state;
 pub mod view_mode;
 
-pub use entry::{Entry, EntryKind, Metadata};
+pub use entry::{DirSize, Entry, EntryKind, Metadata};
 pub use file_ops::{
     ConflictChoice, ConflictPolicy, ConflictResolution, ItemOutcome, ItemReport, TransferKind,
     TransferProgress, TransferRequest, TransferSummary, keep_both_name,

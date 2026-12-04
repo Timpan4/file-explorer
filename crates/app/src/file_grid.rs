@@ -146,13 +146,16 @@ pub(crate) fn body(
             // Rows of the folder just left stay visible until the new listing lands;
             // they show what is cached but start no decodes in the new folder's scope.
             let decode = !state.is_showing_previous_folder();
+            let virtual_rows = state.listing_is_archive();
             let rows = state.rows();
             let end = (range.end * layout.cols).min(rows.len());
             let tiles: Vec<(usize, u32, Option<ThumbnailKey>)> = (range.start * layout.cols..end)
                 .map(|position| {
                     let entry_index = rows[position];
                     let entry = &state.entries()[entry_index as usize];
-                    let key = thumbnail_key(state.entry_path(entry_index), entry, max_edge);
+                    let key = (!virtual_rows)
+                        .then(|| thumbnail_key(state.entry_path(entry_index), entry, max_edge))
+                        .flatten();
                     (position, entry_index, key)
                 })
                 .collect();

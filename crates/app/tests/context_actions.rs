@@ -33,6 +33,11 @@ fn keys(cx: &mut VisualTestContext, keystrokes: &str) {
     cx.run_until_parked();
 }
 
+fn run_menu_item(cx: &mut VisualTestContext, label: &str) {
+    cx.simulate_input(label);
+    keys(cx, "enter");
+}
+
 fn right_click(cx: &mut VisualTestContext, at: Point<Pixels>) {
     cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
     cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
@@ -182,7 +187,7 @@ fn row_and_empty_space_menus_keep_their_own_targets(cx: &mut TestAppContext) {
 
     keys(cx, "down shift-down");
     right_click(cx, alpha_row);
-    keys(cx, "down down down down down down enter");
+    run_menu_item(cx, "copy path");
     assert_eq!(selected(&workspace, cx), [alpha.clone(), beta.clone()]);
     assert_eq!(
         copied(cx).unwrap(),
@@ -197,19 +202,19 @@ fn row_and_empty_space_menus_keep_their_own_targets(cx: &mut TestAppContext) {
             "empty-space menu did not take focus"
         );
     });
-    keys(cx, "down down down down down enter");
+    run_menu_item(cx, "copy path");
     assert_eq!(copied(cx).unwrap(), dir.path().display().to_string());
     assert_eq!(selected(&workspace, cx), [alpha.clone(), beta.clone()]);
 
     // A single folder row adds "Open in new tab" and "Open in other panel" after Open.
     right_click(cx, gamma_row);
-    keys(cx, "down down down down down down down down enter");
+    run_menu_item(cx, "copy path");
     assert_eq!(copied(cx).unwrap(), gamma.display().to_string());
     assert_eq!(selected(&workspace, cx), [gamma]);
 
     keys(cx, "home shift-down");
     right_click(cx, alpha_row);
-    keys(cx, "down enter");
+    keys(cx, "enter");
     workspace.read_with(cx, |workspace, cx| {
         assert_eq!(workspace.active_pane(cx).read(cx).dir(), alpha);
     });
@@ -224,12 +229,11 @@ fn shift_f10_uses_the_cursor_or_the_folder_and_rejects_a_stale_row(cx: &mut Test
     std::fs::create_dir(&beta).unwrap();
     let (workspace, cx) = open(cx, dir.path());
 
-    keys(cx, "shift-f10 down down down down down enter");
+    keys(cx, "shift-f10");
+    run_menu_item(cx, "copy path");
     assert_eq!(copied(cx).unwrap(), dir.path().display().to_string());
-    keys(
-        cx,
-        "end shift-f10 down down down down down down down down enter",
-    );
+    keys(cx, "end shift-f10");
+    run_menu_item(cx, "copy path");
     assert_eq!(copied(cx).unwrap(), beta.display().to_string());
 
     keys(cx, "home shift-f10");
@@ -239,7 +243,7 @@ fn shift_f10_uses_the_cursor_or_the_folder_and_rejects_a_stale_row(cx: &mut Test
         pane.update(cx, |pane, cx| pane.refresh(cx));
     });
     cx.run_until_parked();
-    keys(cx, "down enter");
+    keys(cx, "enter");
     workspace.read_with(cx, |workspace, cx| {
         assert_eq!(workspace.active_pane(cx).read(cx).dir(), dir.path());
     });
@@ -283,9 +287,8 @@ async fn menus_open_properties_and_copy_then_paste_into_a_folder(cx: &mut TestAp
     let (workspace, cx) = open(cx, &source);
     let row = cx.debug_bounds("file-row-notes.txt").unwrap().center();
 
-    // Counted from the bottom: an "Open with" submenu may follow Open on a file row.
     right_click(cx, row);
-    keys(cx, "up enter");
+    run_menu_item(cx, "properties");
     let shown = cx.update(|_, cx| {
         let inspector = workspace.read(cx).inspector().cloned();
         inspector.map(|inspector| match inspector.read(cx).status() {
@@ -300,7 +303,7 @@ async fn menus_open_properties_and_copy_then_paste_into_a_folder(cx: &mut TestAp
     );
 
     right_click(cx, row);
-    keys(cx, "up up up up up up up up up enter");
+    run_menu_item(cx, "copy");
     cx.update(|window, cx| {
         let panel = workspace.read(cx).active_panel().clone();
         panel.update(cx, |panel, cx| {
@@ -311,7 +314,7 @@ async fn menus_open_properties_and_copy_then_paste_into_a_folder(cx: &mut TestAp
 
     let body = cx.debug_bounds("file-list-body").unwrap().center();
     right_click(cx, body);
-    keys(cx, "down down down enter");
+    run_menu_item(cx, "paste");
     let queue = cx.update(|_, cx| workspace.read(cx).file_operations().clone());
     cx.condition(&queue, |queue, _| !queue.is_busy()).await;
     cx.run_until_parked();
@@ -334,7 +337,7 @@ fn menu_launches_are_recorded_instead_of_started(cx: &mut TestAppContext) {
     let body = cx.debug_bounds("file-list-body").unwrap();
     let row = cx.debug_bounds("file-row-notes.txt").unwrap();
     right_click(cx, point(row.center().x, row.bottom() + row.size.height));
-    keys(cx, "down down down down enter");
+    run_menu_item(cx, "open in terminal");
     assert!(body.contains(&point(row.center().x, row.bottom() + row.size.height)));
     assert_eq!(
         launches(cx),
@@ -344,7 +347,7 @@ fn menu_launches_are_recorded_instead_of_started(cx: &mut TestAppContext) {
     assert_eq!(copied(cx).as_deref(), Some("unchanged"));
 
     right_click(cx, row.center());
-    keys(cx, "down enter");
+    keys(cx, "enter");
     assert_eq!(launches(cx), [DesktopLaunch::Default(notes)]);
     workspace.read_with(cx, |workspace, cx| {
         assert_eq!(workspace.active_pane(cx).read(cx).dir(), dir.path());
@@ -384,7 +387,7 @@ fn folder_row_opens_in_a_new_tab(cx: &mut TestAppContext) {
 
     let alpha_row = row(cx, "file-row-alpha");
     right_click(cx, alpha_row);
-    keys(cx, "down down enter");
+    keys(cx, "down enter");
 
     assert_eq!(active_panel(&workspace, cx), panel);
     workspace.read_with(cx, |workspace, cx| {
@@ -408,7 +411,7 @@ fn folder_row_opens_in_the_other_panel_splitting_once(cx: &mut TestAppContext) {
 
     let alpha_row = row(cx, "file-row-alpha");
     right_click(cx, alpha_row);
-    keys(cx, "down down down enter");
+    keys(cx, "down down enter");
     let second = active_panel(&workspace, cx);
     assert_ne!(
         second, first,
@@ -420,7 +423,7 @@ fn folder_row_opens_in_the_other_panel_splitting_once(cx: &mut TestAppContext) {
     // Already split: the first panel follows and nothing splits again.
     let inner_row = row(cx, "file-row-inner");
     right_click(cx, inner_row);
-    keys(cx, "down down down enter");
+    keys(cx, "down down enter");
     assert_eq!(active_panel(&workspace, cx), first);
     assert_eq!(active_dir(&workspace, cx), inner);
     assert_list_focused(&workspace, cx);
@@ -529,7 +532,7 @@ fn shift_f10_in_the_grid_opens_beside_the_cursor_tile(cx: &mut TestAppContext) {
                 "{context}: room to the right, no snap"
             );
 
-            keys(cx, "down down down down down down down down enter");
+            run_menu_item(cx, "copy path");
             assert_eq!(
                 copied(cx).unwrap(),
                 dir.path().join(target).display().to_string()
