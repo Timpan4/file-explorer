@@ -495,6 +495,35 @@ fn a_held_enter_cannot_close_the_dialog_over_a_failed_apply(cx: &mut TestAppCont
     assert!(!cx.update(|_, cx| workspace.read(cx).overlay_open()));
 }
 
+#[cfg(unix)]
+#[gpui_kit::test]
+fn an_apply_error_stays_when_the_folder_could_not_be_observed(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (folder, workspace, cx) = open(cx, &["a", "b"]);
+    keys(cx, "down shift-down f2");
+    type_text(cx, "new-{n}");
+    assert!(painted(cx, "2 of 2 names will change"));
+    // Search permission alone fails both the rename and the observation after it.
+    let permissions = |mode| fs::Permissions::from_mode(mode);
+    fs::set_permissions(folder.path(), permissions(0o100)).unwrap();
+    if fs::read_dir(folder.path()).is_ok() {
+        fs::set_permissions(folder.path(), permissions(0o755)).unwrap();
+        eprintln!("skipped: permissions do not restrict this user");
+        return;
+    }
+    keys(cx, "enter");
+    fs::set_permissions(folder.path(), permissions(0o755)).unwrap();
+    assert!(painted(cx, "failed."));
+
+    // The reload shows the folder the preview was built from, so the error stays.
+    let pane = cx.update(|_, cx| workspace.read(cx).active_pane(cx));
+    cx.update(|_, cx| pane.update(cx, |pane, cx| pane.refresh(cx)));
+    cx.run_until_parked();
+    assert!(painted(cx, "failed."));
+    assert_contents(folder.path(), &[("a", "a"), ("b", "b")]);
+}
+
 #[gpui_kit::test]
 fn a_deleted_sibling_clears_the_conflict_after_recheck_and_pane_reload(cx: &mut TestAppContext) {
     let (folder, workspace, cx) = open(cx, &["a", "b", "new-2"]);

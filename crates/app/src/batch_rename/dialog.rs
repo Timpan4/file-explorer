@@ -55,6 +55,9 @@ pub(super) struct Dialog {
     error: Option<String>,
     /// An error that left entries renamed stays until the user acts.
     error_kept: bool,
+    /// False from an Enter that starts a run until that Enter is released, so
+    /// its key repeats cannot reach Cancel once the run ends.
+    enter_released: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -193,6 +196,7 @@ impl Dialog {
             running: false,
             error: None,
             error_kept: false,
+            enter_released: true,
             _subscriptions: subscriptions,
         };
         dialog.recheck(false, cx);
@@ -301,8 +305,13 @@ impl Dialog {
             Ok(Checked::Captured(snapshot)) => self.snapshot = Some(Arc::new(snapshot)),
             Ok(Checked::Observed(listing)) if pending.is_none() => {
                 // A failed Apply describes the folder it saw. Once the folder
-                // changes, the rebuilt preview speaks for it instead.
-                if !self.error_kept && self.updated_listing.as_deref() != Some(&listing) {
+                // differs from the one the preview shows, the rebuilt preview
+                // speaks for it instead.
+                let shown = self
+                    .updated_listing
+                    .as_deref()
+                    .or(self.snapshot.as_deref().map(|snapshot| &snapshot.listing));
+                if !self.error_kept && shown != Some(&listing) {
                     self.error = None;
                 }
                 self.updated_listing = Some(Arc::new(listing));
