@@ -15,6 +15,7 @@ optdepends=(
   'gvfs: removable volumes and SFTP'
   'gvfs-smb: SMB network shares'
   'udisks2: mount and eject drives'
+  'bubblewrap: isolate PDF, video and audio decoders'
   'poppler: PDF previews'
   'ffmpeg: audio and video previews'
   'xdg-terminal-exec: open a folder in the preferred terminal'

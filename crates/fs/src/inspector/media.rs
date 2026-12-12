@@ -37,23 +37,49 @@ impl Kind {
     }
 
     fn command(self) -> Command {
-        let mut command = if Path::new("/usr/bin/prlimit").is_file() {
-            let mut cmd = Command::new("/usr/bin/prlimit");
-            cmd.args([
-                "--as=1610612736",
-                "--cpu=6",
-                "--core=0",
-                "--",
-                self.program(),
-            ]);
-            cmd
-        } else {
-            Command::new(self.program())
-        };
-        command
-            .env_clear()
-            .env("LANG", "C.UTF-8")
-            .env("OPENBLAS_NUM_THREADS", "1");
+        let mut command = Command::new("/usr/bin/prlimit");
+        command.env_clear().args([
+            "--as=1610612736",
+            "--cpu=6",
+            "--core=0",
+            "--",
+            "/usr/bin/bwrap",
+            "--unshare-all",
+            "--unshare-user",
+            "--disable-userns",
+            "--new-session",
+            "--die-with-parent",
+            "--cap-drop",
+            "ALL",
+            "--clearenv",
+            "--setenv",
+            "LANG",
+            "C.UTF-8",
+            "--setenv",
+            "OPENBLAS_NUM_THREADS",
+            "1",
+            "--dev",
+            "/dev",
+            "--chdir",
+            "/",
+            "--ro-bind",
+            self.program(),
+            self.program(),
+        ]);
+        for path in ["/usr/lib", "/lib", "/lib64", "/etc/ld.so.cache"] {
+            command.args(["--ro-bind-try", path, path]);
+        }
+        if matches!(self, Self::Pdf) {
+            for path in [
+                "/etc/fonts",
+                "/usr/share/fonts",
+                "/usr/share/fontconfig",
+                "/usr/share/poppler",
+            ] {
+                command.args(["--ro-bind-try", path, path]);
+            }
+        }
+        command.args(["--remount-ro", "/", "--", self.program()]);
         if matches!(self, Self::Pdf) {
             command.args([
                 "-f",
@@ -133,6 +159,11 @@ pub(super) fn render(
             kind.program()
         )));
     }
+    if !Path::new("/usr/bin/bwrap").is_file() || !Path::new("/usr/bin/prlimit").is_file() {
+        return Ok(PreviewContent::Unsupported(
+            "media sandbox is unavailable".into(),
+        ));
+    }
     file.rewind()?;
     let mut decoder = Decoder(
         kind.command()
@@ -167,7 +198,7 @@ pub(super) fn render(
                 if let Some(status) = decoder.0.try_wait()? {
                     if !status.success() || png.is_empty() {
                         return Ok(PreviewContent::Unsupported(
-                            "decoder could not read this file".into(),
+                            "media sandbox or decoder could not preview this file".into(),
                         ));
                     }
                     break;
