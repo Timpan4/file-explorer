@@ -221,3 +221,90 @@ fn empty_bookmarks_show_a_hint_until_one_is_added(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(cx.debug_bounds("bookmarks-empty").is_none());
 }
+
+#[gpui_kit::test]
+fn enter_prefers_manage_drives_to_a_matching_recent_folder(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        crate::init(cx);
+        cx.set_global(crate::pane::LiveRefresh(false));
+    });
+    let home = tempfile::tempdir().unwrap();
+    let drive = home.path().join("Drive");
+    std::fs::create_dir(&drive).unwrap();
+    let (ws, cx) = cx.add_window_view(|w, cx| Workspace::new(home.path().to_owned(), w, cx));
+    cx.update(|w, _| w.activate_window());
+    cx.simulate_resize(size(px(1000.), px(900.)));
+    cx.run_until_parked();
+    ws.update(cx, |ws, cx| {
+        ws.places.clear();
+        ws.recent.visit(&drive);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let input = cx.debug_bounds("sidebar-filter").unwrap();
+    cx.simulate_click(input.center(), Modifiers::none());
+    cx.simulate_input("drive");
+    cx.run_until_parked();
+    let action = cx.debug_bounds("manage-drives").unwrap();
+    let recent = cx
+        .debug_bounds(format!("recent-{}", drive.display()).leak())
+        .unwrap();
+    assert!(action.top() < recent.top());
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert!(ws.read(cx).sheet_open());
+        assert_eq!(ws.read(cx).active_pane(cx).read(cx).dir(), home.path());
+    });
+}
+
+#[gpui_kit::test]
+fn grid_resize_and_tab_switch_preserve_a_viewport_scrolled_away_from_the_cursor(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::{ScrollDelta, ScrollEvent, point};
+    cx.update(|cx| {
+        crate::init(cx);
+        cx.set_global(crate::pane::LiveRefresh(false));
+    });
+    let dir = tempfile::tempdir().unwrap();
+    for index in 0..180 {
+        std::fs::write(dir.path().join(format!("entry-{index:04}")), b"").unwrap();
+    }
+    let (ws, cx) = cx.add_window_view(|w, cx| Workspace::new(dir.path().to_owned(), w, cx));
+    cx.update(|w, _| w.activate_window());
+    cx.simulate_resize(size(px(1100.), px(640.)));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-2 home");
+    cx.run_until_parked();
+    let pane = cx.update(|_, cx| ws.read(cx).active_pane(cx));
+    let selected = dir.path().join("entry-0000");
+    cx.update(|_, cx| {
+        assert_eq!(
+            pane.read(cx).selected_paths(),
+            std::slice::from_ref(&selected)
+        )
+    });
+    let position = cx.debug_bounds("file-list-body").unwrap().center();
+    cx.simulate_event(ScrollEvent {
+        position,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-1350.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    let anchor = cx.update(|_, cx| pane.read(cx).first_visible());
+    assert!(anchor > 10);
+    let tile: &'static str = format!("grid-tile-entry-{anchor:04}").leak();
+    assert!(cx.debug_bounds(tile).is_some());
+    cx.simulate_resize(size(px(750.), px(640.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds(tile).is_some());
+    cx.simulate_keystrokes("ctrl-t");
+    cx.run_until_parked();
+    cx.update(|_, cx| assert_ne!(ws.read(cx).active_pane(cx), pane));
+    cx.simulate_keystrokes("ctrl-w");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds(tile).is_some());
+    assert!(cx.debug_bounds("grid-tile-entry-0000").is_none());
+    cx.update(|_, cx| assert_eq!(pane.read(cx).selected_paths(), [selected]));
+}

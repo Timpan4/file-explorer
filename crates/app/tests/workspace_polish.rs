@@ -225,3 +225,30 @@ fn custom_focus_list_shortcut_works_from_an_input(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(focused(cx));
 }
+
+#[gpui_kit::test]
+fn changing_views_cancels_the_old_selection_rectangle(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a", "b", "c"] {
+        fs::write(dir.path().join(name), b"").unwrap();
+    }
+    let (ws, cx) = open(cx, dir.path());
+    let body = cx.debug_bounds("file-list-body").unwrap();
+    let start = point(body.center().x, body.bottom() - px(14.));
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(
+        point(start.x - px(15.), start.y - px(10.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("selection-rectangle").is_some());
+    cx.simulate_keystrokes("ctrl-2");
+    cx.run_until_parked();
+    let tile = cx.debug_bounds("grid-tile-a").unwrap().center();
+    cx.simulate_mouse_move(tile, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("selection-rectangle").is_none());
+    cx.simulate_mouse_up(tile, MouseButton::Left, Modifiers::none());
+    assert_eq!(selection(&ws, cx), 0);
+}
