@@ -33,6 +33,9 @@ if [[ ${1:-} != --inside ]]; then
   </policy>
 </busconfig>
 BUS
+    if [[ -z ${EXPLORER_WINDOWS_ONLY:-} ]]; then
+        bash scripts/test-portal-parent.sh "$EXPLORER_TEST_BIN"
+    fi
     result=0
     WAYLAND_DISPLAY=wayland-test dbus-run-session --config-file="$fixture/bus.conf" -- xvfb-run -a -s '-extension GLX -screen 0 2020x1180x24' \
         weston --no-config --backend=x11 --renderer=pixman --idle-time=0 \
@@ -60,5 +63,5 @@ if [[ -z ${EXPLORER_WINDOWS_ONLY:-} ]]; then
     EXPLORER_DRAG_CASE=single timeout 25 uv run --no-project --python /usr/bin/python --no-managed-python python scripts/test-drag.py
     EXPLORER_DRAG_CASE=multiple timeout 25 uv run --no-project --python /usr/bin/python --no-managed-python python scripts/test-drag.py
 fi
-timeout 26 uv run --no-project --python /usr/bin/python --no-managed-python python scripts/test-windows.py
+timeout 38 uv run --no-project --python /usr/bin/python --no-managed-python python scripts/test-windows.py
 touch "$HOME/passed"

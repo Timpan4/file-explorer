@@ -1,7 +1,8 @@
 //! Attach to the exported requesting window when the compositor supports
 //! xdg-foreign v2. An unsupported parent leaves an independent picker window.
-use gpui_kit::Window;
+use gpui_kit::{App, Global, Window};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+use std::{cell::RefCell, rc::Rc};
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle,
     backend::{Backend, ObjectId},
@@ -14,7 +15,7 @@ use wayland_protocols::xdg::foreign::zv2::client::{
 
 #[derive(Default)]
 struct Events {
-    importer: Option<ZxdgImporterV2>,
+    importer: Option<(u32, ZxdgImporterV2)>,
     done: bool,
 }
 
@@ -28,12 +29,19 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Events {
         queue: &QueueHandle<Self>,
     ) {
         if let wl_registry::Event::Global {
-            name, interface, ..
+            name,
+            ref interface,
+            ..
         } = event
             && interface == ZxdgImporterV2::interface().name
             && state.importer.is_none()
         {
-            state.importer = Some(registry.bind(name, 1, queue, ()));
+            state.importer = Some((name, registry.bind(name, 1, queue, ())));
+        } else if let wl_registry::Event::GlobalRemove { name } = event
+            && state.importer.as_ref().is_some_and(|(id, _)| *id == name)
+            && let Some((_, importer)) = state.importer.take()
+        {
+            importer.destroy();
         }
     }
 }
@@ -54,11 +62,22 @@ impl Dispatch<wl_callback::WlCallback, ()> for Events {
 delegate_noop!(Events:ignore ZxdgImporterV2);
 delegate_noop!(Events:ignore ZxdgImportedV2);
 
-pub(super) struct Parent {
-    imported: Option<ZxdgImportedV2>,
+// wl_display.get_registry allocates resources until the display disconnects.
+// All picker windows on this GPUI display share one registry and importer.
+struct Registry {
     queue: wayland_client::EventQueue<Events>,
     events: Events,
     connection: Connection,
+}
+struct DisplayRegistry {
+    display: usize,
+    shared: Rc<RefCell<Registry>>,
+}
+impl Global for DisplayRegistry {}
+
+pub(super) struct Parent {
+    imported: Option<ZxdgImportedV2>,
+    registry: Rc<RefCell<Registry>>,
     handle: String,
     started: std::time::Instant,
 }
@@ -68,34 +87,47 @@ impl Drop for Parent {
         if let Some(imported) = &self.imported {
             imported.destroy();
         }
-        if let Some(importer) = &self.events.importer {
-            importer.destroy();
-        }
-        let _ = self.connection.flush();
+        let _ = self.registry.borrow().connection.flush();
     }
 }
 
-pub(super) fn discover(window: &Window, identifier: &str) -> Option<Parent> {
+pub(super) fn discover(window: &Window, identifier: &str, cx: &mut App) -> Option<Parent> {
     let handle = identifier
         .strip_prefix("wayland:")
         .filter(|h| !h.is_empty() && h.len() <= 4096)?;
     let RawDisplayHandle::Wayland(display) = window.display_handle().ok()?.as_raw() else {
         return None;
     };
-    // SAFETY: GPUI owns the display. This guest queue lives only in the picker
-    // and is dispatched on the owning thread while the window is alive.
-    let backend = unsafe { Backend::from_foreign_display(display.display.as_ptr().cast()) };
-    let connection = Connection::from_backend(backend);
-    let queue = connection.new_event_queue();
-    let display = connection.display();
-    display.get_registry(&queue.handle(), ());
-    display.sync(&queue.handle(), ());
-    connection.flush().ok()?;
+    let key = display.display.as_ptr() as usize;
+    let registry = if let Some(previous) = cx
+        .try_global::<DisplayRegistry>()
+        .filter(|v| v.display == key)
+    {
+        previous.shared.clone()
+    } else {
+        // SAFETY: the display is owned by GPUI for this application. The
+        // shared guest queue is accessed only on its foreground thread.
+        let backend = unsafe { Backend::from_foreign_display(display.display.as_ptr().cast()) };
+        let connection = Connection::from_backend(backend);
+        let queue = connection.new_event_queue();
+        let display = connection.display();
+        display.get_registry(&queue.handle(), ());
+        display.sync(&queue.handle(), ());
+        connection.flush().ok()?;
+        let shared = Rc::new(RefCell::new(Registry {
+            queue,
+            events: Events::default(),
+            connection,
+        }));
+        cx.set_global(DisplayRegistry {
+            display: key,
+            shared: shared.clone(),
+        });
+        shared
+    };
     Some(Parent {
         imported: None,
-        queue,
-        events: Events::default(),
-        connection,
+        registry,
         handle: handle.to_owned(),
         started: std::time::Instant::now(),
     })
@@ -107,11 +139,17 @@ impl Parent {
         if self.imported.is_some() {
             return Some(true);
         }
-        self.queue.dispatch_pending(&mut self.events).ok()?;
-        if !self.events.done {
+        let mut registry = self.registry.borrow_mut();
+        let Registry {
+            queue,
+            events,
+            connection,
+        } = &mut *registry;
+        queue.dispatch_pending(events).ok()?;
+        if !events.done {
             return (self.started.elapsed() < std::time::Duration::from_secs(1)).then_some(false);
         }
-        let importer = self.events.importer.as_ref()?;
+        let (_, importer) = events.importer.as_ref()?;
         let RawWindowHandle::Wayland(child) = HasWindowHandle::window_handle(window).ok()?.as_raw()
         else {
             return None;
@@ -121,11 +159,11 @@ impl Parent {
         let id =
             unsafe { ObjectId::from_ptr(WlSurface::interface(), child.surface.as_ptr().cast()) }
                 .ok()?;
-        let surface = WlSurface::from_id(&self.connection, id).ok()?;
-        let imported = importer.import_toplevel(self.handle.clone(), &self.queue.handle(), ());
+        let surface = WlSurface::from_id(connection, id).ok()?;
+        let imported = importer.import_toplevel(self.handle.clone(), &queue.handle(), ());
         imported.set_parent_of(&surface);
         self.imported = Some(imported);
-        self.connection.flush().ok()?;
+        connection.flush().ok()?;
         Some(true)
     }
 }

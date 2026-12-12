@@ -120,7 +120,7 @@ impl Picker {
             parent: options
                 .parent
                 .as_deref()
-                .and_then(|handle| super::parent::discover(window, handle)),
+                .and_then(|handle| super::parent::discover(window, handle, cx)),
             ready: Some(ready),
             closed,
             options,
@@ -325,6 +325,9 @@ impl Picker {
 
     pub fn submit_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.address.focus_handle(cx).is_focused(window) {
+            if self.creating || self.validating {
+                return;
+            }
             let text = self.address.read(cx).value();
             let path = if text.as_str() == "~" {
                 file_explorer_fs::home_dir()

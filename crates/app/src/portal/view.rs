@@ -298,10 +298,11 @@ impl Render for Picker {
                     .on_click(cx.listener(|this, _, w, cx| this.up(w, cx))),
             )
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(&self.address).small()),
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.address)
+                        .small()
+                        .disabled(self.creating || self.validating),
+                ),
             )
             .child(div().w(px(138.)).child(Input::new(&self.search).small()))
             .child(
@@ -431,6 +432,9 @@ impl Render for Picker {
             .on_action(cx.listener(|this, _: &Escape, w, cx| this.cancel(w, cx)))
             .on_action(cx.listener(|this, _: &PickList, w, cx| w.focus(&this.focus, cx)))
             .on_action(cx.listener(|this, _: &PickAddress, w, cx| {
+                if this.creating || this.validating {
+                    return;
+                }
                 this.address.update(cx, |input, cx| {
                     input.focus(w, cx);
                     input.set_selected_range(0..input.value().len(), cx);
@@ -507,7 +511,12 @@ impl Render for Picker {
                             ),
                     )
                     .when(titlebar::client_decorated(window, cx), |row| {
-                        row.child(WindowControls::new(|w, _| w.remove_window()))
+                        let picker = cx.weak_entity();
+                        row.child(WindowControls::new(move |window, cx| {
+                            let _ = picker.update(cx, |picker, _| {
+                                picker.close((1, Default::default()), window)
+                            });
+                        }))
                     }),
             )
             .child(toolbar)

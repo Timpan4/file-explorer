@@ -1,6 +1,7 @@
 use super::options::{Dict, Mode, Options};
 use async_channel::{Receiver, Sender};
 use futures::{
+    StreamExt as _,
     channel::oneshot,
     future::{Either, select},
 };
@@ -11,6 +12,7 @@ use zbus::{
 };
 
 pub(super) const NAME: &str = "org.freedesktop.impl.portal.desktop.fileexplorer";
+const FRONTEND: &str = "org.freedesktop.portal.Desktop";
 const DESKTOP: &str = "/org/freedesktop/portal/desktop";
 pub(super) type Reply = (u32, Dict);
 
@@ -22,10 +24,19 @@ pub(super) struct Request {
     pub cancel: Receiver<()>,
 }
 
+#[derive(Clone)]
 struct Handle {
     owner: OwnedUniqueName,
     closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     cancel: Sender<()>,
+}
+
+impl Handle {
+    fn request_close(&self) {
+        self.closed
+            .store(true, std::sync::atomic::Ordering::Release);
+        let _ = self.cancel.try_send(());
+    }
 }
 
 #[zbus::interface(name = "org.freedesktop.impl.portal.Request")]
@@ -45,22 +56,19 @@ impl Handle {
                 "Only the requesting portal can close this picker".into(),
             ));
         }
-        self.closed
-            .store(true, std::sync::atomic::Ordering::Release);
-        let _ = self.cancel.try_send(());
+        self.request_close();
         Ok(())
     }
 }
 
 struct Backend(Sender<Request>);
 
-async fn portal_owner(connection: &Connection, header: &Header<'_>) -> Option<OwnedUniqueName> {
+async fn portal_owner(
+    bus: &zbus::fdo::DBusProxy<'_>,
+    header: &Header<'_>,
+) -> Option<OwnedUniqueName> {
     let caller = header.sender()?;
-    let bus = zbus::fdo::DBusProxy::new(connection).await.ok()?;
-    let owner = bus
-        .get_name_owner("org.freedesktop.portal.Desktop".try_into().ok()?)
-        .await
-        .ok()?;
+    let owner = bus.get_name_owner(FRONTEND.try_into().ok()?).await.ok()?;
     (caller.as_str() == owner.as_str()).then_some(owner)
 }
 
@@ -73,7 +81,21 @@ impl Backend {
         parse: impl FnOnce() -> Result<Options, ()>,
     ) -> Reply {
         let failure = || (2, Dict::new());
-        let Some(owner) = portal_owner(connection, &header).await else {
+        let Ok(bus) = zbus::fdo::DBusProxy::new(connection).await else {
+            return failure();
+        };
+        let Some(caller) = header.sender() else {
+            return failure();
+        };
+        // Subscribe first so a disconnect during owner validation or handle
+        // registration cannot strand an orphan dialog.
+        let Ok(mut lost) = bus
+            .receive_name_owner_changed_with_args(&[(0, FRONTEND), (1, caller.as_str())])
+            .await
+        else {
+            return failure();
+        };
+        let Some(owner) = portal_owner(&bus, &header).await else {
             return failure();
         };
         let server = connection.object_server();
@@ -88,19 +110,12 @@ impl Backend {
         }
         let (sender, cancel) = async_channel::bounded(1);
         let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        if !matches!(
-            server
-                .at(
-                    &handle,
-                    Handle {
-                        owner,
-                        closed: closed.clone(),
-                        cancel: sender
-                    }
-                )
-                .await,
-            Ok(None)
-        ) {
+        let request = Handle {
+            owner,
+            closed: closed.clone(),
+            cancel: sender,
+        };
+        if !matches!(server.at(&handle, request.clone()).await, Ok(None)) {
             return failure();
         }
         if let Ok(interface) = server.interface::<_, Handle>(&handle).await {
@@ -119,18 +134,27 @@ impl Backend {
             })
             .is_ok()
         {
-            match select(receiver, painted).await {
-                Either::Left((result, _)) => result,
-                Either::Right((ready, receiver)) => {
-                    if ready.is_ok()
-                        && let Ok(interface) = server.interface::<_, Handle>(&handle).await
-                    {
-                        let _ = Handle::ready(interface.signal_emitter()).await;
+            let response = Box::pin(async {
+                match select(receiver, painted).await {
+                    Either::Left((result, _)) => result,
+                    Either::Right((ready, receiver)) => {
+                        if ready.is_ok()
+                            && let Ok(interface) = server.interface::<_, Handle>(&handle).await
+                        {
+                            let _ = Handle::ready(interface.signal_emitter()).await;
+                        }
+                        receiver.await
                     }
-                    receiver.await
+                }
+                .unwrap_or_else(|_| failure())
+            });
+            match select(response, lost.next()).await {
+                Either::Left((result, _)) => result,
+                Either::Right((_, pending)) => {
+                    request.request_close();
+                    pending.await
                 }
             }
-            .unwrap_or_else(|_| failure())
         } else {
             failure()
         };

@@ -223,21 +223,80 @@ async fn open_by_typing_a_full_path_in_the_location_field(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+async fn location_cannot_accept_a_file_during_folder_creation(cx: &mut TestAppContext) {
+    use gpui_kit::Focusable as _;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("existing.txt");
+    fs::write(&path, "same").unwrap();
+    let (mut run, cx) = present(cx, dir.path(), Mode::Open, Dict::new());
+    cx.simulate_keystrokes("ctrl-shift-n ctrl-l");
+    cx.run_until_parked();
+    cx.update(|w, cx| {
+        run.picker.update(cx, |p, cx| {
+            assert!(p.creating && !p.address.focus_handle(cx).is_focused(w));
+            p.address.update(cx, |input, cx| {
+                input.set_value(path.display().to_string(), w, cx);
+                input.focus(w, cx);
+            });
+            p.submit_input(w, cx);
+            assert!(!p.validating);
+        })
+    });
+    cx.run_until_parked();
+    assert!(run.receiver.try_recv().unwrap().is_none());
+    assert_eq!(fs::read(path).unwrap(), b"same");
+    run.cancel.try_send(()).unwrap();
+    cx.run_until_parked();
+    assert_eq!(run.receiver.try_recv().unwrap().unwrap().0, 1);
+}
+
+#[gpui_kit::test]
 async fn closing_a_queued_create_waits_for_the_worker_and_skips_the_folder(
     cx: &mut TestAppContext,
 ) {
+    use gpui_kit::{Decorations, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, Tiling};
     let dir = tempfile::tempdir().unwrap();
+    cx.update(|cx| {
+        cx.set_global(crate::workspace::titlebar::SimulatedDecorations(
+            Decorations::Client {
+                tiling: Tiling::default(),
+            },
+        ))
+    });
     let (mut run, cx) = present(cx, dir.path(), Mode::Open, Dict::new());
     cx.simulate_keystrokes("ctrl-shift-n");
     cx.simulate_input("cancel-me");
+    cx.run_until_parked();
+    let position = cx
+        .debug_bounds("window-close")
+        .expect("client close button")
+        .center();
     cx.update(|window, cx| {
         run.picker.update(cx, |picker, cx| {
             assert!(picker.creating);
             picker.accept(false, window, cx);
             assert!(picker.validating);
-            picker.close((1, Default::default()), window);
-            assert!(run.receiver.try_recv().unwrap().is_none());
         });
+        let button = MouseButton::Left;
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                button,
+                position,
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                button,
+                position,
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+        assert!(run.receiver.try_recv().unwrap().is_none());
     });
     cx.run_until_parked();
     assert_eq!(run.receiver.try_recv().unwrap().unwrap().0, 1);
