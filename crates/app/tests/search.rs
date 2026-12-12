@@ -310,7 +310,7 @@ fn reveal_selects_the_exact_non_utf8_name_not_its_look_alike(cx: &mut TestAppCon
 
 #[gpui_kit::test]
 fn search_switches_scope_and_opens_index_management_from_empty_results(cx: &mut TestAppContext) {
-    let (_temp, root) = tree(&["one/needle.txt", "one/other.txt"]);
+    let (_temp, root) = tree(&["one/needle.txt", "one/other.txt", "two/needle.md"]);
     cx.update(|cx| file_explorer::search::install_index(&root.join("cache"), cx));
     let (workspace, cx) = open(cx, &root.join("one"));
     cx.simulate_keystrokes("ctrl-alt-f ctrl-alt-i");
@@ -321,10 +321,19 @@ fn search_switches_scope_and_opens_index_management_from_empty_results(cx: &mut 
     cx.simulate_input("needle");
     cx.run_until_parked();
     let expected = root.join("one/needle.txt");
+    file_explorer_fs::index::Index::new(&root.join("cache"))
+        .rebuild(&root.join("two"), Default::default(), |_| {})
+        .unwrap();
     for key in ["ctrl-shift-f", "ctrl-alt-f"] {
         cx.simulate_keystrokes(key);
         cx.run_until_parked();
-        assert_eq!(results(&workspace, cx), std::slice::from_ref(&expected));
+        let mut found = results(&workspace, cx);
+        found.sort();
+        if key == "ctrl-shift-f" {
+            assert_eq!(found, std::slice::from_ref(&expected));
+        } else {
+            assert_eq!(found, [expected.clone(), root.join("two/needle.md")]);
+        }
     }
     cx.simulate_keystrokes("ctrl-alt-f");
     cx.run_until_parked();
@@ -359,7 +368,12 @@ fn indexed_search_refreshes_explicitly_and_reveals_across_roots(cx: &mut TestApp
     assert_eq!(results(&workspace, cx), [root.join("one/needle.txt")]);
     cx.simulate_keystrokes("alt-r");
     cx.run_until_parked();
-    assert_eq!(results(&workspace, cx).len(), 2);
+    let mut found = results(&workspace, cx);
+    found.sort();
+    assert_eq!(
+        found,
+        [root.join("one/needle.txt"), root.join("two/needle.md")]
+    );
     cx.simulate_input(".txt");
     cx.run_until_parked();
     cx.simulate_keystrokes("enter");
@@ -392,7 +406,10 @@ fn the_index_manager_can_forget_a_damaged_snapshot(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-alt-i");
     cx.run_until_parked();
     assert!(cx.debug_bounds("choice-sheet").is_some());
-    cx.simulate_keystrokes("down down down enter");
+    let row = cx
+        .debug_bounds("choice-Forget unavailable index")
+        .expect("damaged index");
+    cx.simulate_click(row.center(), Modifiers::none());
     cx.run_until_parked();
     assert!(!file.exists());
     assert_eq!(

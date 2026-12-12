@@ -147,6 +147,11 @@ impl FileOpsQueue {
         self.transfers_started
     }
 
+    /// Diagnostics currently shown in the operation details.
+    pub fn issues(&self) -> &[String] {
+        &self.issues
+    }
+
     pub fn is_busy(&self) -> bool {
         self.active.is_some() || self.auxiliary.is_some() || !self.pending.is_empty()
     }

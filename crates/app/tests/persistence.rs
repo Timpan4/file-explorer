@@ -509,9 +509,13 @@ fn toggling_restore_cancels_the_pending_save_and_quit_flushes_the_new_layout(
     let saved = single_tab(&home);
     save_session(&locations, &saved).unwrap();
     let (_, window) = open(cx, &home, None);
-    let toggle = "ctrl-, down down down down down down down down down enter escape";
+    let toggle = |window: &mut VisualTestContext| {
+        press(window, "ctrl-,");
+        click(window, "choice-Restore windows on startup");
+        press(window, "escape");
+    };
     press(window, "ctrl-t");
-    press(window, toggle);
+    toggle(window);
     window
         .update(|_, cx| cx.background_executor().clone())
         .advance_clock(SESSION_SAVE_DELAY);
@@ -523,7 +527,7 @@ fn toggling_restore_cancels_the_pending_save_and_quit_flushes_the_new_layout(
     );
     assert_eq!(load_session(&locations).value, Some(saved));
     press(window, "ctrl-i");
-    press(window, toggle);
+    toggle(window);
     cx.quit();
     let restored = load_session(&locations).value.unwrap();
     assert_eq!(restored.panels[0].tabs.len(), 2);
@@ -575,6 +579,12 @@ fn restored_mount_never_reads_the_unmounted_directory(cx: &mut TestAppContext) {
     });
     save_session(&locations, &snapshot).unwrap();
     let (ws, window) = open(cx, dir.path(), None);
+    window.update(|_, cx| {
+        let pane = ws.read(cx).active_pane(cx);
+        let pane = pane.read(cx);
+        assert!(pane.entries().is_empty());
+        assert!(pane.warning().is_some_and(|w| w.contains("reconnect")));
+    });
     press(window, "f5");
     window.update(|_, cx| {
         let p = ws.read(cx).active_pane(cx);

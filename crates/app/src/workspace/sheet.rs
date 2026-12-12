@@ -235,7 +235,13 @@ impl Render for Sheet {
                             range
                                 .map(|position| {
                                     let i = this.visible[position];
+                                    let label = this.rows[i]
+                                        .split("    ")
+                                        .next()
+                                        .unwrap_or_default()
+                                        .to_owned();
                                     overlay::row(("choice", i), position == this.selected, cx)
+                                        .debug_selector(move || format!("choice-{label}"))
                                         .child(
                                             div().flex_1().truncate().child(this.rows[i].clone()),
                                         )
@@ -297,7 +303,7 @@ mod tests {
             ws.update(cx, |ws, cx| {
                 ws.sheet(
                     "No choices",
-                    Content::Searchable(vec![]),
+                    Content::Searchable(vec!["Open".into()]),
                     w,
                     cx,
                     |_, answer, _, _| {
@@ -307,6 +313,10 @@ mod tests {
             });
         });
         cx.run_until_parked();
+        assert!(cx.debug_bounds("choice-Open").is_some());
+        cx.simulate_input("zzzzzz");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("choice-Open").is_none());
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         cx.update(|_, cx| assert!(ws.read(cx).sheet_open()));

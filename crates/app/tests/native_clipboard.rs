@@ -680,6 +680,14 @@ async fn a_foreign_archive_member_is_reported_by_the_transfer_runner(cx: &mut Te
         .await;
     cx.run_until_parked();
     assert!(errors.borrow().is_empty());
+    queue.read_with(cx, |queue, _| {
+        assert!(
+            queue
+                .issues()
+                .iter()
+                .any(|e| e.contains("archive members are read-only") && e.contains("inside.txt"))
+        )
+    });
     assert!(cx.debug_bounds("file-ops-details").is_some());
     assert_eq!(fs::read_dir(&folders.destination).unwrap().count(), 0);
 }
@@ -700,6 +708,15 @@ async fn foreign_archive_member_does_not_block_regular_files(cx: &mut TestAppCon
     cx.simulate_keystrokes("ctrl-v");
     wait_for_row(&workspace, "regular.txt", cx).await;
     cx.update(|_, cx| {
+        assert!(
+            workspace
+                .read(cx)
+                .file_operations()
+                .read(cx)
+                .issues()
+                .iter()
+                .any(|e| e.contains("archive members are read-only") && e.contains("inside.txt"))
+        );
         assert_eq!(
             workspace
                 .read(cx)

@@ -537,8 +537,19 @@ async fn checksum_follows_one_entry_and_drops_on_navigation(cx: &mut TestAppCont
             Some("e4078bc2d702296df11a8d0e26ef334e7d25eab72a88f5c36036136c8cec0349")
         )
     });
-    cx.simulate_keystrokes("down");
+    cx.update(|window, cx| {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("still here".into()));
+        for key in ["ctrl-alt-h", "down"] {
+            window.dispatch_keystroke(gpui_kit::Keystroke::parse(key).unwrap(), cx);
+        }
+    });
     cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+            Some("still here")
+        )
+    });
     assert_eq!(
         shown_path(&workspace, cx),
         Some(dir.path().join("other.txt"))

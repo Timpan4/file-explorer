@@ -69,6 +69,17 @@ async fn file_operations_bar_takes_space_only_while_it_has_content(cx: &mut Test
 #[cfg(not(target_os = "windows"))]
 #[gpui_kit::test]
 async fn the_title_bar_close_control_waits_for_running_file_operations(cx: &mut TestAppContext) {
+    check_title_close(cx, true).await;
+}
+
+#[cfg(not(target_os = "windows"))]
+#[gpui_kit::test]
+async fn the_undocked_close_control_works_after_the_queue_drains(cx: &mut TestAppContext) {
+    check_title_close(cx, false).await;
+}
+
+#[cfg(not(target_os = "windows"))]
+async fn check_title_close(cx: &mut TestAppContext, show_inspector: bool) {
     cx.update(|cx| {
         crate::init(cx);
         cx.set_global(crate::pane::LiveRefresh(false));
@@ -112,6 +123,9 @@ async fn the_title_bar_close_control_waits_for_running_file_operations(cx: &mut 
 
     // The tab strip's controls, then the inspector dock's.
     for docked in [false, true] {
+        if docked && !show_inspector {
+            break;
+        }
         if docked {
             cx.dispatch_action(ShowInspector);
             cx.run_until_parked();
@@ -489,6 +503,7 @@ fn filtering_does_not_change_section_state_and_connecting_opens_the_cancel_sheet
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     ws.read_with(cx, |ws, _| assert!(ws.sheet_open()));
+    assert!(cx.debug_bounds("choice-Cancel operation").is_some());
 }
 
 #[gpui_kit::test]
@@ -579,8 +594,7 @@ fn late_bookmark_results_respect_tab_switches_and_sidebar_focus(cx: &mut TestApp
         ws.update(cx, |ws, cx| {
             assert_eq!(ws.active_pane(cx).read(cx).dir(), target);
             assert!(ws.sidebar_filter.read(cx).focus_handle(cx).is_focused(w));
-            let stale = HashSet::from([target.as_os_str().to_owned()]);
-            ws.merge_bookmark_status(stale);
+            ws.apply_bookmark_probe(target.as_os_str().to_owned(), false);
             assert!(!ws.unavailable_bookmarks.contains(target.as_os_str()));
         })
     });

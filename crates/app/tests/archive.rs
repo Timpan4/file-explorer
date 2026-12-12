@@ -177,8 +177,12 @@ fn an_open_member_survives_tab_close_and_a_second_request_does_not_replace_the_f
     cx: &mut TestAppContext,
 ) {
     let dir = tempfile::tempdir().unwrap();
-    Format::Zip.write(dir.path());
-    let archive = dir.path().join(Format::Zip.name());
+    let first = dir.path().join("license.txt");
+    let other = dir.path().join("different.txt");
+    std::fs::write(&first, b"Test fixture.\n").unwrap();
+    std::fs::write(&other, b"Second request").unwrap();
+    let archive =
+        file_explorer_fs::archive::compress(&[first, other], &Default::default()).unwrap();
     let (workspace, cx, recorder) = open(cx, &archive);
     keys(cx, "ctrl-t");
     let pane = cx.update(|_, cx| workspace.read(cx).active_pane(cx));
@@ -189,8 +193,13 @@ fn an_open_member_survives_tab_close_and_a_second_request_does_not_replace_the_f
                 .iter()
                 .position(|&id| pane.entries()[id as usize].name == "license.txt")
                 .unwrap();
+            let second = pane
+                .rows()
+                .iter()
+                .position(|&id| pane.entries()[id as usize].name == "different.txt")
+                .unwrap();
             pane.open_row(row, cx);
-            pane.open_row(row, cx);
+            pane.open_row(second, cx);
         })
     });
     cx.run_until_parked();

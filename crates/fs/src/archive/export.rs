@@ -101,6 +101,16 @@ pub fn extract_tracked(path: &Path, cancel: &CancelFlag) -> Result<Published, Fs
     let (key, format) = resolve(path)
         .filter(|(k, _)| k.path == path)
         .ok_or(FsError::InvalidName("select a ZIP or TAR archive"))?;
+    extract_tree(path, cancel, |staged| {
+        unpack(&key, format, staged, None, cancel)
+    })
+}
+
+fn extract_tree(
+    path: &Path,
+    cancel: &CancelFlag,
+    fill: impl FnOnce(&Path) -> Result<(), FsError>,
+) -> Result<Published, FsError> {
     let folder = path
         .parent()
         .ok_or(FsError::InvalidName("missing parent"))?;
@@ -110,7 +120,7 @@ pub fn extract_tracked(path: &Path, cancel: &CancelFlag) -> Result<Published, Fs
         .tempdir_in(fd_path(&parent))?;
     let staged = temp.path().join("tree");
     fs::create_dir(&staged)?;
-    unpack(&key, format, &staged, None, cancel)?;
+    fill(&staged)?;
     let mut name = path.file_stem().unwrap_or_default();
     if let Some(stem) = Path::new(name).file_stem()
         && Path::new(name)
@@ -342,6 +352,25 @@ pub fn compress_tracked(sources: &[PathBuf], cancel: &CancelFlag) -> Result<Publ
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cancellation_after_unpacking_removes_only_staged_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("entry");
+        fs::write(&source, b"contents").unwrap();
+        let cancel = CancelFlag::default();
+        let zip = compress(&[source], &cancel).unwrap();
+        let (key, format) = resolve(&zip).unwrap();
+        let result = extract_tree(&zip, &cancel, |staged| {
+            unpack(&key, format, staged, None, &cancel)?;
+            assert_eq!(fs::read(staged.join("entry")).unwrap(), b"contents");
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+            Ok(())
+        });
+        assert!(matches!(result, Err(FsError::Cancelled)));
+        assert_eq!(dir.path().read_dir().unwrap().count(), 2);
+        assert!(zip.is_file());
+    }
+
     #[test]
     fn writer_enforces_reader_limits_before_copying_content() {
         let dir = tempfile::tempdir().unwrap();

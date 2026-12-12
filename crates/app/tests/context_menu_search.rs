@@ -225,6 +225,8 @@ fn enter_does_not_launch_a_submenu_before_it_has_an_anchor(cx: &mut TestAppConte
         }
     });
     cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.run_until_parked();
     let before_anchor = recorder.take();
     assert!(before_anchor.is_empty(), "{before_anchor:?}");
     assert!(cx.debug_bounds("context-menu-submenu").is_some());

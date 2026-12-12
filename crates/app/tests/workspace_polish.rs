@@ -58,12 +58,19 @@ fn blank_space_clears_and_drags_in_both_views(cx: &mut TestAppContext) {
         cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
         cx.simulate_mouse_move(b.center(), MouseButton::Left, Modifiers::none());
         cx.run_until_parked();
-        assert_eq!(selection(&ws, cx), 2, "grid={grid}");
+        assert_eq!(
+            cx.update(|_, cx| ws.read(cx).active_pane(cx).read(cx).selected_paths()),
+            [temp.path().join("b"), temp.path().join("c")],
+            "grid={grid}"
+        );
         assert!(cx.debug_bounds("selection-rectangle").is_some());
         cx.simulate_mouse_move(c.center(), MouseButton::Left, Modifiers::none());
         cx.simulate_mouse_up(c.center(), MouseButton::Left, Modifiers::none());
         cx.run_until_parked();
-        assert_eq!(selection(&ws, cx), 1);
+        assert_eq!(
+            cx.update(|_, cx| ws.read(cx).active_pane(cx).read(cx).selected_paths()),
+            [temp.path().join("c")]
+        );
         assert!(cx.debug_bounds("selection-rectangle").is_none());
     }
 }
@@ -176,6 +183,7 @@ fn dragging_a_tab_across_panels_moves_its_pane(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-t ctrl-shift-l");
     cx.run_until_parked();
     let before = cx.update(|_, cx| ws.read(cx).active_pane(cx));
+    let origin = cx.update(|_, cx| ws.read(cx).active_panel().clone());
     cx.simulate_keystrokes("ctrl-alt-right");
     cx.run_until_parked();
     let second = cx.debug_bounds("window-panel-1").unwrap();
@@ -193,6 +201,8 @@ fn dragging_a_tab_across_panels_moves_its_pane(cx: &mut TestAppContext) {
     cx.update(|_, cx| {
         let state = ws.read(cx);
         assert_eq!(state.active_panel().read(cx).tab_count(), 2);
+        assert_eq!(origin.read(cx).tab_count(), 1);
+        assert_ne!(origin.read(cx).active_pane(), &before);
         assert_eq!(state.active_pane(cx), before);
         assert!(before.read(cx).is_locked());
     });
@@ -245,6 +255,7 @@ fn changing_views_cancels_the_old_selection_rectangle(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("selection-rectangle").is_some());
     cx.simulate_keystrokes("ctrl-2");
     cx.run_until_parked();
+    assert!(cx.debug_bounds("selection-rectangle").is_none());
     let tile = cx.debug_bounds("grid-tile-a").unwrap().center();
     cx.simulate_mouse_move(tile, MouseButton::Left, Modifiers::none());
     cx.run_until_parked();
