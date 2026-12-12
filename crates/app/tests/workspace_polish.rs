@@ -200,3 +200,28 @@ fn dragging_a_tab_across_panels_moves_its_pane(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update(|_, cx| assert_eq!(ws.read(cx).active_panel().read(cx).active_tab_index(), 1));
 }
+
+#[gpui_kit::test]
+fn custom_focus_list_shortcut_works_from_an_input(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (ws, cx) = open(cx, dir.path());
+    cx.simulate_keystrokes("ctrl-, enter");
+    cx.simulate_input("Focus file list");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_input("ctrl-j");
+    cx.simulate_keystrokes("enter ctrl-f");
+    cx.run_until_parked();
+    let focused = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            ws.read(cx)
+                .active_pane(cx)
+                .read(cx)
+                .focus
+                .is_focused(window)
+        })
+    };
+    assert!(!focused(cx));
+    cx.simulate_keystrokes("ctrl-j");
+    cx.run_until_parked();
+    assert!(focused(cx));
+}

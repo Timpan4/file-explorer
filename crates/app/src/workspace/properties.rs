@@ -27,6 +27,8 @@ impl Workspace {
             this.update_in(cx, |this, window, cx| {
                 if this.overlay.is_some()
                     || this.active_pane(cx) != pane
+                    || pane.read(cx).selection().len() > 1
+                    || pane.read(cx).active_archive_entry().is_some()
                     || pane.read(cx).active_target_path().as_ref() != Some(&path)
                 {
                     return;

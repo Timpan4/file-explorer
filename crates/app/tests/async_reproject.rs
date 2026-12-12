@@ -257,3 +257,26 @@ fn cold_load_publishes_one_provisional_batch_and_refresh_does_not(cx: &mut TestA
     cx.run_until_parked();
     assert_eq!(*seen.borrow(), [(true, 256)]);
 }
+
+#[gpui_kit::test]
+fn refresh_during_an_unfinished_reveal_preserves_later_selection(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join(".hidden");
+    let other = dir.path().join("file");
+    std::fs::write(&target, b"").unwrap();
+    std::fs::write(&other, b"").unwrap();
+    let pane = open(cx, dir.path());
+    pane.update(cx, |p, cx| {
+        p.reveal_path(target, cx);
+        assert!(p.projection_pending());
+        p.refresh(cx);
+        p.click_row(0, false, false, cx);
+        assert_eq!(p.selected_paths(), std::slice::from_ref(&other));
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let p = pane.read(cx);
+        assert_eq!(visible_names(p), [".hidden", "file"]);
+        assert_eq!(p.selected_paths(), [other]);
+    });
+}

@@ -476,6 +476,27 @@ async fn checksum_follows_one_entry_and_drops_on_navigation(cx: &mut TestAppCont
             Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         );
     });
+    cx.update(|_, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("kept".into())));
+    fs::write(dir.path().join("notes.txt"), "changed contents").unwrap();
+    cx.simulate_keystrokes("ctrl-alt-h");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("kept")
+        );
+        assert!(
+            workspace
+                .read(cx)
+                .inspector()
+                .unwrap()
+                .read(cx)
+                .checksum()
+                .is_none()
+        );
+    });
     cx.simulate_keystrokes("down");
     cx.run_until_parked();
     cx.update(|_, cx| {

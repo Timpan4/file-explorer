@@ -37,13 +37,13 @@ pub fn remember(view: FolderView, cx: &mut App) {
 }
 
 pub fn change(cx: &mut App, edit: impl FnOnce(&mut Preferences)) {
-    let Some(mut settings) = cx.try_global::<Settings>().map(|s| s.value.clone()) else {
+    if !cx.has_global::<Settings>() {
         return;
-    };
-    edit(&mut settings);
+    }
     let global = cx.global_mut::<Settings>();
-    let rebind = global.value.shortcuts != settings.shortcuts;
-    global.value = settings;
+    let shortcuts = global.value.shortcuts.clone();
+    edit(&mut global.value);
+    let rebind = global.value.shortcuts != shortcuts;
     if let Some(writer) = global.writer.clone() {
         let value = global.value.clone();
         writer.update(cx, |p, cx| p.write_preferences(value, cx));

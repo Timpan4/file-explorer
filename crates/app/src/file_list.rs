@@ -516,6 +516,9 @@ fn file_glyph(name: &str, cx: &App) -> (AssetIcon, Hsla) {
 pub(crate) fn git_marker(pane: &Entity<Pane>, entry: &Entry, cx: &App) -> Option<Div> {
     use file_explorer_fs::git::Change;
     let theme = cx.theme();
+    if !crate::preferences::current(cx).is_some_and(|p| p.git) {
+        return None;
+    }
     let (mark, color) = match pane.read(cx).git_change(&entry.raw_name)? {
         Change::Untracked => ("?", theme.muted_foreground),
         Change::Added => ("A", theme.success),

@@ -71,7 +71,7 @@ For rollback, finish any transfers and close Explorer. Run the same installer wi
 
 ## Daily use
 
-A new folder may show a first group of rows while loading. The order can change once all names arrive. F5 retries a failed refresh. Stale rows remain visible but read-only. Reconnect the original drive to refresh a disconnected tab. When the drive has a UUID, another device at that path will not reopen the saved tab.
+A new folder may show a first group of rows while loading. The order can change once all names arrive. F5 retries a failed refresh. Stale rows remain visible but read-only. Reconnect the original drive to refresh a disconnected tab. When the drive has a UUID, another device at that path will not reopen the saved tab. If the original drive had no UUID, verify the mounted device before pressing F5 to open it.
 
 - **Settings** opens with Ctrl+comma. Choose Keyboard shortcuts and type a command name or key to filter the list. Choose a command, enter a GPUI keystroke such as `ctrl-j`, then press Enter. Submit an empty value to restore its default. The palette reflects active bindings. Toggle session restore, folder views, Git decoration, media decoding and disk thumbnails here. Disabling restore suspends both reading and saving sessions while preserving the previous file.
 - **Panels** split to the right with Ctrl+Alt+Right and below with Ctrl+Alt+Down. Drag a divider or resize with Ctrl+Alt+= and Ctrl+Alt+Minus. Double-click a divider to reset it. Ctrl+Backslash collapses a split layout to its active panel. Save the layout first with Ctrl+Alt+L to keep it available.

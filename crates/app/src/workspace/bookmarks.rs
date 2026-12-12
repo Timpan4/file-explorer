@@ -62,9 +62,14 @@ impl Workspace {
             Ok(persistence::unavailable_bookmarks(&bookmarks))
         }));
         self.bookmark_probe = Some(cx.spawn(async move |this, cx| {
-            let Ok(unavailable) = task.await else { return };
+            let result = task.await;
             this.update(cx, |this, cx| {
-                this.unavailable_bookmarks = unavailable;
+                match result {
+                    Ok(unavailable) => this.unavailable_bookmarks = unavailable,
+                    Err(error) => {
+                        this.bookmark_error = Some(format!("Cannot check bookmarks. {error}"))
+                    }
+                }
                 cx.notify();
             })
             .ok();
@@ -79,34 +84,47 @@ impl Workspace {
             let path = path.clone();
             move || Ok(persistence::bookmark_available(&path))
         }));
-        self.bookmark_navigation = Some(cx.spawn_in(window, async move |this, cx| {
-            let available = task.await.unwrap_or(false);
-            this.update_in(cx, |this, window, cx| {
-                let active = this.active_pane(cx);
-                if active != pane
-                    || active.read(cx).dir() != dir
-                    || !this
-                        .bookmarks
-                        .iter()
-                        .any(|bookmark| bookmark.path.as_os_str() == path.as_os_str())
-                {
-                    return;
-                }
-                if available {
-                    this.unavailable_bookmarks.remove(path.as_os_str());
-                    this.active_panel()
-                        .update(cx, |panel, cx| panel.navigate(path, window, cx));
-                } else {
-                    this.unavailable_bookmarks
-                        .insert(path.as_os_str().to_os_string());
-                    this.bookmark_error = Some(format!(
-                        "Could not open bookmark {}: folder unavailable",
-                        path.display()
-                    ));
-                    cx.notify();
-                }
-            })
-            .ok();
-        }));
+        self.bookmark_error = None;
+        self.bookmark_navigation = Some((
+            pane.entity_id(),
+            cx.spawn_in(window, async move |this, cx| {
+                let result = task.await;
+                this.update_in(cx, |this, window, cx| {
+                    let active = this.active_pane(cx);
+                    if active != pane
+                        || active.read(cx).dir() != dir
+                        || !this
+                            .bookmarks
+                            .iter()
+                            .any(|bookmark| bookmark.path.as_os_str() == path.as_os_str())
+                    {
+                        return;
+                    }
+                    let available = match result {
+                        Ok(value) => value,
+                        Err(error) => {
+                            this.bookmark_error =
+                                Some(format!("Cannot check bookmark {}. {error}", path.display()));
+                            cx.notify();
+                            return;
+                        }
+                    };
+                    if available {
+                        this.unavailable_bookmarks.remove(path.as_os_str());
+                        this.active_panel()
+                            .update(cx, |panel, cx| panel.navigate(path, window, cx));
+                    } else {
+                        this.unavailable_bookmarks
+                            .insert(path.as_os_str().to_os_string());
+                        this.bookmark_error = Some(format!(
+                            "Could not open bookmark {}: folder unavailable",
+                            path.display()
+                        ));
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }),
+        ));
     }
 }

@@ -96,7 +96,7 @@ pub struct Workspace {
     bookmarks: Vec<Bookmark>,
     unavailable_bookmarks: HashSet<OsString>,
     bookmark_probe: Option<Task<()>>,
-    bookmark_navigation: Option<Task<()>>,
+    bookmark_navigation: Option<(gpui_kit::EntityId, Task<()>)>,
     bookmark_error: Option<String>,
     startup_warnings: Vec<String>,
     persistence: Option<Entity<Persistence>>,
@@ -467,10 +467,16 @@ impl Workspace {
                     PanelEvent::Closed => this.close_panel(panel, window, cx),
                     PanelEvent::CloseWindow => this.close_window(window, cx),
                     PanelEvent::Scrolled => this.remember_session(cx),
-                    PanelEvent::Visited(dir) => {
+                    PanelEvent::Visited(origin, dir) => {
                         this.recent.visit(dir);
-                        this.bookmark_navigation = None;
-                        this.bookmark_error = None;
+                        if this
+                            .bookmark_navigation
+                            .as_ref()
+                            .is_some_and(|(id, _)| id == origin)
+                        {
+                            this.bookmark_navigation = None;
+                            this.bookmark_error = None;
+                        }
                         this.remember_session(cx);
                         cx.notify();
                     }

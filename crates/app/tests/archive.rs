@@ -413,7 +413,23 @@ async fn zip_and_extract_from_the_list(cx: &mut TestAppContext) {
     cx.condition(&queue, |q, _| !q.is_busy()).await;
     cx.run_until_parked();
     assert!(temp.path().join("note.txt.zip").is_file());
-    keys(cx, "end ctrl-alt-e");
+    let pane = cx.update(|_, cx| workspace.read(cx).active_pane(cx));
+    cx.condition(&pane, |p, _| {
+        p.rows()
+            .iter()
+            .any(|&row| p.entries()[row as usize].name == "note.txt.zip")
+    })
+    .await;
+    cx.run_until_parked();
+    let zip = cx
+        .debug_bounds("file-row-note.txt.zip")
+        .expect("the new ZIP row");
+    cx.simulate_click(zip.center(), gpui_kit::Modifiers::none());
+    assert_eq!(
+        cx.update(|_, cx| pane.read(cx).selected_paths()),
+        [temp.path().join("note.txt.zip")]
+    );
+    keys(cx, "ctrl-alt-e");
     cx.condition(&queue, |q, _| !q.is_busy()).await;
     cx.run_until_parked();
     assert_eq!(

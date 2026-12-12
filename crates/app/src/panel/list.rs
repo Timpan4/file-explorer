@@ -92,6 +92,20 @@ impl GridState {
                     || (!last.ready && now.ready)
             });
             match now.cursor {
+                _ if elsewhere
+                    && now.ready
+                    && last.as_ref().is_some_and(|prev| {
+                        prev.pane != now.pane
+                            || (prev.cols != now.cols
+                                && prev.dir == now.dir
+                                && prev.cursor == now.cursor)
+                    }) =>
+                {
+                    self.scroll.scroll_to_item_strict(
+                        state.first_visible() / layout.cols,
+                        ScrollStrategy::Top,
+                    )
+                }
                 Some(position) => self
                     .scroll
                     .scroll_to_item(position / layout.cols, ScrollStrategy::Nearest),

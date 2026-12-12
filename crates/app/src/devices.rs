@@ -115,38 +115,47 @@ fn monitor(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
-    let mut input = child
-        .stdin
-        .take()
-        .ok_or_else(|| io::Error::other("missing input pipe"))?;
-    let output = child
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::other("missing output pipe"))?;
     let stop = commands.clone();
-    let writer = thread::Builder::new()
-        .name("file-device-commands".into())
-        .spawn(move || {
-            while let Ok(command) = commands.recv_blocking() {
-                if serde_json::to_writer(&mut input, &command).is_err()
-                    || input.write_all(b"\n").is_err()
-                {
-                    break;
-                }
-            }
-        })?;
-    let result = io::BufReader::new(output)
-        .lines()
-        .try_for_each(|line| -> io::Result<()> {
-            let event = serde_json::from_str(&line?).map_err(io::Error::other)?;
-            events
-                .send_blocking(event)
-                .map_err(|_| io::Error::other("window closed"))
-        });
+    let mut writer = None;
+    let result = (|| -> io::Result<()> {
+        let mut input = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("missing input pipe"))?;
+        let output = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("missing output pipe"))?;
+        writer = Some(
+            thread::Builder::new()
+                .name("file-device-commands".into())
+                .spawn(move || {
+                    while let Ok(command) = commands.recv_blocking() {
+                        if serde_json::to_writer(&mut input, &command).is_err()
+                            || input.write_all(b"\n").is_err()
+                        {
+                            break;
+                        }
+                    }
+                })?,
+        );
+        io::BufReader::new(output)
+            .lines()
+            .try_for_each(|line| -> io::Result<()> {
+                let event = serde_json::from_str(&line?).map_err(io::Error::other)?;
+                events
+                    .send_blocking(event)
+                    .map_err(|_| io::Error::other("window closed"))
+            })
+    })();
     stop.close();
-    let _ = writer.join();
-    let _ = child.wait();
-    result
+    // The writer can be blocked in a pipe write, even after its channel closes.
+    let _ = child.kill();
+    let waited = child.wait();
+    if let Some(writer) = writer {
+        let _ = writer.join();
+    }
+    result.and(waited.map(|_| ()))
 }
 
 #[cfg(test)]

@@ -33,7 +33,9 @@ fn collect_entries(
             return Err(FsError::Cancelled);
         }
         let item = item?;
-        let kind = kind_of(item.file_type()?, &item);
+        let kind = item
+            .file_type()
+            .map_or(EntryKind::Other, |ty| kind_of(ty, &item));
         entries.push(Entry::from_raw(item.file_name(), kind));
         if entries.len() == 256
             && let Some(show) = preview.take()

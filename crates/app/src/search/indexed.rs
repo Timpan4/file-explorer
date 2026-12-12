@@ -11,6 +11,7 @@ pub fn install_index(cache: &Path, cx: &mut App) {
         job: None,
         status: String::new(),
         revision: 0,
+        failed: false,
     });
     cx.set_global(Installed(manager));
 }
@@ -30,6 +31,7 @@ pub(crate) struct IndexManager {
     pub index: Index,
     job: Option<Job>,
     pub status: String,
+    failed: bool,
     revision: u64,
 }
 
@@ -48,13 +50,14 @@ impl IndexManager {
         }
     }
 
-    pub fn update_root(&mut self, root: PathBuf, forget: bool, cx: &mut Context<Self>) {
+    pub fn update_root(&mut self, root: PathBuf, forget: bool, cx: &mut Context<Self>) -> bool {
         if self.running() {
-            return;
+            return false;
         }
         let index = self.index.clone();
         let cancel = Arc::<CancelFlag>::default();
         let stop = cancel.clone();
+        self.failed = false;
         self.status = if forget {
             "Removing index…"
         } else {
@@ -92,6 +95,7 @@ impl IndexManager {
             }
             let result = worker.await;
             this.update(cx, |this, cx| {
+                this.failed = result.is_err() && !cancelled.load(Ordering::Relaxed);
                 this.status = match result {
                     Ok(Some(summary)) => {
                         format!("{} indexed · {} skipped", summary.count, summary.skipped)
@@ -111,6 +115,7 @@ impl IndexManager {
             _task: task,
         });
         cx.notify();
+        true
     }
 }
 
@@ -201,7 +206,7 @@ impl Search {
                     }) => {
                         let count = roots.iter().map(|s| s.count).sum::<usize>();
                         session.empty = roots.is_empty();
-                        session.status = if manager.running() {
+                        session.status = if manager.running() || manager.failed {
                             manager.status.clone()
                         } else if failed > 0 {
                             if failed == 1 {

@@ -8,6 +8,7 @@ use gpui_kit::{prelude::FluentBuilder as _, *};
 pub(super) struct Marquee {
     pane: EntityId,
     scope: (u64, u64),
+    layout: Option<crate::file_grid::GridLayout>,
     base: Selection,
     toggle: bool,
     start: Point<Pixels>,
@@ -78,6 +79,7 @@ impl Panel {
         self.marquee = Some(Marquee {
             pane: pane.entity_id(),
             scope: state.selection_scope(),
+            layout: self.grid.layout(),
             base: base.clone(),
             toggle: event.modifiers.control,
             start,
@@ -99,6 +101,7 @@ impl Panel {
         if event.pressed_button != Some(MouseButton::Left)
             || drag.pane != pane.entity_id()
             || drag.scope != state.selection_scope()
+            || drag.layout != self.grid.layout()
         {
             self.release(cx);
             return;
@@ -123,7 +126,11 @@ impl Panel {
 
     fn selection_rect(&self, cx: &App) -> Option<Bounds<Pixels>> {
         let drag = self.marquee.as_ref()?;
-        if drag.pane != self.active_pane().entity_id() || drag.start == drag.end {
+        if drag.pane != self.active_pane().entity_id()
+            || drag.start == drag.end
+            || drag.layout != self.grid.layout()
+            || drag.scope != self.active_pane().read(cx).selection_scope()
+        {
             return None;
         }
         let offset = self.scrolling_area(cx).offset() + point(px(1.), px(1.));

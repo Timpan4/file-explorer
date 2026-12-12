@@ -217,7 +217,7 @@ pub(super) fn decode_session(
                 }
                 Some(MountHint {
                     root,
-                    uuid: mount.uuid,
+                    uuid: mount.uuid.filter(|id| !id.trim().is_empty()),
                 })
             } else {
                 None

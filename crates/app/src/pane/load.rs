@@ -13,11 +13,6 @@ impl Pane {
     /// Reads the current folder in two passes: names first so rows paint
     /// immediately, then sizes and dates.
     pub(super) fn load(&mut self, cx: &mut Context<Self>) {
-        if let Some((name, revision)) = self.pending_reveal.take()
-            && self.selection_revision == revision
-        {
-            self.select_after_load = Some(name);
-        }
         self.cancel_reprojection();
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -256,13 +251,13 @@ impl Pane {
         }
         self.listing = listing;
         self.load_git(cx);
-        let selected_by_name = if self.reveal_after_load.is_empty() {
+        let selected_by_name = if let Some((names, revision)) = self.reveal_after_load.take() {
+            revision == self.selection_revision
+                && self.selection.select_names(&self.listing.entries, &names)
+        } else {
             self.select_after_load
                 .take()
                 .is_some_and(|name| self.selection.select_name(&self.listing.entries, &name))
-        } else {
-            let names = std::mem::take(&mut self.reveal_after_load);
-            self.selection.select_names(&self.listing.entries, &names)
         };
         if let Some(rename) = &self.rename
             && !rename.committing
@@ -303,8 +298,8 @@ impl Pane {
         let dir = self.listing.dir.clone();
         let generation = self.generation;
         let cancel = self.cancel.clone();
-        let work = cx.background_spawn(super::read_location(self.isolate_reads(cx), move || {
-            Ok(file_explorer_fs::git::changes(&dir, &cancel))
+        let work = cx.background_spawn(super::mount::read_git(self.isolate_reads(cx), move || {
+            file_explorer_fs::git::changes(&dir, &cancel)
         }));
         self._git = Some(cx.spawn(async move |this, cx| {
             let Ok(changes) = work.await else { return };
@@ -428,13 +423,13 @@ impl Pane {
                 None,
             ),
         };
-        let keep = self.listing.resolved && self.listing.dir == self.dir();
+        let keep = self.listing.resolved && !self.provisional && self.listing.dir == self.dir();
         if !keep {
             self.listing = Listing {
                 dir: self.dir().to_owned(),
                 entries: Arc::default(),
                 archive,
-                resolved: true,
+                resolved: false,
             };
             self.rows.clear();
             self.counts = Counts::default();
@@ -455,4 +450,38 @@ pub(super) struct Watch {
     dir: PathBuf,
     /// Owns the `DirWatcher` once registered; dropping it stops watching.
     _task: Task<()>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui_kit::test]
+    fn iteration_failure_discards_the_incomplete_preview(cx: &mut gpui_kit::TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("complete"), b"").unwrap();
+        let pane = cx.update(|cx| {
+            cx.set_global(LiveRefresh(false));
+            cx.new(|cx| Pane::new_deferred(root.path().into(), cx))
+        });
+        pane.update(cx, |pane, cx| {
+            pane.in_flight = true;
+            let entries: Arc<[Entry]> =
+                vec![Entry::new("partial", file_explorer_core::EntryKind::File); 256].into();
+            let projected = Projection::new(pane.view.clone(), &entries);
+            pane.apply_preview(0, entries, projected, cx);
+            assert!(pane.is_provisional());
+            assert_eq!(pane.rows().len(), 256);
+            pane.fail_load(0, &std::io::Error::other("enumeration failed").into(), cx);
+            assert!(!pane.listing.resolved);
+            assert!(pane.rows().is_empty());
+            assert!(pane.warning().unwrap().contains("enumeration failed"));
+            pane.refresh(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(pane.read(cx).has_complete_listing());
+            assert_eq!(pane.read(cx).entries()[0].raw_name, "complete");
+        });
+    }
 }

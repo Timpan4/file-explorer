@@ -14,7 +14,8 @@ impl Pane {
             .iter()
             .any(|name| name.as_encoded_bytes().starts_with(b"."));
         self.select_after_load = None;
-        self.reveal_after_load = names;
+        self.pending_reveal = None;
+        self.reveal_after_load = Some((names, self.selection_revision));
         self.load(cx);
         self.changed(cx);
     }
@@ -35,11 +36,12 @@ impl Pane {
             self.navigate(parent.to_path_buf(), cx);
             // The folder's stored preferences may have hidden the target.
             self.view.show_hidden |= hidden;
-            self.select_after_load = Some(name);
+            self.pending_reveal = Some((name, self.selection_revision));
             return;
         }
 
         self.leave_rename(cx);
+        self.reveal_after_load = None;
         let already_visible = self.view.filter.is_empty()
             && (!hidden || self.view.show_hidden)
             && !self.is_showing_previous_folder()

@@ -87,8 +87,18 @@ impl Workspace {
                         if let Answer::Row(i) = answer
                             && let Some((root, forget)) = actions.get(*i)
                         {
-                            manager.update(cx, |m, cx| m.update_root(root.clone(), *forget, cx));
-                            this.toggle_search_mode(Some(manager), window, cx);
+                            if manager.update(cx, |m, cx| m.update_root(root.clone(), *forget, cx))
+                            {
+                                this.toggle_search_mode(Some(manager), window, cx);
+                            } else {
+                                this.active_panel().update(cx, |panel, cx| {
+                                    panel.show_action_error(
+                                        "Another index update is running. Wait for it to finish."
+                                            .into(),
+                                        cx,
+                                    )
+                                });
+                            }
                         }
                     },
                 );

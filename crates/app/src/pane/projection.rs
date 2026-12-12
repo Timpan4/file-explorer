@@ -116,9 +116,12 @@ impl Pane {
         {
             if let Some(index) = selected {
                 self.update_selection(|pane| pane.selection.select_only(index));
+                self.scroll_to_cursor();
+                self.changed(cx);
+                return;
             } else {
                 // A download can finish between the listing and the reveal.
-                self.select_after_load = Some(name);
+                self.pending_reveal = Some((name, revision));
                 self.load(cx);
                 return;
             }

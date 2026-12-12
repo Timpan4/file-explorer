@@ -42,7 +42,7 @@ impl Pane {
         // window resize may lay the very same entries out in fewer columns.
         if state.first_visible >= first
             && (state.first_visible < first.saturating_add(columns)
-                || range.end == state.rows.len().div_ceil(columns))
+                || -scroll.base_handle.offset().y >= scroll.base_handle.max_offset().y)
         {
             return;
         }

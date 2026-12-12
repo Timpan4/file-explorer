@@ -73,13 +73,14 @@ impl Pane {
         let task = cx.spawn(async move |this, cx| {
             let mut worker = cx
                 .background_spawn(async move {
-                    let _ = super::read_location(isolate, move || {
+                    super::read_location(isolate, move || {
                         walk_folders(&dir, &entries, &worker_cancel, sender, dir_size);
                         Ok(())
                     })
-                    .await;
+                    .await
                 })
                 .fuse();
+            let mut failure = None;
             while let Some(first) = receiver.next().await {
                 let mut batch = vec![first];
                 while let Ok(more) = receiver.try_recv() {
@@ -97,14 +98,20 @@ impl Pane {
                 // time to accumulate. When the walk ends, flush without the delay.
                 if !worker.is_terminated() {
                     let timer = cx.background_executor().timer(BATCH_INTERVAL);
-                    let _ = future::select(&mut worker, timer).await;
+                    if let future::Either::Left((result, _)) =
+                        future::select(&mut worker, timer).await
+                    {
+                        failure = result.err();
+                    }
                 }
             }
             if !worker.is_terminated() {
-                worker.await;
+                failure = worker.await.err();
             }
-            this.update(cx, |pane, cx| pane.finish_folder_sizes(generation, cx))
-                .ok();
+            this.update(cx, |pane, cx| {
+                pane.finish_folder_sizes(generation, failure, cx)
+            })
+            .ok();
         });
         self.size_pass = Some(SizePass {
             cancel,
@@ -135,7 +142,12 @@ impl Pane {
         cx.notify();
     }
 
-    fn finish_folder_sizes(&mut self, generation: u64, cx: &mut Context<Self>) {
+    fn finish_folder_sizes(
+        &mut self,
+        generation: u64,
+        failure: Option<FsError>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(pass) = self.size_pass.take() else {
             return;
         };
@@ -143,6 +155,20 @@ impl Pane {
         // not stack walks. Once it exits, restart on the latest finished load.
         if generation != self.generation || pass.cancel.load(Ordering::Relaxed) {
             self.start_folder_sizes(cx);
+        } else if let Some(error) = failure {
+            for entry in Arc::make_mut(&mut self.listing.entries) {
+                if entry.kind == EntryKind::Directory && entry.dir_size.is_none() {
+                    entry.dir_size = Some(DirSize {
+                        bytes: 0,
+                        partial: true,
+                    });
+                }
+            }
+            self.details_warning = Some(format!(
+                "Cannot calculate folder sizes for {}. {error}",
+                self.dir().display()
+            ));
+            self.changed(cx);
         } else if self.sort().field == SortField::Size {
             self.request_reprojection(false, cx);
             self.changed(cx);

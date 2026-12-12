@@ -44,7 +44,7 @@ pub(crate) enum PanelEvent {
     /// The title bar's close control was pressed.
     CloseWindow,
     /// One of the panel's tabs arrived at a folder.
-    Visited(PathBuf),
+    Visited(gpui_kit::EntityId, PathBuf),
     Scrolled,
     FileOperation(FileCommand),
     DropTransfer(TransferRequest),
@@ -251,6 +251,7 @@ impl Panel {
             }
             ViewMode::Grid(_) => self.grid.reset(),
         }
+        self.marquee = None;
         self.view_mode = mode;
         cx.notify();
     }
@@ -353,9 +354,12 @@ impl Panel {
     ) {
         match event {
             PaneEvent::Navigated => {
-                self.error = None;
-                cx.emit(PanelEvent::Visited(pane.read(cx).dir().to_path_buf()));
+                cx.emit(PanelEvent::Visited(
+                    pane.entity_id(),
+                    pane.read(cx).dir().to_path_buf(),
+                ));
                 if pane == self.active_pane() {
+                    self.error = None;
                     self.editing_address = false;
                     self.use_folder_view(cx);
                     self.sync_filter(window, cx);
@@ -369,7 +373,11 @@ impl Panel {
                     self.save_view(cx);
                 }
             }
-            PaneEvent::Failed(message) => self.error = Some(message.clone()),
+            PaneEvent::Failed(message) => {
+                if pane == self.active_pane() {
+                    self.error = Some(message.clone());
+                }
+            }
         }
         cx.notify();
     }
@@ -430,7 +438,7 @@ impl Render for Panel {
             }))
             .on_action(cx.listener(|this, _: &GoUp, _, cx| this.with_pane(cx, |p, cx| p.go_up(cx))))
             .on_action(
-                cx.listener(|this, _: &Refresh, _, cx| this.with_pane(cx, |p, cx| p.refresh(cx))),
+                cx.listener(|this, _: &Refresh, _, cx| this.with_pane(cx, |p, cx| p.retry(cx))),
             )
             .on_action(cx.listener(|this, _: &ToggleHidden, _, cx| {
                 this.with_pane(cx, |p, cx| p.toggle_hidden(cx))

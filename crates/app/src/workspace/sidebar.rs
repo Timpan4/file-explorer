@@ -52,7 +52,6 @@ impl Workspace {
                 .places_in(false, &needle)
                 .chain(self.places_in(true, &needle))
                 .map(|(_, place)| &place.path)
-                .chain(self.recents_in(&needle))
                 .next()
                 .cloned();
             if let Some(path) = bookmark {
@@ -63,6 +62,9 @@ impl Workspace {
             } else if label_matches("Manage drives", &needle) {
                 self.manage_devices(window, cx);
                 return;
+            } else if let Some(path) = self.recents_in(&needle).next().cloned() {
+                self.active_panel()
+                    .update(cx, |panel, cx| panel.navigate(path, window, cx));
             } else if label_matches("Trash", &needle) {
                 self.open_trash(window, cx);
                 return;
@@ -301,6 +303,7 @@ impl Workspace {
                     &current,
                     cx,
                 )
+                .debug_selector(|| format!("recent-{}", path.display()))
             })
             .collect();
         let no_matches = bookmarks.is_none()

@@ -49,15 +49,41 @@ impl Pane {
             }
             return;
         };
-        let available = current.is_some_and(|mount| {
-            mount.root == expected.root && (expected.uuid.is_none() || expected.uuid == mount.uuid)
+        let same_root = current.filter(|mount| mount.root == expected.root);
+        let available = same_root.is_some_and(|mount| {
+            expected.uuid == mount.uuid && (!self.offline || expected.uuid.is_some())
         });
-        if self.offline == available {
+        let reconnect = if !available && expected.uuid.is_none() {
+            same_root.cloned()
+        } else {
+            None
+        };
+        let changed = self.reconnect != reconnect;
+        self.reconnect = reconnect;
+        if self.offline == available || changed {
             self.offline = !available;
             if !self.is_deferred() {
                 self.load(cx);
             }
         }
+    }
+
+    /// Only the explicit Refresh action can accept a mount without a saved UUID.
+    pub(crate) fn retry(&mut self, cx: &mut Context<Self>) {
+        if let Some(current) = self.reconnect.take() {
+            self.offline = false;
+            self.mount = Some(current);
+            self.selection.clear();
+            self.selection_revision += 1;
+            self.pending_reveal = None;
+            self.select_after_load = None;
+            self.reveal_after_load = None;
+            self.batch_selection = None;
+            self.listing.resolved = false;
+            self.first_visible = 0;
+            cx.emit(PaneEvent::Navigated);
+        }
+        self.load(cx);
     }
 
     pub(super) fn disconnect(&mut self, cx: &mut Context<Self>) {
@@ -68,7 +94,11 @@ impl Pane {
         self.leave_rename(cx);
         let reason = io::Error::new(
             io::ErrorKind::NotConnected,
-            "reconnect the original drive or server",
+            if self.reconnect.is_some() {
+                "drive identity unknown. Verify the current drive before opening it with F5"
+            } else {
+                "reconnect the original drive or server"
+            },
         );
         self.fail_load(self.generation, &FsError::Io(reason), cx);
     }
@@ -78,10 +108,11 @@ impl Pane {
 // number of those calls, and let unrelated panes keep the shared workers.
 static MOUNT_READS: AtomicUsize = AtomicUsize::new(0);
 const MAX_MOUNT_READS: usize = 6;
-struct Slot;
+static GIT_READS: AtomicUsize = AtomicUsize::new(0);
+struct Slot(&'static AtomicUsize);
 impl Drop for Slot {
     fn drop(&mut self) {
-        MOUNT_READS.fetch_sub(1, Ordering::Relaxed);
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -89,15 +120,31 @@ pub(crate) async fn read_location<T: Send + 'static>(
     isolate: bool,
     read: impl FnOnce() -> Result<T, FsError> + Send + 'static,
 ) -> Result<T, FsError> {
+    run_read(isolate, &MOUNT_READS, MAX_MOUNT_READS, read).await
+}
+
+pub(super) async fn read_git<T: Send + 'static>(
+    isolate: bool,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, FsError> {
+    run_read(isolate, &GIT_READS, 2, move || Ok(read())).await
+}
+
+async fn run_read<T: Send + 'static>(
+    isolate: bool,
+    slots: &'static AtomicUsize,
+    limit: usize,
+    read: impl FnOnce() -> Result<T, FsError> + Send + 'static,
+) -> Result<T, FsError> {
     if !isolate {
         return read();
     }
-    MOUNT_READS
+    slots
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-            (count < MAX_MOUNT_READS).then_some(count + 1)
+            (count < limit).then_some(count + 1)
         })
         .map_err(|_| io::Error::other("too many pending drive reads"))?;
-    let slot = Slot;
+    let slot = Slot(slots);
     let (send, receive) = futures::channel::oneshot::channel();
     std::thread::Builder::new()
         .name("mount-read".into())
@@ -114,6 +161,58 @@ pub(crate) async fn read_location<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[gpui_kit::test]
+    fn unidentified_mount_requires_explicit_retry_after_disconnect_and_restore(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::AppContext as _;
+        let root = tempfile::tempdir().unwrap();
+        let hint = MountHint {
+            root: root.path().to_owned(),
+            uuid: None,
+        };
+        std::fs::write(root.path().join("old"), b"").unwrap();
+        let pane = cx.update(|cx| {
+            cx.set_global(super::super::LiveRefresh(false));
+            cx.new(|cx| Pane::new(root.path().to_owned(), cx))
+        });
+        cx.run_until_parked();
+        pane.update(cx, |p, cx| {
+            p.sync_mount(std::slice::from_ref(&hint), cx);
+            p.select_all(cx);
+            assert_eq!(p.selected_paths(), [root.path().join("old")]);
+            p.sync_mount(&[], cx);
+            assert!(p.is_showing_previous_folder());
+        });
+        let restored = cx.new(|cx| {
+            let mut p = Pane::new_deferred(root.path().to_owned(), cx);
+            p.restore_tab(10, Some(hint.clone()));
+            p
+        });
+        std::fs::write(root.path().join("new"), b"").unwrap();
+        for pane in [pane, restored] {
+            pane.update(cx, |p, cx| {
+                p.sync_mount(std::slice::from_ref(&hint), cx);
+                p.ensure_loaded(cx);
+                p.refresh(cx);
+            });
+            cx.run_until_parked();
+            pane.update(cx, |p, cx| {
+                assert!(p.is_showing_previous_folder());
+                assert!(p.warning().unwrap().contains("Verify"));
+                assert!(p.selected_paths().is_empty());
+                p.retry(cx);
+            });
+            cx.run_until_parked();
+            cx.update(|cx| {
+                let p = pane.read(cx);
+                assert!(p.has_complete_listing());
+                assert_eq!(p.entries().len(), 2);
+                assert!(p.selected_paths().is_empty());
+            });
+        }
+    }
+
     #[test]
     fn stalled_drives_are_bounded_and_do_not_block_local_reads() {
         use futures::{FutureExt as _, executor::block_on};
@@ -137,6 +236,7 @@ mod tests {
             events.recv_timeout(Duration::from_secs(4)).unwrap();
         }
         assert!(block_on(read_location(true, || Ok(()))).is_err());
+        assert_eq!(block_on(read_git(true, || 23)).unwrap(), 23);
         assert_eq!(block_on(read_location(false, || Ok(42))).unwrap(), 42);
         for send in releases {
             send.send(()).unwrap();

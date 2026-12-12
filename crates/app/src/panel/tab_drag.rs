@@ -151,8 +151,11 @@ impl Panel {
             let Some(from) = self.tab_index(drag.pane) else {
                 return;
             };
+            if before == Some(drag.pane) {
+                return;
+            }
             let tab = self.tabs.remove(from);
-            let dest = dest.min(self.tabs.len());
+            let dest = dest - usize::from(from < dest);
             self.tabs.insert(dest, tab);
             self.activate(dest, w, cx);
             return;
@@ -199,5 +202,42 @@ impl Panel {
             self.active -= usize::from(from < self.active);
             cx.notify();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Panel, TabDrag};
+    use gpui_kit::TestAppContext;
+
+    #[gpui_kit::test]
+    fn moving_before_a_tab_accounts_for_removing_the_source(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.set_global(crate::pane::LiveRefresh(false));
+        });
+        let (panel, cx) = cx.add_window_view(|w, cx| Panel::new(dir.path().into(), w, cx));
+        cx.update(|w, cx| {
+            panel.update(cx, |p, cx| {
+                for _ in 0..2 {
+                    p.open_tab(dir.path().into(), w, cx);
+                }
+                p.activate(0, w, cx);
+            });
+            let drag = TabDrag::active(&panel, w, cx);
+            panel.update(cx, |p, cx| {
+                let ids = |p: &Panel| p.panes().map(|pane| pane.entity_id()).collect::<Vec<_>>();
+                let tabs = ids(p);
+                p.receive_tab(&drag, Some(tabs[2]), false, w, cx);
+                assert_eq!(ids(p), [tabs[1], tabs[0], tabs[2]]);
+                p.receive_tab(&drag, Some(tabs[0]), false, w, cx);
+                assert_eq!(p.active_tab_index(), 1);
+                p.receive_tab(&drag, None, false, w, cx);
+                assert_eq!(ids(p), [tabs[1], tabs[2], tabs[0]]);
+                p.receive_tab(&drag, Some(tabs[1]), false, w, cx);
+                assert_eq!(ids(p), tabs);
+            });
+        });
     }
 }

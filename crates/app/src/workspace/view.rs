@@ -316,8 +316,7 @@ impl Workspace {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
-                            if event.click_count == 2 {
-                                this.layout.resize(id, 500);
+                            if event.click_count == 2 && this.layout.resize(id, 500) {
                                 this.remember_session(cx);
                                 cx.notify();
                             }
@@ -344,8 +343,9 @@ impl Workspace {
                             } else {
                                 point.y / event.bounds.size.height
                             };
-                            if value.is_finite() {
-                                this.layout.resize(id, (value * 1000.).round() as i32);
+                            if value.is_finite()
+                                && this.layout.resize(id, (value * 1000.).round() as i32)
+                            {
                                 this.remember_session(cx);
                                 cx.notify();
                             }

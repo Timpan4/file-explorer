@@ -81,14 +81,20 @@ impl PanelLayout {
     }
 
     pub fn split(&mut self, index: usize, new_index: usize, axis: SplitAxis) -> bool {
+        // New panels are appended to the dense slot array.
+        new_index < 40 && self.valid_for(new_index) && self.split_leaf(index, new_index, axis)
+    }
+
+    fn split_leaf(&mut self, index: usize, new_index: usize, axis: SplitAxis) -> bool {
         match self {
-            Self::Panel(leaf) if *leaf == index && new_index < 40 => {
+            Self::Panel(leaf) if *leaf == index => {
                 *self = Self::pair(axis, Self::Panel(index), Self::Panel(new_index));
                 true
             }
             Self::Panel(_) => false,
             Self::Split { first, second, .. } => {
-                first.split(index, new_index, axis) || second.split(index, new_index, axis)
+                first.split_leaf(index, new_index, axis)
+                    || second.split_leaf(index, new_index, axis)
             }
         }
     }
@@ -149,8 +155,8 @@ impl PanelLayout {
             return false;
         };
         if second.first_panel() == divider {
-            *ratio = position.clamp(100, 900) as u16;
-            return true;
+            let next = position.clamp(100, 900) as u16;
+            return std::mem::replace(ratio, next) != next;
         }
         first.resize(divider, position) || second.resize(divider, position)
     }
@@ -166,10 +172,10 @@ impl PanelLayout {
             return false;
         };
         if matches!(**first,Self::Panel(i) if i==index) {
-            *ratio = (i32::from(*ratio) + delta).clamp(100, 900) as u16;
+            *ratio = i32::from(*ratio).saturating_add(delta).clamp(100, 900) as u16;
             true
         } else if matches!(**second,Self::Panel(i) if i==index) {
-            *ratio = (i32::from(*ratio) - delta).clamp(100, 900) as u16;
+            *ratio = i32::from(*ratio).saturating_sub(delta).clamp(100, 900) as u16;
             true
         } else {
             first.adjust(index, delta) || second.adjust(index, delta)
@@ -196,6 +202,29 @@ mod tests {
         tree.remove(0);
         tree.remove(1);
         assert_eq!(tree, PanelLayout::default());
+    }
+
+    #[test]
+    fn splits_only_append_and_extreme_resizes_clamp() {
+        let mut layout = PanelLayout::default();
+        for index in [0, 2, usize::MAX] {
+            assert!(!layout.split(0, index, SplitAxis::Across));
+            assert_eq!(layout, PanelLayout::default());
+        }
+        assert!(layout.split(0, 1, SplitAxis::Across));
+        assert!(!layout.split(0, 1, SplitAxis::Down));
+        assert!(layout.valid_for(2));
+        for (index, delta, expected) in [
+            (0, i32::MAX, 900),
+            (0, i32::MIN, 100),
+            (1, i32::MIN, 900),
+            (1, i32::MAX, 100),
+        ] {
+            assert!(layout.adjust(index, delta));
+            assert!(!layout.resize(1, expected));
+        }
+        assert!(!layout.resize(1, -1));
+        assert!(layout.resize(1, 200));
     }
 
     #[test]

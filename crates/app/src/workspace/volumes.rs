@@ -94,7 +94,7 @@ impl Workspace {
                 }
                 Some(file_explorer_core::state::MountHint {
                     root,
-                    uuid: drive.uuid.clone(),
+                    uuid: drive.uuid.clone().filter(|id| !id.trim().is_empty()),
                 })
             })
             .collect();

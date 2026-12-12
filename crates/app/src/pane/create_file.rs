@@ -21,9 +21,16 @@ impl Pane {
         cx: &mut Context<Self>,
     ) -> Task<Result<String, FsError>> {
         if self.is_showing_previous_folder() {
-            return Task::ready(Err(FsError::InvalidName(
-                "folder unavailable, retry with F5",
-            )));
+            let reason = if self.is_loading() {
+                "wait for the destination to finish loading"
+            } else {
+                "destination unavailable, retry with F5"
+            };
+            return Task::ready(Err(std::io::Error::other(format!(
+                "Cannot create in {}. {reason}",
+                self.dir().display()
+            ))
+            .into()));
         }
         // The new entry must be visible for its inline rename to show.
         self.set_filter("", cx);

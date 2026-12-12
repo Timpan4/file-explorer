@@ -1,6 +1,6 @@
 use super::*;
 use file_explorer_core::TransferKind;
-use gpui_kit::{Modifiers, TestAppContext, VisualTestContext, point, size};
+use gpui_kit::{Modifiers, TestAppContext, VisualTestContext, size};
 
 #[gpui_kit::test]
 async fn file_operations_bar_takes_space_only_while_it_has_content(cx: &mut TestAppContext) {
@@ -176,8 +176,10 @@ fn sidebar_disclosures_keep_recents_available_to_the_active_panel(cx: &mut TestA
             recents_open
         );
     }
-    let recents = cx.debug_bounds("recents-toggle").expect("Recents heading");
-    let previous_folder = point(recents.center().x, recents.bottom() + px(1.5 * SIDEBAR_ROW));
+    let previous_folder = cx
+        .debug_bounds(format!("recent-{}", root.path().display()).leak())
+        .expect("original folder")
+        .center();
     cx.simulate_click(previous_folder, Modifiers::none());
     cx.run_until_parked();
 

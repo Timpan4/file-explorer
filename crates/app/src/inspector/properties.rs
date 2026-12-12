@@ -16,10 +16,7 @@ impl Inspector {
     }
 
     pub(crate) fn request_hash(&mut self, cx: &mut Context<Self>) {
-        if let Some(value) = self.checksum() {
-            cx.write_to_clipboard(ClipboardItem::new_string(value.to_string()));
-            return;
-        }
+        let copy = self.checksum().is_some();
         if self.loading {
             self.checksum.requested = true;
             return;
@@ -47,6 +44,9 @@ impl Inspector {
             let result = work.await;
             this.update(cx, |this, cx| {
                 this.checksum.task = None;
+                if copy && let Ok(value) = &result {
+                    cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+                }
                 this.checksum.result = Some(result);
                 cx.notify();
             })

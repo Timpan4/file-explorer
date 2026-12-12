@@ -65,6 +65,7 @@ pub struct Pane {
     stale: bool,
     mount: Option<file_explorer_core::state::MountHint>,
     offline: bool,
+    reconnect: Option<file_explorer_core::state::MountHint>,
     restoring: bool,
     provisional: bool,
     details_warning: Option<String>,
@@ -88,7 +89,7 @@ pub struct Pane {
     size_pass: Option<folder_sizes::SizePass>,
     /// Name to select once the next listing arrives (the folder we came up from, a
     /// newly created entry).
-    reveal_after_load: Vec<OsString>,
+    reveal_after_load: Option<(Vec<OsString>, u64)>,
     select_after_load: Option<OsString>,
     batch_selection: Option<rename::BatchSelection>,
     selection_revision: u64,
@@ -162,6 +163,7 @@ impl Pane {
             stale: false,
             mount: None,
             offline: false,
+            reconnect: None,
             restoring: false,
             provisional: false,
             details_warning: None,
@@ -186,7 +188,7 @@ impl Pane {
             revision: 0,
             cancel: Arc::default(),
             size_pass: None,
-            reveal_after_load: Vec::new(),
+            reveal_after_load: None,
             select_after_load: None,
             batch_selection: None,
             selection_revision: 0,
@@ -447,7 +449,7 @@ impl Pane {
             self.view.show_hidden = view.hidden;
         }
         self.select_after_load = None;
-        self.reveal_after_load.clear();
+        self.reveal_after_load = None;
         self.pending_reveal = None;
         self.first_visible = 0;
         self.restoring = false;
@@ -458,6 +460,7 @@ impl Pane {
         {
             self.mount = None;
             self.offline = false;
+            self.reconnect = None;
         }
         self.batch_selection = None;
         self.rename_after_load = None;
@@ -502,7 +505,7 @@ impl Pane {
         let full = self.open_copies.len() >= 16;
         let cancel = self.cancel.clone();
         let generation = self.generation;
-        let task = cx.background_spawn(async move {
+        let task = cx.background_spawn(read_location(self.isolate_reads(cx), move || {
             if let Some(prior) = prior
                 && prior.current()
             {
@@ -515,7 +518,7 @@ impl Pane {
             }
             file_explorer_fs::archive::open_member(&path, &cancel)
                 .map(|copy| (Arc::new(copy), true))
-        });
+        }));
         self.member_task = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |pane, cx| {

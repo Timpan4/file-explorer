@@ -110,6 +110,8 @@ impl Panel {
 
     pub(super) fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
+        self.marquee = None;
+        self.error = None;
         self.active = index;
         self.use_folder_view(cx);
         self.reveal_tab(index);
