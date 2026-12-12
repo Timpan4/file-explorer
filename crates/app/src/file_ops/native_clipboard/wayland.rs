@@ -65,12 +65,10 @@ impl WaylandClipboard {
             .spawn(move || {
                 let mut state = State::new(ownership);
                 let result = run(&mut state, &worker_wake, commands);
-                if let Some(source) = state.current_source
-                    && state.publishing.is_none()
-                {
-                    state.ownership.report_lost(source.generation);
-                }
                 worker_available.store(false, Ordering::Release);
+                for source in state.sources() {
+                    state.ownership.report_lost(source.source.generation);
+                }
                 if let Err(error) = result {
                     eprintln!("Native file clipboard unavailable: {error}");
                 }
@@ -216,14 +214,16 @@ fn run(state: &mut State, wake: &OwnedFd, commands: mpsc::Receiver<Command>) -> 
             state.device = Some(Device::bind(&registry, &state.globals, &handle)?);
             display.sync(&handle, Sync::Device);
         }
-        if state.ready {
+        // Keep only one unconfirmed offer. The barrier wakes the loop even
+        // if this command batch has already consumed the eventfd wake.
+        if state.ready && state.publishing.is_none() {
             for command in commands.try_iter() {
                 match command {
                     Command::Offer(source, initial, reply) => {
                         let generation = source.generation;
-                        state.offer(source, &initial, &handle);
-                        state.publishing = Some((generation, Instant::now() + READ_TIMEOUT, reply));
+                        state.offer(source, &initial, &handle, reply);
                         display.sync(&handle, Sync::OfferBarrier(generation));
+                        break;
                     }
                     Command::Read {
                         request,
@@ -246,8 +246,8 @@ fn run(state: &mut State, wake: &OwnedFd, commands: mpsc::Receiver<Command>) -> 
         let Some(guard) = queue.prepare_read() else {
             continue;
         };
-        let timeout = if let Some((_, deadline, _)) = &state.publishing {
-            Some(pipe_io::remaining(*deadline)?)
+        let timeout = if let Some(offer) = &state.publishing {
+            Some(pipe_io::remaining(offer.deadline)?)
         } else if state.ready {
             None
         } else {
@@ -297,6 +297,17 @@ fn would_block(error: &WaylandError) -> bool {
     matches!(error, WaylandError::Io(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted))
 }
 
+struct MarkedSource {
+    source: Source,
+    marker: String,
+}
+
+struct Publishing {
+    candidate: MarkedSource,
+    deadline: Instant,
+    reply: oneshot::Sender<()>,
+}
+
 struct State {
     globals: Vec<Global>,
     registry_ready: bool,
@@ -305,9 +316,8 @@ struct State {
     device: Option<Device>,
     selection: Option<Offer>,
     selection_version: u64,
-    current_source: Option<Source>,
-    marker: String,
-    publishing: Option<(u64, Instant, oneshot::Sender<()>)>,
+    current_source: Option<MarkedSource>,
+    publishing: Option<Publishing>,
     ownership: Arc<Ownership>,
     writers: pipe_io::TransferSlots,
 }
@@ -323,7 +333,6 @@ impl State {
             selection: None,
             selection_version: 0,
             current_source: None,
-            marker: String::new(),
             publishing: None,
             ownership,
             writers: pipe_io::TransferSlots::default(),
@@ -335,23 +344,60 @@ impl State {
             previous.destroy();
         }
         self.selection_version += 1;
-        if self.publishing.is_none()
-            && let Some(source) = &self.current_source
-            && self.selection.as_ref().and_then(Offer::generation) != Some(source.generation)
+        if let Some(current) = &self.current_source
+            && self.selection.as_ref().and_then(Offer::generation)
+                != Some(current.source.generation)
         {
-            self.cancelled(source.generation);
+            self.cancelled(current.source.generation);
         }
     }
 
-    fn offer(&mut self, source: Source, initial: &ClipboardPayloads, handle: &QueueHandle<Self>) {
+    fn sources(&self) -> impl Iterator<Item = &MarkedSource> {
+        self.current_source
+            .iter()
+            .chain(self.publishing.iter().map(|pending| &pending.candidate))
+    }
+
+    fn generation_for_marker(&self, mime: &str) -> Option<u64> {
+        self.sources()
+            .find(|offer| offer.marker == mime)
+            .map(|offer| offer.source.generation)
+    }
+
+    fn offer(
+        &mut self,
+        source: Source,
+        initial: &ClipboardPayloads,
+        handle: &QueueHandle<Self>,
+        reply: oneshot::Sender<()>,
+    ) {
         use std::hash::{BuildHasher as _, RandomState};
         if let Some(device) = &self.device {
-            // A sync alone cannot distinguish rejection from acceptance. Only
-            // the compositor's selection with our per-offer marker confirms it.
             let nonce = RandomState::new().hash_one(source.generation);
-            self.marker = format!("application/x-file-explorer-selection-{nonce:016x}");
-            device.offer(initial, source.generation, &self.marker, handle);
-            self.current_source = Some(source);
+            let marker = format!("application/x-file-explorer-selection-{nonce:016x}");
+            device.offer(initial, source.generation, &marker, handle);
+            self.publishing = Some(Publishing {
+                candidate: MarkedSource { source, marker },
+                deadline: Instant::now() + READ_TIMEOUT,
+                reply,
+            });
+        }
+    }
+
+    fn finish_offer(&mut self, generation: u64, selection: Option<u64>) {
+        if self
+            .publishing
+            .as_ref()
+            .is_some_and(|p| p.candidate.source.generation == generation)
+            && let Some(pending) = self.publishing.take()
+        {
+            if selection == Some(generation) {
+                self.current_source = Some(pending.candidate);
+                let _ = pending.reply.send(());
+            } else {
+                // A rejected replacement must leave the accepted source live.
+                self.ownership.report_lost(generation);
+            }
         }
     }
 
@@ -359,18 +405,24 @@ impl State {
         if self
             .current_source
             .as_ref()
-            .is_some_and(|source| source.generation == generation)
+            .is_some_and(|s| s.source.generation == generation)
         {
             self.current_source = None;
+        } else if self
+            .publishing
+            .as_ref()
+            .is_some_and(|p| p.candidate.source.generation == generation)
+        {
             self.publishing = None;
-            self.ownership.report_lost(generation);
+        } else {
+            return;
         }
+        self.ownership.report_lost(generation);
     }
 
     fn serve(&self, generation: u64, mime: String, fd: OwnedFd) {
-        if let Some(source) = &self.current_source
-            && source.generation == generation
-            && let Some(payloads) = source.payloads()
+        if let Some(offer) = self.sources().find(|s| s.source.generation == generation)
+            && let Some(payloads) = offer.source.payloads()
         {
             pipe_io::serve(fd, payloads, mime, &self.writers);
         }
@@ -446,18 +498,8 @@ impl Dispatch<wl_callback::WlCallback, Sync> for State {
             Sync::Registry => state.registry_ready = true,
             Sync::Device => state.ready = true,
             Sync::OfferBarrier(generation) => {
-                if state
-                    .publishing
-                    .as_ref()
-                    .is_some_and(|(id, _, _)| id == generation)
-                    && let Some((_, _, reply)) = state.publishing.take()
-                {
-                    if state.selection.as_ref().and_then(Offer::generation) == Some(*generation) {
-                        let _ = reply.send(());
-                    } else {
-                        state.cancelled(*generation);
-                    }
-                }
+                let selected = state.selection.as_ref().and_then(Offer::generation);
+                state.finish_offer(*generation, selected);
             }
         }
     }
@@ -590,7 +632,10 @@ mod tests {
             &["/moved".into(), "/remaining".into()],
         ));
         let cut = Source::new(1, initial.clone());
-        state.offer(cut.clone(), &initial, &handle);
+        let (reply, mut ack) = oneshot::channel();
+        state.offer(cut.clone(), &initial, &handle, reply);
+        state.finish_offer(1, Some(1));
+        assert_eq!(ack.try_recv().unwrap(), Some(()));
         assert_eq!(
             receive_gnome(&state, 1),
             b"cut\nfile:///moved\nfile:///remaining"
@@ -608,16 +653,38 @@ mod tests {
             state
                 .current_source
                 .as_ref()
-                .map(|source| source.generation),
+                .map(|source| source.source.generation),
             Some(1)
         );
         assert_eq!(state.selection_version, selection);
 
         let next = Arc::new(encode(ClipboardMode::Copy, &["/new".into()]));
-        state.offer(Source::new(2, next.clone()), &next, &handle);
-        state.cancelled(1);
+        let marker = state.current_source.as_ref().unwrap().marker.clone();
+        let (reply, mut ack) = oneshot::channel();
         cut.set_payloads(Some(initial));
-        assert_eq!(receive_gnome(&state, 2), b"copy\nfile:///new");
+        state.offer(Source::new(2, next.clone()), &next, &handle, reply);
+        assert_eq!(state.generation_for_marker(&marker), Some(1));
+        assert_eq!(
+            receive_gnome(&state, 1),
+            b"cut\nfile:///moved\nfile:///remaining"
+        );
+        state.finish_offer(2, Some(1));
+        assert!(ack.try_recv().is_err());
+        assert_eq!(state.generation_for_marker(&marker), Some(1));
+        assert_eq!(
+            receive_gnome(&state, 1),
+            b"cut\nfile:///moved\nfile:///remaining"
+        );
+        assert!(receive_gnome(&state, 2).is_empty());
+        state.offer(
+            Source::new(3, next.clone()),
+            &next,
+            &handle,
+            oneshot::channel().0,
+        );
+        state.cancelled(1);
+        state.finish_offer(3, Some(3));
+        assert_eq!(receive_gnome(&state, 3), b"copy\nfile:///new");
         assert!(receive_gnome(&state, 1).is_empty());
     }
 }

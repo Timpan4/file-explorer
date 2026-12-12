@@ -38,7 +38,7 @@ Use option C, the in-process data-control client. It has the least code, adds no
 ### Client
 
 - One dedicated thread owns one Wayland connection, its event queue, and the data-control device for the default seat. It connects to `WAYLAND_DISPLAY`, or to `wayland-0` when that is unset, as libwayland does. GPUI keeps any inherited `WAYLAND_SOCKET`. It takes commands over a channel, woken through a pipe or eventfd polled alongside the Wayland socket, so it never blocks on anything but `poll`.
-- Offers are created in command order on the single connection. A Wayland sync callback confirms publication. Superseded, timed-out and stopped offers release their waiters. An unconfirmed offer keeps the in-app clipboard usable.
+- Serialize offers on the single connection. Keep serving the accepted source until cancellation or a confirmed replacement. A Wayland sync callback confirms publication only when the compositor reports that offer’s marker. A closed confirmation channel invalidates that speculative generation. Waiting pastes claim a confirmed Cut in request order. When there is no native adapter, use the local clipboard directly.
 - The thread tracks the current selection from `selection` and `data_offer` events, so it always knows the offered MIME types without a round trip.
 - A paste read asks the current offer to write into a pipe, flushes, closes the write end, and reads the other end on a worker thread. One deadline covers both the reply from the Wayland thread and the pipe read. The Wayland thread skips abandoned read requests.
 - A `cancelled` event on the app's own source means another client took the selection.

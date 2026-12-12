@@ -604,7 +604,60 @@ async fn copy_and_paste_remain_available_without_a_global(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
-async fn a_foreign_archive_member_is_refused_before_dispatch(cx: &mut TestAppContext) {
+async fn a_closed_confirmation_cancels_waiting_and_later_speculative_cut_pastes(
+    cx: &mut TestAppContext,
+) {
+    let folders = Folders::new();
+    let source = folders.write("keep.txt");
+    let (ws, recorder, cx) = open_recorded(cx, &folders.source);
+    let release = recorder.pause_next_offer();
+    cx.simulate_keystrokes("home ctrl-x");
+    cx.run_until_parked();
+    navigate(&ws, &folders.destination, cx);
+    cx.simulate_keystrokes("ctrl-v");
+    cx.run_until_parked();
+    let queue = cx.update(|_, cx| ws.read(cx).file_operations().clone());
+    assert!(cx.update(|_, cx| queue.read(cx).is_busy()));
+    drop(release);
+    cx.condition(&queue, |queue, _| !queue.is_busy()).await;
+    cx.simulate_keystrokes("ctrl-v");
+    cx.run_until_parked();
+    cx.condition(&queue, |queue, _| !queue.is_busy()).await;
+    assert_eq!(cx.update(|_, cx| queue.read(cx).transfers_started()), 0);
+    assert_eq!(fs::read(source).unwrap(), b"keep.txt");
+    assert!(!folders.destination.join("keep.txt").exists());
+}
+
+#[gpui_kit::test]
+async fn first_pending_paste_claims_the_cut_after_confirmation(cx: &mut TestAppContext) {
+    let folders = Folders::new();
+    let source = folders.write("move.txt");
+    let second = folders.destination.with_file_name("second-destination");
+    fs::create_dir(&second).unwrap();
+    let (ws, recorder, cx) = open_recorded(cx, &folders.source);
+    let confirmed = recorder.pause_next_offer();
+    cx.simulate_keystrokes("home ctrl-x");
+    cx.run_until_parked();
+    for dir in [&folders.destination, &second] {
+        navigate(&ws, dir, cx);
+        cx.simulate_keystrokes("ctrl-v");
+        cx.run_until_parked();
+    }
+    let queue = cx.update(|_, cx| ws.read(cx).file_operations().clone());
+    assert_eq!(cx.update(|_, cx| queue.read(cx).transfers_started()), 0);
+    confirmed.send(()).unwrap();
+    cx.condition(&queue, |queue, _| !queue.is_busy()).await;
+    assert_eq!(cx.update(|_, cx| queue.read(cx).transfers_started()), 1);
+    assert_eq!(
+        fs::read(folders.destination.join("move.txt")).unwrap(),
+        b"move.txt"
+    );
+    assert!(!second.join("move.txt").exists());
+    assert!(!source.exists());
+}
+
+#[gpui_kit::test]
+async fn a_foreign_archive_member_is_reported_by_the_transfer_runner(cx: &mut TestAppContext) {
     let folders = Folders::new();
     let archive = folders.write("archive.zip");
     let member = archive.join("inside.txt");
@@ -614,23 +667,12 @@ async fn a_foreign_archive_member_is_refused_before_dispatch(cx: &mut TestAppCon
     recorder.set_foreign(None, Some(uri.into_bytes()), None);
     cx.simulate_keystrokes("ctrl-v");
     cx.run_until_parked();
-    assert!(
-        errors
-            .borrow()
-            .iter()
-            .any(|message| message.contains("archive members are read-only")
-                && message.contains("inside.txt"))
-    );
-    cx.update(|_, cx| {
-        assert_eq!(
-            workspace
-                .read(cx)
-                .file_operations()
-                .read(cx)
-                .transfers_started(),
-            0
-        )
-    });
+    let queue = cx.update(|_, cx| workspace.read(cx).file_operations().clone());
+    cx.condition(&queue, |q, _| q.transfers_started() == 1 && !q.is_busy())
+        .await;
+    cx.run_until_parked();
+    assert!(errors.borrow().is_empty());
+    assert!(cx.debug_bounds("file-ops-details").is_some());
     assert_eq!(fs::read_dir(&folders.destination).unwrap().count(), 0);
 }
 

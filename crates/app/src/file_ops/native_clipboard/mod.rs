@@ -216,6 +216,7 @@ struct Recording {
     kde_cut: Option<Vec<u8>>,
     selection: u64,
     read_gate: Option<Shared<oneshot::Receiver<()>>>,
+    next_offer: Option<oneshot::Receiver<()>>,
 }
 
 impl ClipboardRecorder {
@@ -259,6 +260,15 @@ impl ClipboardRecorder {
             .cloned()
     }
 
+    pub fn pause_next_offer(&self) -> oneshot::Sender<()> {
+        let (send, receive) = oneshot::channel();
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .next_offer = Some(receive);
+        send
+    }
+
     pub fn pause_reads(&self) -> oneshot::Sender<()> {
         let (resume, gate) = oneshot::channel();
         self.state
@@ -297,6 +307,9 @@ impl Adapter for ClipboardRecorder {
             payloads: initial.as_ref().clone(),
         });
         state.active = Some(source);
+        if let Some(confirmation) = state.next_offer.take() {
+            return confirmation;
+        }
         let (reply, published) = oneshot::channel();
         let _ = reply.send(());
         published

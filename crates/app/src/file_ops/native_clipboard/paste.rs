@@ -4,16 +4,24 @@ use crate::file_ops::{FileOpsQueue, Job, Pending};
 use crate::pane::{Pane, PaneEvent};
 use file_explorer_core::clipboard_formats::{ClipboardFiles, ClipboardMode, encode};
 use file_explorer_core::{ItemReport, TransferKind, TransferRequest};
-use futures::{FutureExt as _, StreamExt as _, channel::oneshot, future::Shared};
+use futures::StreamExt as _;
 use gpui_kit::{AppContext as _, Context, Task, WeakEntity};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+struct WaitingPaste {
+    id: u64,
+    generation: u64,
+    destination: PathBuf,
+    pane: WeakEntity<Pane>,
+}
+
 pub(in crate::file_ops) struct NativePaste {
     adapter: Arc<dyn Adapter>,
     ownership: Arc<Ownership>,
-    publishing: Option<(Source, Shared<oneshot::Receiver<()>>)>,
+    publishing: Option<Source>,
+    waiting: Vec<WaitingPaste>,
     offered: Option<Source>,
     next_paste: u64,
     _loss_listener: Option<Task<()>>,
@@ -41,6 +49,7 @@ impl NativePaste {
             adapter,
             ownership,
             publishing: None,
+            waiting: Vec::new(),
             offered: None,
             next_paste: 0,
             _loss_listener: loss_listener,
@@ -50,7 +59,7 @@ impl NativePaste {
     fn source(&self, generation: u64) -> Option<&Source> {
         self.offered
             .as_ref()
-            .or_else(|| self.publishing.as_ref().map(|(source, _)| source))
+            .or(self.publishing.as_ref())
             .filter(|source| source.generation == generation)
     }
 }
@@ -77,27 +86,47 @@ impl FileOpsQueue {
             if native.adapter.available() {
                 let payloads = Arc::new(encode(mode, &paths));
                 let source = Source::new(generation, payloads.clone());
-                let confirmed = native.adapter.offer(source.clone(), payloads).shared();
-                // Immediate Cut + Paste must update the shared payload even
-                // before the compositor acknowledges the new selection.
-                native.publishing = Some((source, confirmed.clone()));
+                let confirmed = native.adapter.offer(source.clone(), payloads);
+                native.publishing = Some(source);
                 cx.spawn(async move |queue, cx| {
                     let published = confirmed.await.is_ok();
-                    let _ = queue.update(cx, |queue, _| {
-                        if let Some(native) = &mut queue.native
-                            && native
-                                .publishing
-                                .as_ref()
-                                .is_some_and(|(s, _)| s.generation == generation)
-                        {
-                            let source = native.publishing.take().map(|(source, _)| source);
-                            if published {
-                                native.offered = source;
-                            }
-                        }
+                    let _ = queue.update(cx, |queue, cx| {
+                        queue.confirm_offer(generation, published, cx)
                     });
                 })
                 .detach();
+            }
+        }
+    }
+
+    fn confirm_offer(&mut self, generation: u64, published: bool, cx: &mut Context<Self>) {
+        if !published {
+            // A stopped adapter may drop the sender without a loss event.
+            self.lose_selection(generation, cx);
+        }
+        self.discard_lost_selection(cx);
+        let Some(native) = &mut self.native else {
+            return;
+        };
+        if published
+            && native
+                .publishing
+                .as_ref()
+                .is_some_and(|s| s.generation == generation)
+        {
+            native.offered = native.publishing.take();
+        }
+        // One completion owns all waiters. Independent tasks may wake in
+        // reverse order and let a later destination claim a Cut first.
+        let waiting = native
+            .waiting
+            .extract_if(.., |w| w.generation == generation)
+            .collect::<Vec<_>>();
+        for request in waiting {
+            if self.clipboard.read(cx).generation() == generation {
+                self.dispatch_paste(request.id, request.destination, request.pane, cx);
+            } else {
+                self.fill_paste(request.id, None, cx);
             }
         }
     }
@@ -109,39 +138,24 @@ impl FileOpsQueue {
         cx: &mut Context<Self>,
     ) {
         self.discard_lost_selection(cx);
-        // Reserve the queue position while waiting for an actual selection.
-        // A rejected Cut must never move files from the speculative local copy.
-        if let Some(native) = &mut self.native
-            && let Some((source, confirmation)) = &native.publishing
-        {
-            let generation = source.generation;
-            let confirmation = confirmation.clone();
-            let id = native.next_paste;
-            native.next_paste += 1;
-            self.pending.push_back(Pending::Paste(id));
-            cx.spawn(async move |queue, cx| {
-                let _ = confirmation.await;
-                queue
-                    .update(cx, |queue, cx| {
-                        queue.discard_lost_selection(cx);
-                        if queue.clipboard.read(cx).generation() != generation {
-                            queue.fill_paste(id, None, cx);
-                        } else {
-                            queue.dispatch_paste(id, destination, pane, cx);
-                        }
-                    })
-                    .ok();
-            })
-            .detach();
-            cx.notify();
-            return;
-        }
         let id = self.native.as_mut().map_or(0, |native| {
             let id = native.next_paste;
             native.next_paste += 1;
             id
         });
         self.pending.push_back(Pending::Paste(id));
+        if let Some(native) = &mut self.native
+            && let Some(source) = &native.publishing
+        {
+            native.waiting.push(WaitingPaste {
+                id,
+                generation: source.generation,
+                destination,
+                pane,
+            });
+            cx.notify();
+            return;
+        }
         self.dispatch_paste(id, destination, pane, cx);
     }
 
@@ -186,17 +200,9 @@ impl FileOpsQueue {
             return;
         };
         let adapter = native.adapter.clone();
-        let read = cx.background_spawn(async move {
-            let files = read_files(adapter.as_ref()).await?;
-            // The transfer runner reports invalid items individually for mixed selections.
-            if let Some(files) = &files
-                && let [path] = files.paths.as_slice()
-            {
-                file_explorer_fs::transfer::check_source(path)
-                    .map_err(|error| io::Error::other(format!("{}: {error}", path.display())))?;
-            }
-            Ok(files)
-        });
+        // The transfer runner validates every source, including single-item
+        // archive selections, and reports them through the same accounting.
+        let read = cx.background_spawn(async move { read_files(adapter.as_ref()).await });
         cx.spawn(async move |queue, cx| {
             let result = read.await;
             queue

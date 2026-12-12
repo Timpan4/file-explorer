@@ -11,7 +11,9 @@ static struct wlr_seat *seat;
 
 static void select_source(struct wl_listener *listener, void *data) {
     struct wlr_seat_request_set_selection_event *event = data;
-    if (event->source && access("reject", F_OK) == 0) {
+    static unsigned pair;
+    if (event->source && (access("reject", F_OK) == 0 ||
+            (access("reject-second", F_OK) == 0 && ++pair == 2))) {
         puts("rejected");
         fflush(stdout);
         return;

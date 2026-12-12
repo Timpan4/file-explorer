@@ -157,8 +157,8 @@ macro_rules! data_control_dispatch {
         impl Dispatch<$offer::$offer_ty, OfferMimes> for State {
             fn event(state: &mut Self, _: &$offer::$offer_ty, event: $offer::Event, mimes: &OfferMimes, _: &Connection, _: &QueueHandle<Self>) {
                 if let $offer::Event::Offer { mime_type } = event {
-                    if mime_type == state.marker && let Some(source) = &state.current_source {
-                        mimes.1.store(source.generation, Ordering::Relaxed);
+                    if let Some(generation) = state.generation_for_marker(&mime_type) {
+                        mimes.1.store(generation, Ordering::Relaxed);
                         return;
                     }
                     let mime = match mime_type.as_str() {

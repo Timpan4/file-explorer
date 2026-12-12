@@ -600,6 +600,13 @@ async fn wayland_clipboard_interoperability(cx: &mut TestAppContext) {
         assert_eq!(signals.next().unwrap().unwrap(), "selected");
         assert!(Command::new(&peer).arg(check).status().unwrap().success());
     }
+    fs::write(dir.join("reject-second"), "").unwrap();
+    cx.simulate_keystrokes("ctrl-c ctrl-x");
+    cx.run_until_parked();
+    assert_eq!(signals.next().unwrap().unwrap(), "selected");
+    assert_eq!(signals.next().unwrap().unwrap(), "rejected");
+    fs::remove_file(dir.join("reject-second")).unwrap();
+    assert!(Command::new(&peer).arg("copy").status().unwrap().success());
     for (format, name, content) in [
         ("gnome", "new file", "copied"),
         ("kde", "move file", "moved"),
