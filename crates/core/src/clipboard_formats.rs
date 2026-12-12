@@ -235,7 +235,7 @@ mod tests {
     #[cfg(not(windows))]
     const ROOT_URI: &str = "file:///tmp/";
     #[cfg(windows)]
-    const ROOT_URI: &str = "file:///C%3A/tmp/";
+    const ROOT_URI: &str = "file:///C:/tmp/";
 
     fn temp_path(name: &str) -> PathBuf {
         #[cfg(not(windows))]
@@ -257,6 +257,7 @@ mod tests {
             assert!(file_uri(Path::new(path)).is_err(), "{path}");
         }
         assert_eq!(file_uri(Path::new(r"C:\a b")).unwrap(), "file:///C:/a%20b");
+        assert_eq!(decode_uri(b"file:///C%3A/tmp/a"), Some(temp_path("a")));
         let drive = temp_path("å.txt");
         assert_eq!(
             decode_uri(file_uri(&drive).unwrap().as_bytes()),
