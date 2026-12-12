@@ -256,6 +256,22 @@ fn grid_view_and_density_survive_a_session_round_trip(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn quit_flushes_a_tab_lock_before_the_debounce_expires(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let locations = setup(cx, dir.path());
+    let home = folder(dir.path(), "home");
+    let snapshot = single_tab(&home);
+    save_session(&locations, &snapshot).unwrap();
+    let (ws, window) = open(cx, &home, None);
+    press(window, "ctrl-shift-l");
+    window.update(|_, cx| assert!(ws.read(cx).active_pane(cx).read(cx).is_locked()));
+    assert_eq!(load_session(&locations).value, Some(snapshot));
+    cx.quit();
+    let saved = load_session(&locations).value.unwrap();
+    assert!(saved.panels[0].tabs[0].locked);
+}
+
+#[gpui_kit::test]
 fn latest_session_is_saved_on_quit_without_waiting_for_the_debounce(cx: &mut TestAppContext) {
     let root = tempfile::tempdir().unwrap();
     let locations = setup(cx, root.path());

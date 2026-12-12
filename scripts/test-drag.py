@@ -81,6 +81,7 @@ def select(deadline):
         loop.quit()
         return False
     tx, ty = max(points, key=lambda p: abs(x-p[0]) + abs(row-p[1]))
+    baseline = after.crop((tx+12, ty+16, tx+175, ty+64)).load()
     global mouse
     mouse = subprocess.Popen([root / "input", "drag-hold", str(x), str(row), str(tx), str(ty)],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE)
@@ -92,7 +93,7 @@ def select(deadline):
         patch = shot.crop((12, 16, 175, 64))
         pixels = patch.load()
         ink = [pixel for y in range(patch.height) for x in range(patch.width)
-               if max(pixel := pixels[x, y]) - min(pixel) < 35]
+               if baseline[x, y] == (16, 219, 69) and max(pixel := pixels[x, y]) - min(pixel) < 35]
         if (len(ink) > 650 and sum(max(p) < 110 for p in ink) > 10
                 and sum(min(p) > 150 for p in ink) > 10):
             previews.append(shot)

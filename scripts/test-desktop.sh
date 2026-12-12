@@ -44,7 +44,18 @@ unset DISPLAY
 mkdir -p "$HOME"/{one,two,three,four} "$XDG_STATE_HOME/file-explorer"
 mkdir "$HOME/three/selected"
 touch "$HOME/three/a file"
-trap 'kill ${service:-} ${window:-} ${applet:-} 2>/dev/null || true' EXIT
+cleanup() {
+    # The window can start before its bus name or PID is available.
+    if [[ -n ${service:-} ]]; then
+        kill -- "-$service" 2>/dev/null || true
+        wait "$service" 2>/dev/null || true
+    fi
+    if [[ -n ${applet:-} ]]; then
+        kill "$applet" 2>/dev/null || true
+        wait "$applet" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT
 owner() {
     timeout 2 gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
         --method org.freedesktop.DBus.GetConnectionUnixProcessID org.freedesktop.FileManager1
@@ -55,7 +66,7 @@ if command -v cosmic-files-applet >/dev/null; then
     gdbus wait --session -t 10 org.freedesktop.FileManager1
     test "$(owner)" = "(uint32 $applet,)"
 fi
-"$EXPLORER_TEST_BIN" --desktop-service &
+setsid "$EXPLORER_TEST_BIN" --desktop-service &
 service=$!
 gdbus wait --session -t 10 org.freedesktop.FileManager1
 if [[ -n ${applet:-} ]]; then

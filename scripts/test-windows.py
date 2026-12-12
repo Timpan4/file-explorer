@@ -94,6 +94,22 @@ def await_tabs(count, locked, others=()):
     assert success, (count,locked,others,session.read_text() if session.exists() else "missing session")
 
 
+def focus_restored(baseline):
+    # A bus acknowledgement can precede mapping and does not grant keyboard focus.
+    for _ in range(40):
+        current = ImageGrab.grab(xdisplay=display).convert("RGB")
+        difference = ImageChops.difference(baseline, current)
+        for x in range(current.width // 2, current.width - 130, 80):
+            y = current.height // 2
+            if all(max(difference.getpixel((x+dx, y+dy))) > 18
+                   for dx in (-100, 0, 100) for dy in (-80, 0, 80)):
+                send("click", x, y)
+                position("restored-focus")
+                return
+        settle(75)
+    raise AssertionError("restored Explorer window did not appear")
+
+
 env=dict(os.environ)
 if os.environ.get("TEST_DRAG_TRACE"):
     env["WAYLAND_DEBUG"]="client"
@@ -122,11 +138,13 @@ try:
     send("Control_L", "n")
     await_tabs(2, 0, ((1, 0),))
     settle(500)
-    send("Control_L", "Shift_L", "l")
-    # Explicit quit keeps every open window, including changes within the debounce.
-    send("Control_L", "Shift_L", "q")
+    # Dispatch lock and quit together. The deterministic persistence test
+    # separately verifies that the lock was still pending before shutdown.
+    send("Control_L", "Shift_L", "l", "q")
     assert app.wait(timeout=5) == 0
     await_tabs(2, 0, ((1, 1),))
+    settle()
+    baseline = frame("before-restore")
     app = subprocess.Popen([os.environ["EXPLORER_TEST_BIN"]], env=env)
     # Resolve a forwarded request while the saved windows are opening. The
     # acknowledgment is the readiness signal, independent of GPU startup time.
@@ -136,7 +154,7 @@ try:
     bus.call_sync(name, "/dev/file_explorer/Application", name, "Open",
                   GLib.Variant("(sas)", ("open", [folder.as_uri()])), None,
                   Gio.DBusCallFlags.NONE, 8000, None)
-    settle()
+    focus_restored(baseline)
     # Force a fresh snapshot from live restored windows. A stale disk file cannot pass.
     send("Control_L", "n")
     await_tabs(2, 0, ((1, 1), (1, 0)))
