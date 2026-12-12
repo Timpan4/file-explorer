@@ -122,11 +122,14 @@ impl TrashEntry {
                     }
                     check(cancel)?;
                     let expected = *aliases.get(&stamp.id).unwrap_or(stamp);
-                    if let Some(updated) = guarded::remove_descendant(&root, relative, expected)? {
+                    if let Some(updated) =
+                        guarded::remove_descendant(&root, relative, expected, || {
+                            count += 1;
+                            removed();
+                        })?
+                    {
                         aliases.insert(stamp.id, updated);
                     }
-                    count += 1;
-                    removed();
                 }
                 check(cancel)?;
                 fs::remove_dir(slot)?;
@@ -152,6 +155,44 @@ impl TrashEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_changed_alias_after_unlink_still_reports_the_permanent_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tree");
+        let alias = dir.path().join("survivor");
+        let info = dir.path().join("tree.trashinfo");
+        fs::create_dir(&file).unwrap();
+        fs::write(&info, "metadata").unwrap();
+        fs::write(&alias, "old").unwrap();
+        fs::hard_link(&alias, file.join("child")).unwrap();
+        let mut entry = TrashEntry {
+            original: dir.path().join("original"),
+            deleted: 0,
+            stamp: Stamp::read(&file).unwrap(),
+            info_stamp: Stamp::read(&info).unwrap(),
+            file,
+            info,
+            tree: None,
+            purge_blocked: None,
+            original_parent: None,
+        };
+        let mut budget = MAX_STAMPS;
+        entry.prepare_purge(&mut budget).unwrap();
+        let mut removed = 0;
+        let error = entry
+            .purge_with_progress(&CancelFlag::default(), || {
+                removed += 1;
+                fs::write(&alias, "outside change").unwrap();
+            })
+            .unwrap_err();
+        assert_eq!(removed, 1);
+        assert!(
+            error.to_string().contains("permanently removing 1"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&alias).unwrap(), b"outside change");
+        assert!(!entry.file.join("child").exists());
+    }
     #[test]
     fn cancellation_after_one_removal_preserves_and_reports_the_remainder() {
         let dir = tempfile::tempdir().unwrap();

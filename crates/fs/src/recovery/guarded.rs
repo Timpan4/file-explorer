@@ -92,6 +92,18 @@ pub(crate) fn take<T>(
     expected: Stamp,
     commit: impl FnOnce(&Path) -> Result<T, FsError>,
 ) -> Result<T, FsError> {
+    let mut stamp = expected;
+    take_retryable(source, &mut stamp, commit)
+}
+
+/// A rollback changes ctime twice. Only the pinned, unmodified entry may
+/// supply a replacement stamp for the next Undo attempt.
+pub(super) fn take_retryable<T>(
+    source: &Path,
+    retry: &mut Stamp,
+    commit: impl FnOnce(&Path) -> Result<T, FsError>,
+) -> Result<T, FsError> {
+    let expected = *retry;
     let parent = source
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -147,9 +159,38 @@ pub(crate) fn take<T>(
             ))
             .into());
         }
+        if let Ok(meta) = pinned.metadata() {
+            let restored = Stamp::from(&meta);
+            if restored.same_after_move(expected) && restored.check(&original).is_ok() {
+                *retry = restored;
+            }
+        }
         return Err(error);
     }
     result
+}
+
+pub(super) fn recreate(path: &Path, mode: u32) -> Result<(), FsError> {
+    let (parent, dest) = target(path, false)?;
+    let holding = Holding::new(&parent)?;
+    let slot = fd_path(&holding.dir).join("item");
+    fs::create_dir(&slot)?;
+    let publish = || -> io::Result<()> {
+        let folder = File::open(&slot)?;
+        let mode = mode & 0o7777;
+        folder.set_permissions(fs::Permissions::from_mode(mode))?;
+        if folder.metadata()?.permissions().mode() & 0o7777 != mode {
+            return Err(io::Error::other(
+                "cannot restore the original directory permissions",
+            ));
+        }
+        rename_noreplace(&slot, &dest)
+    };
+    if let Err(error) = publish() {
+        let _ = fs::remove_dir(&slot);
+        return Err(error.into());
+    }
+    Ok(())
 }
 
 /// Resolve each descendant beneath the staged tree, pin its immediate parent,
@@ -159,6 +200,7 @@ pub(super) fn remove_descendant(
     root: &File,
     relative: &Path,
     expected: Stamp,
+    removed: impl FnOnce(),
 ) -> Result<Option<Stamp>, FsError> {
     let dir = descendant_parent(root, relative)?;
     let name = relative
@@ -189,6 +231,7 @@ pub(super) fn remove_descendant(
         } else {
             fs::remove_file(slot)?;
         }
+        removed();
         Ok(alias)
     })?;
     let Some(file) = alias else {
@@ -249,6 +292,41 @@ mod tests {
         );
         assert_eq!(fs::read(saved).unwrap(), b"selected");
         assert_eq!(fs::read(path).unwrap(), b"arrival");
+    }
+
+    #[test]
+    fn successful_rollback_refreshes_only_the_original_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("entry");
+        fs::write(&path, "original").unwrap();
+        let mut stamp = Stamp::read(&path).unwrap();
+        let result = take_retryable(&path, &mut stamp, |_| Err::<(), _>(FsError::Cancelled));
+        assert!(matches!(result, Err(FsError::Cancelled)));
+        assert_eq!(stamp, Stamp::read(&path).unwrap());
+        let prior = stamp;
+        let result = take_retryable(&path, &mut stamp, |slot| {
+            fs::write(slot, "new contents").unwrap();
+            Err::<(), _>(FsError::Cancelled)
+        });
+        assert!(result.is_err());
+        assert_eq!(stamp, prior);
+        assert!(stamp.check(&path).is_err());
+    }
+
+    #[test]
+    fn recreated_folders_retain_exact_mode_and_cannot_replace_arrivals() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("folder");
+        recreate(&path, 0o3775).unwrap();
+        assert_eq!(
+            path.metadata().unwrap().permissions().mode() & 0o7777,
+            0o3775
+        );
+        assert!(recreate(&path, 0o700).is_err());
+        assert_eq!(
+            path.metadata().unwrap().permissions().mode() & 0o7777,
+            0o3775
+        );
     }
 
     #[test]

@@ -60,9 +60,7 @@ impl Replacement {
         } else {
             None
         };
-        let mut claimed = false;
-        let result = guarded::take(&target, self.current, |held| {
-            claimed = true;
+        guarded::take_retryable(&target, &mut self.current, |held| {
             if cancel.load(Ordering::Relaxed) {
                 return Err(FsError::Cancelled);
             }
@@ -82,17 +80,7 @@ impl Replacement {
                     retained.display()
                 )
             }))
-        });
-        // A successful rollback changed ctime. Keep the same Undo retryable
-        // only if all other evidence still matches the claimed file.
-        if result.is_err()
-            && claimed
-            && let Ok(stamp) = Stamp::read(&target)
-            && stamp.same_after_move(self.current)
-        {
-            self.current = stamp;
-        }
-        result
+        })
     }
 }
 

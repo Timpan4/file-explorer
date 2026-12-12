@@ -297,7 +297,7 @@ fn verify_tree(
 
 fn undo_entry(
     path: &Path,
-    stamp: Stamp,
+    stamp: &mut Stamp,
     back: Option<&Path>,
     tree: Option<&BTreeMap<PathBuf, Stamp>>,
     cancel: &CancelFlag,
@@ -315,11 +315,11 @@ fn undo_entry(
         ));
     }
     let bin = if to.is_none() {
-        Some(Bin::for_entry(path, stamp)?)
+        Some(Bin::for_entry(path, *stamp)?)
     } else {
         None
     };
-    guarded::take(path, stamp, |slot| {
+    guarded::take_retryable(path, stamp, |slot| {
         if let Some(tree) = tree {
             verify_tree(slot, tree, true, cancel)?;
         }
@@ -524,7 +524,7 @@ impl Undo {
                     }
                     undo_entry(
                         &edit.path,
-                        edit.stamp,
+                        &mut edit.stamp,
                         edit.previous.as_deref(),
                         None,
                         cancel,
@@ -553,19 +553,25 @@ impl Undo {
                     entry.finish_restore()?;
                     continue;
                 }
-                Step::Recreate(path, mode) => {
-                    use std::os::unix::fs::DirBuilderExt as _;
-                    fs::DirBuilder::new().mode(*mode & 0o777).create(path)?;
-                }
+                Step::Recreate(path, mode) => guarded::recreate(path, *mode)?,
                 Step::Transfer {
                     destination,
                     source,
                     stamps,
                 } => {
-                    let stamp = *stamps
+                    let mut stamp = *stamps
                         .get(Path::new(""))
                         .ok_or(FsError::InvalidName("missing undo identity"))?;
-                    undo_entry(destination, stamp, source.as_deref(), Some(stamps), cancel)?;
+                    if let Err(error) = undo_entry(
+                        destination,
+                        &mut stamp,
+                        source.as_deref(),
+                        Some(stamps),
+                        cancel,
+                    ) {
+                        stamps.insert(PathBuf::new(), stamp);
+                        return Err(error);
+                    }
                 }
             }
             self.steps.pop();
