@@ -431,6 +431,25 @@ fn cross_device_replace_and_undo() {
         assert_eq!(fs::read(&source).unwrap(), b"new");
         assert_eq!(fs::read(&dest).unwrap(), b"old");
         assert!(!undo.available());
+
+        let regular = from.join(format!("{name}-move"));
+        let moved = to.join(format!("{name}-move"));
+        fs::write(&regular, b"ordinary move").unwrap();
+        let request = TransferRequest {
+            sources: vec![regular.clone()],
+            ..request
+        };
+        let (reports, mut undo) =
+            execute_recoverable(&request, &cancel, |_| {}, |_, _, _| ConflictChoice::Skip);
+        assert!(
+            matches!(reports[0].outcome, ItemOutcome::Completed { .. }),
+            "{reports:?}"
+        );
+        assert!(!regular.exists());
+        assert_eq!(fs::read(&moved).unwrap(), b"ordinary move");
+        undo.execute(&cancel).unwrap();
+        assert_eq!(fs::read(&regular).unwrap(), b"ordinary move");
+        assert!(!moved.exists());
     }
 }
 

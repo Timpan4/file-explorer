@@ -1,21 +1,14 @@
 #[cfg(target_os = "linux")]
 use crate::CancelFlag;
 use crate::FsError;
+#[cfg(not(target_os = "linux"))]
 use file_explorer_core::ItemOutcome;
 use std::path::Path;
 
+#[cfg(not(target_os = "linux"))]
 pub(super) fn trash_item(source: &Path) -> Result<ItemOutcome, FsError> {
     ::trash::delete(source).map_err(|error| FsError::Trash(error.to_string()))?;
     Ok(ItemOutcome::Completed { dest: None })
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn retire(source: &Path, cancel: &CancelFlag) -> Result<(), FsError> {
-    super::check_cancel(cancel)?;
-    require_rename_to_trash(source).map_err(|error| FsError::Trash(error.to_string()))?;
-    super::check_cancel(cancel)?;
-    trash_item(source)?;
-    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -24,55 +17,20 @@ pub(super) fn retire_checked(
     original: &Path,
     stamp: crate::recovery::Stamp,
     cancel: &CancelFlag,
-) -> Result<(), FsError> {
+) -> Result<std::path::PathBuf, FsError> {
     use crate::recovery::{Bin, guarded};
     super::check_cancel(cancel)?;
-    // Bin checks its selected mount and never falls back to copying.
-    let bin = Bin::for_entry(original, stamp)?;
+    let bin = Bin::for_entry(original, stamp).map_err(|error| {
+        FsError::Trash(format!(
+            "cannot trash {} using a same-mount rename. {error}",
+            original.display()
+        ))
+    })?;
     guarded::take(anchored, stamp, |slot| {
         super::check_cancel(cancel)?;
         bin.store(slot)
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn require_rename_to_trash(source: &Path) -> std::io::Result<()> {
-    use crate::recovery::mount_id;
-    use rustix::fs::AtFlags;
-    use std::{env, io, path};
-
-    fn enclosing_mount(mut path: &Path) -> io::Result<u64> {
-        loop {
-            match mount_id(path, AtFlags::empty()) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    path = path.parent().ok_or(error)?;
-                }
-                result => return result,
-            }
-        }
-    }
-
-    let data_home = env::var_os("XDG_DATA_HOME")
-        .filter(|value| !value.is_empty())
-        .map(path::PathBuf::from)
-        .or_else(|| {
-            env::var_os("HOME")
-                .filter(|value| !value.is_empty())
-                .map(|home| path::PathBuf::from(home).join(".local/share"))
-        })
-        .ok_or_else(|| io::Error::other("could not locate the home Trash"))?;
-    let home_trash = path::absolute(data_home.join("Trash"))?;
-    let source_mount = mount_id(source, AtFlags::SYMLINK_NOFOLLOW)?;
-    // The trash crate can fall back from per-volume Trash to copy-and-remove
-    // into the home Trash. A failed tree removal can leave a partial source.
-    if source_mount != enclosing_mount(&home_trash)?
-        || source_mount != enclosing_mount(&home_trash.join("files"))?
-    {
-        return Err(io::Error::other(
-            "cannot guarantee a same-mount rename to Trash",
-        ));
-    }
-    Ok(())
+    })?;
+    Ok(bin.original)
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -133,6 +91,14 @@ mod tests {
     }
 
     fn check_explicit_trash(root: &Path) {
+        let swapped = root.join("swapped");
+        fs::write(&swapped, "original").unwrap();
+        let stamp = crate::recovery::Stamp::read(&swapped).unwrap();
+        fs::rename(&swapped, root.join("before")).unwrap();
+        fs::write(&swapped, "unrelated").unwrap();
+        assert!(super::retire_checked(&swapped, &swapped, stamp, &CancelFlag::default()).is_err());
+        assert_eq!(fs::read(&swapped).unwrap(), b"unrelated");
+
         let source_folder = root.join("sources");
         fs::create_dir(&source_folder).unwrap();
         let first = source_folder.join("first");

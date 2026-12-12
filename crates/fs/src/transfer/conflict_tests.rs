@@ -81,6 +81,7 @@ fn a_blocked_rollback_keeps_the_restore_step_and_reports_the_changed_parent() {
     let error = job.rollback_replacement(
         &target,
         folder,
+        Stamp::read(folder).unwrap().id,
         old,
         io::Error::other("publication failed").into(),
     );
@@ -94,4 +95,46 @@ fn a_blocked_rollback_keeps_the_restore_step_and_reports_the_changed_parent() {
     undo.execute(&cancel).unwrap();
     assert_eq!(fs::read(&target).unwrap(), b"old");
     assert!(!undo.available());
+
+    // An empty replacement of the *parent* must not accept restoration, even
+    // when the original filename happens to be free in that directory.
+    let parent = folder.join("original-parent");
+    let away = folder.join("renamed");
+    fs::create_dir(&parent).unwrap();
+    let original = parent.join("old-file");
+    fs::write(&original, b"prior").unwrap();
+    let prior = Stamp::read(&original).unwrap();
+    let approved = Stamp::read(&parent).unwrap().id;
+    let bin = Bin::for_entry(&original, prior).unwrap();
+    guarded::take(&original, prior, |slot| bin.store(slot)).unwrap();
+    fs::rename(&parent, &away).unwrap();
+    fs::create_dir(&parent).unwrap();
+    let mut job = Job {
+        kind: TransferKind::Copy,
+        cancel: &cancel,
+        copied: &mut |_| {},
+        conflict: &mut |_, _, _| unreachable!(),
+        undo: &mut undo,
+        changed: &mut changed,
+        merged_children: &mut merged_children,
+    };
+    let error = job.rollback_replacement(
+        &original,
+        &parent,
+        approved,
+        prior,
+        io::Error::other("folder moved").into(),
+    );
+    assert!(
+        error.to_string().contains("Prior version in Trash"),
+        "{error}"
+    );
+    assert!(!original.exists());
+    assert!(undo.execute(&cancel).is_err());
+    assert!(undo.available());
+    assert!(!original.exists());
+    fs::remove_dir(&parent).unwrap();
+    fs::rename(&away, &parent).unwrap();
+    undo.execute(&cancel).unwrap();
+    assert_eq!(fs::read(original).unwrap(), b"prior");
 }

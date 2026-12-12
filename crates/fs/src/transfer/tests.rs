@@ -356,3 +356,55 @@ fn archive_member_sources_and_destinations_are_read_only_but_archives_are_files(
         b"content"
     );
 }
+
+#[test]
+fn a_new_arrival_before_undo_registration_is_never_this_transfers_output() {
+    for kind in [TransferKind::Copy, TransferKind::Move] {
+        let home = tempfile::tempdir().unwrap();
+        let source = home.path().join("entry");
+        let target = home.path().join("to");
+        fs::create_dir(&target).unwrap();
+        fs::write(&source, "selected").unwrap();
+        let original = crate::recovery::Stamp::read(&source).unwrap();
+        let result = transfer_item(
+            kind,
+            (&source, original),
+            Some(&target),
+            None,
+            &CancelFlag::default(),
+            &mut |_| {},
+            &mut |_| panic!("no collision"),
+        )
+        .unwrap();
+        let published = target.join("entry");
+        let saved = target.join("moved");
+        fs::rename(&published, &saved).unwrap();
+        fs::write(&published, "arrival").unwrap();
+        let mut undo = Undo::default();
+        assert!(
+            matches!(result.record(&source, &mut undo), Err(FsError::PublishedElsewhere(path)) if path == published)
+        );
+        assert!(!undo.available());
+        assert_eq!(fs::read(&published).unwrap(), b"arrival");
+        assert_eq!(fs::read(&saved).unwrap(), b"selected");
+    }
+}
+
+#[test]
+fn conflict_lookup_errors_name_the_destination_that_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("a");
+    let file = dir.path().join("file");
+    fs::write(&source, "data").unwrap();
+    fs::write(&file, "existing").unwrap();
+    let request = request(TransferKind::Copy, vec![source], Some(&file));
+    let reports = execute_transfer(&request, &CancelFlag::default(), |_| {}, never_conflicts);
+    let ItemOutcome::Failed { message } = &reports[0].outcome else {
+        panic!("{reports:?}")
+    };
+    assert!(
+        message.contains(&file.join("a").display().to_string()),
+        "{message}"
+    );
+    assert_eq!(fs::read(&file).unwrap(), b"existing");
+}

@@ -117,9 +117,9 @@ impl Job<'_> {
         let source_meta = selected.symlink_metadata()?;
         let source_stamp = Stamp::from(&source_meta);
         if self.kind == TransferKind::Trash {
-            let result = trash::trash_item(source)?;
-            self.undo.trashed(source.to_owned(), source_stamp);
-            return Ok(result);
+            let original = trash::retire_checked(selected, source, source_stamp, self.cancel)?;
+            self.undo.trashed(original, source_stamp);
+            return Ok(ItemOutcome::Completed { dest: None });
         }
         let mut keep_both = None;
         if self.kind != TransferKind::Duplicate
@@ -128,7 +128,18 @@ impl Job<'_> {
             let dest = folder.join(name);
             let dest_anchor = parents.map(|(_, to)| fd_path(to).join(name));
             let existing_path = dest_anchor.as_deref().unwrap_or(&dest);
-            if let Ok(existing) = existing_path.symlink_metadata() {
+            let existing = match existing_path.symlink_metadata() {
+                Ok(metadata) => Some(metadata),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!("Cannot check {}. {error}", dest.display()),
+                    )
+                    .into());
+                }
+            };
+            if let Some(existing) = existing {
                 let stamp = Stamp::from(&existing);
                 let same = source_stamp.id == stamp.id;
                 let is_move = self.kind == TransferKind::Move;
@@ -207,7 +218,7 @@ impl Job<'_> {
             .or(parents);
         let outcome = transfer_item(
             self.kind,
-            source,
+            (source, source_stamp),
             folder,
             approved,
             self.cancel,
@@ -220,31 +231,7 @@ impl Job<'_> {
                 }
             },
         )?;
-        let parent = approved.map(|(_, to)| to);
-        match &outcome {
-            ItemOutcome::Completed { dest: Some(dest) } => {
-                self.record(source, dest, source_stamp, parent)
-            }
-            ItemOutcome::CopiedSourceRetained { dest, .. } => {
-                self.undo.transferred(dest, None, parent, self.cancel)
-            }
-            _ => {}
-        }
-        Ok(outcome)
-    }
-
-    fn record(&mut self, source: &Path, dest: &Path, stamp: Stamp, parent: Option<&fs::File>) {
-        let moving = self.kind == TransferKind::Move;
-        let cross = moving && Stamp::read(dest).is_ok_and(|new| new.id != stamp.id);
-        if cross {
-            self.undo.trashed(source.to_owned(), stamp);
-        }
-        self.undo.transferred(
-            dest,
-            (moving && !cross).then(|| source.to_owned()),
-            parent,
-            self.cancel,
-        );
+        outcome.record(source, self.undo)
     }
 
     fn replace(
@@ -279,14 +266,14 @@ impl Job<'_> {
             let staging = fs::File::open(temp.path())?;
             let result = transfer_item(
                 TransferKind::Copy,
-                source,
+                (source, source_stamp),
                 Some(temp.path()),
                 Some((&from.directory, &staging)),
                 self.cancel,
                 &mut self.copied,
                 &mut |_| ConflictChoice::Skip,
             )?;
-            let ItemOutcome::Completed { dest: Some(_) } = result else {
+            let super::linux::Transfer::Published { .. } = result else {
                 return Err(io::Error::other("cannot stage replacement").into());
             };
             let path = temp.path().join(name);
@@ -308,6 +295,7 @@ impl Job<'_> {
                 (path.as_path(), *stamp)
             });
         let published = pin(replacement, expected)?;
+        let folder_id = Stamp::from(&guard.directory.metadata()?).id;
         let bin = Bin::for_entry(&original, old)?;
         guarded::take(&target, old, |slot| {
             guard.verify()?;
@@ -327,25 +315,27 @@ impl Job<'_> {
             })
         };
         if let Err(error) = publish() {
-            return Err(self.rollback_replacement(&original, guard.path, old, error));
+            return Err(self.rollback_replacement(&original, guard.path, folder_id, old, error));
         }
         if self.kind == TransferKind::Move && !direct {
-            let retire = || -> Result<(), FsError> {
+            let retire = || -> Result<std::path::PathBuf, FsError> {
                 fs::File::open(&folder)?.sync_all()?;
                 guard.verify()?;
                 from.verify()?;
                 source_stamp.check(&selected)?;
                 trash::retire_checked(&selected, source, source_stamp, self.cancel)
             };
-            if let Err(error) = retire() {
-                self.undo.replaced(&original, old, &published, None);
-                return Ok(ItemOutcome::CopiedSourceRetained {
-                    source: source.into(),
-                    dest: dest.into(),
-                    reason: error.to_string(),
-                });
+            match retire() {
+                Ok(path) => self.undo.trashed(path, source_stamp),
+                Err(error) => {
+                    self.undo.replaced(&original, old, &published, None);
+                    return Ok(ItemOutcome::CopiedSourceRetained {
+                        source: source.into(),
+                        dest: dest.into(),
+                        reason: error.to_string(),
+                    });
+                }
             }
-            self.undo.trashed(source.to_owned(), source_stamp);
         }
         self.undo.replaced(
             &original,
@@ -362,15 +352,17 @@ impl Job<'_> {
         &mut self,
         original: &Path,
         folder: &Path,
+        folder_id: (u64, u64),
         old: Stamp,
         error: FsError,
     ) -> FsError {
         let mut restore = Undo::default();
-        restore.trashed(original.to_owned(), old);
+        restore.trashed_in(original.to_owned(), old, Some(folder_id));
         if let Err(reason) = restore.execute(&CancelFlag::default()) {
             self.changed.insert(folder.to_owned());
             let prior = if restore.available() {
-                self.undo.trashed(original.to_owned(), old);
+                self.undo
+                    .trashed_in(original.to_owned(), old, Some(folder_id));
                 "Prior version in Trash"
             } else {
                 "Prior version restored"

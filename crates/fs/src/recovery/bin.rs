@@ -70,7 +70,7 @@ fn open_bin(path: &Path, mount: u64) -> io::Result<File> {
 }
 
 pub(crate) struct Bin {
-    original: PathBuf,
+    pub(crate) original: PathBuf,
     files: File,
     info: File,
 }

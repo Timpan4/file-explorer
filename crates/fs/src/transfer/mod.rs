@@ -214,15 +214,64 @@ mod linux {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
     use std::path::PathBuf;
 
+    use crate::recovery::{OutputProof, Stamp as Original};
+
+    pub(super) enum Effect {
+        Copied,
+        Renamed,
+        Retired(PathBuf, Original),
+        Retained(String),
+    }
+
+    pub(super) enum Transfer {
+        Skipped,
+        Published {
+            dest: PathBuf,
+            proof: OutputProof,
+            effect: Effect,
+        },
+    }
+
+    impl Transfer {
+        pub(super) fn record(self, source: &Path, undo: &mut Undo) -> Result<ItemOutcome, FsError> {
+            let Self::Published {
+                dest,
+                proof,
+                effect,
+            } = self
+            else {
+                return Ok(ItemOutcome::Skipped);
+            };
+            let back = match effect {
+                Effect::Renamed => Some(source.to_owned()),
+                Effect::Copied => None,
+                Effect::Retired(original, stamp) => {
+                    undo.trashed(original, stamp);
+                    None
+                }
+                Effect::Retained(reason) => {
+                    undo.published(dest.clone(), None, proof)?;
+                    return Ok(ItemOutcome::CopiedSourceRetained {
+                        source: source.to_owned(),
+                        dest,
+                        reason,
+                    });
+                }
+            };
+            undo.published(dest.clone(), back, proof)?;
+            Ok(ItemOutcome::Completed { dest: Some(dest) })
+        }
+    }
+
     pub(super) fn transfer_item(
         kind: TransferKind,
-        source: &Path,
+        (source, original): (&Path, Original),
         destination: Option<&Path>,
         approved: Option<(&File, &File)>,
         cancel: &CancelFlag,
         copied: &mut impl FnMut(u64),
         conflict: &mut impl FnMut(&Path) -> ConflictChoice,
-    ) -> Result<ItemOutcome, FsError> {
+    ) -> Result<Transfer, FsError> {
         let name = source
             .file_name()
             .ok_or(FsError::InvalidName("source must name a file or folder"))?;
@@ -246,6 +295,9 @@ mod linux {
             .map_err(io::Error::from)?,
         );
         let metadata = pinned.metadata()?;
+        if Original::from(&metadata) != original {
+            return Err(io::Error::other("source changed before transfer").into());
+        }
         let folder = if kind == TransferKind::Duplicate {
             parent
         } else {
@@ -257,7 +309,7 @@ mod linux {
         if kind == TransferKind::Move
             && identity(&source_folder.dir.metadata()?) == destination_identity
         {
-            return Ok(ItemOutcome::Skipped);
+            return Ok(Transfer::Skipped);
         }
         if metadata.is_dir() {
             destination.reject_ancestor(&metadata)?;
@@ -265,7 +317,8 @@ mod linux {
 
         let mut target = Target::new(&destination, name, metadata.is_dir());
         let cross_device = kind == TransferKind::Move;
-        if cross_device {
+        if cross_device && metadata.dev() == destination_identity.0 {
+            let proof = OutputProof::prepare(pinned.try_clone()?, cancel)?;
             // A prompt can wait while another process replaces `name`; `pinned`
             // keeps the replacement from taking the selected identity. The check
             // narrows that window; no syscall closes it between the check and the
@@ -280,11 +333,16 @@ mod linux {
             };
             match target.claim(&anchored, cancel, conflict, still_source) {
                 Err(FsError::Io(error)) if error.kind() == io::ErrorKind::CrossesDevices => {}
-                result => {
-                    return result
-                        .map(published)
-                        .map_err(|error| at_target(&target, error));
+                Ok(Some(dest)) => {
+                    let proof = proof.published(&dest)?;
+                    return Ok(Transfer::Published {
+                        dest,
+                        proof,
+                        effect: Effect::Renamed,
+                    });
                 }
+                Ok(None) => return Ok(Transfer::Skipped),
+                Err(error) => return Err(at_target(&target, error)),
             }
         }
         // The preliminary lookup avoids copying an item the user intends to skip.
@@ -292,7 +350,7 @@ mod linux {
         if (kind == TransferKind::Duplicate || target.exists()?)
             && !target.resolve_collision(cancel, conflict)?
         {
-            return Ok(ItemOutcome::Skipped);
+            return Ok(Transfer::Skipped);
         }
         let staging =
             Staging::new(&destination, cancel).map_err(|error| at_target(&target, error))?;
@@ -309,44 +367,42 @@ mod linux {
             copy.revalidate()?;
             staging.sync().map_err(|error| at_target(&target, error))?;
         }
+        let output = File::from(
+            rustix::fs::open(
+                &staged,
+                OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )
+            .map_err(io::Error::from)?,
+        );
+        let proof = OutputProof::prepare(output, cancel)?;
         let Some(dest) = target
             .claim(&staged, cancel, conflict, || Ok(()))
             .map_err(|error| at_target(&target, error))?
         else {
-            return Ok(ItemOutcome::Skipped);
+            return Ok(Transfer::Skipped);
         };
-        if cross_device {
-            let retire = || -> Result<(), FsError> {
+        let proof = proof.published(&dest)?;
+        let effect = if cross_device {
+            let retire = || -> Result<PathBuf, FsError> {
                 check_cancel(cancel)?;
                 destination.sync().map_err(|error| at_path(&dest, error))?;
                 copy.revalidate()?;
-                if approved.is_some() {
-                    trash::retire_checked(
-                        &anchored,
-                        &source_path,
-                        crate::recovery::Stamp::from(&metadata),
-                        cancel,
-                    )
-                } else {
-                    trash::retire(&source_path, cancel)
-                }
+                proof.verify(&dest)?;
+                trash::retire_checked(&anchored, &source_path, original, cancel)
             };
-            if let Err(error) = retire() {
-                return Ok(ItemOutcome::CopiedSourceRetained {
-                    source: source.to_path_buf(),
-                    dest,
-                    reason: error.to_string(),
-                });
+            match retire() {
+                Ok(original_path) => Effect::Retired(original_path, original),
+                Err(error) => Effect::Retained(error.to_string()),
             }
-        }
-        Ok(ItemOutcome::Completed { dest: Some(dest) })
-    }
-
-    fn published(dest: Option<PathBuf>) -> ItemOutcome {
-        match dest {
-            Some(dest) => ItemOutcome::Completed { dest: Some(dest) },
-            None => ItemOutcome::Skipped,
-        }
+        } else {
+            Effect::Copied
+        };
+        Ok(Transfer::Published {
+            dest,
+            proof,
+            effect,
+        })
     }
 
     struct CopyTree<'a, F> {

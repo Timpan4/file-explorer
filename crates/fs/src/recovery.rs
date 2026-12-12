@@ -203,6 +203,7 @@ enum Step {
     Restore {
         original: PathBuf,
         id: (u64, u64),
+        parent_id: Option<(u64, u64)>,
     },
     Transfer {
         destination: PathBuf,
@@ -435,47 +436,23 @@ impl Undo {
         self.incomplete = true;
     }
     pub(crate) fn trashed(&mut self, original: PathBuf, stamp: Stamp) {
+        self.trashed_in(original, stamp, None);
+    }
+    pub(crate) fn trashed_in(
+        &mut self,
+        original: PathBuf,
+        stamp: Stamp,
+        parent_id: Option<(u64, u64)>,
+    ) {
         self.steps.push(Step::Restore {
             original,
+            parent_id,
             id: stamp.id,
         });
     }
     pub(crate) fn removed_dir(&mut self, path: PathBuf, mode: u32) {
         self.steps.push(Step::Recreate(path, mode));
     }
-    pub(crate) fn transferred(
-        &mut self,
-        destination: &Path,
-        source: Option<PathBuf>,
-        parent: Option<&fs::File>,
-        cancel: &CancelFlag,
-    ) {
-        if self.incomplete {
-            return;
-        }
-        let anchored = parent
-            .zip(destination.file_name())
-            .map(|(dir, name)| fd_path(dir).join(name));
-        let path = anchored.as_deref().unwrap_or(destination);
-        let Ok(stamps) = snapshot(path, MAX_STAMPS.saturating_sub(self.entries), cancel) else {
-            self.invalidate();
-            return;
-        };
-        if !stamps
-            .get(Path::new(""))
-            .is_some_and(|stamp| stamp.check(destination).is_ok())
-        {
-            self.invalidate();
-            return;
-        }
-        self.entries += stamps.len();
-        self.steps.push(Step::Transfer {
-            destination: destination.to_owned(),
-            source,
-            stamps,
-        });
-    }
-
     pub fn affected(&self) -> Vec<PathBuf> {
         let mut paths = Vec::new();
         for step in &self.steps {
@@ -545,7 +522,7 @@ impl Undo {
                 return Err(FsError::Cancelled);
             }
             match step {
-                Step::Restore { original, id } => restore_entry(original, *id)?.verify()?,
+                Step::Restore { original, id, .. } => restore_entry(original, *id)?.verify()?,
                 Step::Replace(replacement) => {
                     let prior = restore_entry(&replacement.destination, replacement.previous.id)?;
                     prior.verify()?;
@@ -597,9 +574,23 @@ impl Undo {
                     cleanup?;
                     continue;
                 }
-                Step::Restore { original, id } => {
+                Step::Restore {
+                    original,
+                    id,
+                    parent_id,
+                } => {
                     let entry = restore_entry(original, *id)?;
-                    entry.restore_payload()?;
+                    if let Some(expected) = *parent_id {
+                        let (parent, target) = guarded::target(original, false)?;
+                        if Stamp::from(&parent.metadata()?).id != expected {
+                            return Err(
+                                io::Error::other("original destination directory changed").into()
+                            );
+                        }
+                        entry.restore_to(&parent, &target)?;
+                    } else {
+                        entry.restore_payload()?;
+                    }
                     // Publication committed. A metadata error must not replay the move.
                     self.steps.pop();
                     entry.finish_restore()?;
