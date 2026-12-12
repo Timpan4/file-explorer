@@ -27,7 +27,7 @@ pub(super) fn retire_checked(
 ) -> Result<(), FsError> {
     use crate::recovery::{Bin, guarded};
     super::check_cancel(cancel)?;
-    require_rename_to_trash(original).map_err(|error| FsError::Trash(error.to_string()))?;
+    // Bin checks its selected mount and never falls back to copying.
     let bin = Bin::for_entry(original, stamp)?;
     guarded::take(anchored, stamp, |slot| {
         super::check_cancel(cancel)?;
@@ -37,16 +37,9 @@ pub(super) fn retire_checked(
 
 #[cfg(target_os = "linux")]
 fn require_rename_to_trash(source: &Path) -> std::io::Result<()> {
-    use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
+    use crate::recovery::mount_id;
+    use rustix::fs::AtFlags;
     use std::{env, io, path};
-
-    fn mount_id(path: &Path, flags: AtFlags) -> io::Result<u64> {
-        let info = statx(CWD, path, flags, StatxFlags::MNT_ID)?;
-        if !StatxFlags::from_bits_retain(info.stx_mask).contains(StatxFlags::MNT_ID) {
-            return Err(io::Error::other("filesystem mount identity is unavailable"));
-        }
-        Ok(info.stx_mnt_id)
-    }
 
     fn enclosing_mount(mut path: &Path) -> io::Result<u64> {
         loop {

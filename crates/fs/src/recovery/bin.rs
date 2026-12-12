@@ -6,12 +6,22 @@ use crate::{
     transfer::publish::{fd_path, rename_noreplace},
 };
 use file_explorer_core::clipboard_formats::file_uri;
+use rustix::fs::AtFlags;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-fn trash_root(original: &Path, dev: u64) -> io::Result<PathBuf> {
+pub(crate) fn mount_id(path: &Path, flags: AtFlags) -> io::Result<u64> {
+    use rustix::fs::{CWD, StatxFlags, statx};
+    let info = statx(CWD, path, flags, StatxFlags::MNT_ID)?;
+    if !StatxFlags::from_bits_retain(info.stx_mask).contains(StatxFlags::MNT_ID) {
+        return Err(io::Error::other("filesystem mount identity is unavailable"));
+    }
+    Ok(info.stx_mnt_id)
+}
+
+fn trash_root(original: &Path, mount: u64) -> io::Result<PathBuf> {
     let data = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -19,8 +29,8 @@ fn trash_root(original: &Path, dev: u64) -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("cannot locate the home Trash"))?;
     let home = data.join("Trash");
     for parent in home.ancestors() {
-        match parent.metadata() {
-            Ok(meta) if meta.dev() == dev => return Ok(home),
+        match mount_id(parent, AtFlags::empty()) {
+            Ok(id) if id == mount => return Ok(home),
             Ok(_) => break,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
@@ -29,7 +39,7 @@ fn trash_root(original: &Path, dev: u64) -> io::Result<PathBuf> {
     let top = original
         .ancestors()
         .skip(1)
-        .take_while(|dir| dir.metadata().is_ok_and(|m| m.dev() == dev))
+        .take_while(|dir| mount_id(dir, AtFlags::empty()).is_ok_and(|id| id == mount))
         .last()
         .ok_or_else(|| io::Error::other("cannot locate the drive Trash"))?;
     let uid = rustix::process::geteuid().as_raw();
@@ -44,12 +54,12 @@ fn trash_root(original: &Path, dev: u64) -> io::Result<PathBuf> {
     }
 }
 
-fn open_bin(path: &Path, dev: u64) -> io::Result<File> {
+fn open_bin(path: &Path, mount: u64) -> io::Result<File> {
     let dir = guarded::directory(path, true)?;
     let stat = dir.metadata()?;
     if stat.uid() != rustix::process::geteuid().as_raw()
         || stat.mode() & 0o022 != 0
-        || stat.dev() != dev
+        || mount_id(&fd_path(&dir), AtFlags::empty())? != mount
     {
         return Err(io::Error::other(format!(
             "cannot use Trash directory {}",
@@ -75,13 +85,15 @@ impl Bin {
             path.file_name()
                 .ok_or_else(|| io::Error::other("missing file name"))?,
         );
-        let root = trash_root(&original, stamp.id.0)?;
+        stamp.check(&original)?;
+        let mount = mount_id(&original, AtFlags::SYMLINK_NOFOLLOW)?;
+        let root = trash_root(&original, mount)?;
         if original.starts_with(&root) || root.starts_with(&original) {
             return Err(io::Error::other("cannot put Trash inside itself"));
         }
-        let _root = open_bin(&root, stamp.id.0)?;
-        let files = open_bin(&root.join("files"), stamp.id.0)?;
-        let info = open_bin(&root.join("info"), stamp.id.0)?;
+        let _root = open_bin(&root, mount)?;
+        let files = open_bin(&root.join("files"), mount)?;
+        let info = open_bin(&root.join("info"), mount)?;
         Ok(Self {
             original,
             files,

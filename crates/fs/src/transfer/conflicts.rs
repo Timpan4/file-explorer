@@ -82,6 +82,7 @@ pub(super) struct Job<'a> {
     pub conflict: &'a mut dyn FnMut(&Path, &Path, Option<ConflictChoice>) -> ConflictChoice,
     pub undo: &'a mut Undo,
     pub changed: &'a mut std::collections::BTreeSet<std::path::PathBuf>,
+    pub merged_children: &'a mut bool,
 }
 
 impl Job<'_> {
@@ -232,7 +233,9 @@ impl Job<'_> {
         let selected = fd_path(&from.directory).join(source_name);
         let folder = fd_path(&guard.directory);
         let target = folder.join(name);
-        let direct = self.kind == TransferKind::Move && source_stamp.id.0 == old.id.0;
+        let mount =
+            |path: &Path| crate::recovery::mount_id(path, rustix::fs::AtFlags::SYMLINK_NOFOLLOW);
+        let direct = self.kind == TransferKind::Move && mount(&selected)? == mount(&target)?;
         let staged = if direct {
             None
         } else {
@@ -264,6 +267,12 @@ impl Job<'_> {
         from.verify()?;
         source_stamp.check(&selected)?;
         old.check(&target)?;
+        let (replacement, expected) = staged
+            .as_ref()
+            .map_or((selected.as_path(), source_stamp), |(_, path, stamp)| {
+                (path.as_path(), *stamp)
+            });
+        let published = pin(replacement, expected)?;
         let bin = Bin::for_entry(&original, old)?;
         guarded::take(&target, old, |slot| {
             guard.verify()?;
@@ -271,11 +280,6 @@ impl Job<'_> {
             source_stamp.check(&selected)?;
             bin.store(slot)
         })?;
-        let (replacement, expected) = staged
-            .as_ref()
-            .map_or((selected.as_path(), source_stamp), |(_, path, stamp)| {
-                (path.as_path(), *stamp)
-            });
         let publish = || -> Result<(), FsError> {
             guard.verify()?;
             from.verify()?;
@@ -291,15 +295,21 @@ impl Job<'_> {
             let mut restore = Undo::default();
             restore.trashed(original.clone(), old);
             if let Err(reason) = restore.execute(&CancelFlag::default()) {
+                self.changed.insert(guard.path.to_owned());
+                let prior = if restore.available() {
+                    self.undo.trashed(original.clone(), old);
+                    "Prior version in Trash"
+                } else {
+                    "Prior version restored"
+                };
                 return Err(io::Error::other(format!(
-                    "Cannot publish {}. {error}. Prior version in Trash. {reason}",
+                    "Cannot publish {}. {error}. {prior}. {reason}",
                     dest.display()
                 ))
                 .into());
             }
             return Err(error);
         }
-        self.undo.trashed(original.clone(), old);
         if self.kind == TransferKind::Move && !direct {
             let retire = || -> Result<(), FsError> {
                 fs::File::open(&folder)?.sync_all()?;
@@ -309,15 +319,21 @@ impl Job<'_> {
                 trash::retire_checked(&selected, source, source_stamp, self.cancel)
             };
             if let Err(error) = retire() {
-                self.undo.transferred(&original, None, self.cancel);
+                self.undo.replaced(&original, old, &published, None);
                 return Ok(ItemOutcome::CopiedSourceRetained {
                     source: source.into(),
                     dest: dest.into(),
                     reason: error.to_string(),
                 });
             }
+            self.undo.trashed(source.to_owned(), source_stamp);
         }
-        self.record(source, &original, source_stamp);
+        self.undo.replaced(
+            &original,
+            old,
+            &published,
+            direct.then(|| source.to_owned()),
+        );
         Ok(ItemOutcome::Completed {
             dest: Some(original),
         })
@@ -356,6 +372,7 @@ impl Job<'_> {
                 outcome,
                 ItemOutcome::Completed { .. } | ItemOutcome::CopiedSourceRetained { .. }
             ) {
+                *self.merged_children = true;
                 self.changed.insert(dest.to_owned());
                 if self.kind == TransferKind::Move {
                     self.changed.insert(source.to_owned());

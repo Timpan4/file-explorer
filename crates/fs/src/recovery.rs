@@ -3,10 +3,12 @@ mod bin;
 pub(crate) mod guarded;
 mod inline;
 mod purge;
+mod replacement;
 use crate::transfer::publish::{fd_path, rename_noreplace};
 use crate::{CancelFlag, FsError};
-pub(crate) use bin::Bin;
+pub(crate) use bin::{Bin, mount_id};
 pub use purge::trash_entries;
+use replacement::Replacement;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -129,6 +131,11 @@ impl TrashEntry {
     fn restore_payload(&self) -> Result<(), FsError> {
         self.verify()?;
         let (parent, target) = guarded::target(&self.original, self.original_parent.is_none())?;
+        self.restore_to(&parent, &target)
+    }
+
+    fn restore_to(&self, parent: &fs::File, target: &Path) -> Result<(), FsError> {
+        self.verify()?;
         if self
             .original_parent
             .is_some_and(|id| !parent.metadata().is_ok_and(|m| Stamp::from(&m).id == id))
@@ -141,7 +148,7 @@ impl TrashEntry {
         let (_files, source) = guarded::target(&self.file, false)?;
         guarded::take(&source, self.stamp, |slot| {
             self.info_stamp.check(&self.info)?;
-            rename_noreplace(slot, &target)?;
+            rename_noreplace(slot, target)?;
             Ok(())
         })
     }
@@ -191,6 +198,7 @@ pub struct EntryEdit {
 #[derive(Debug)]
 enum Step {
     Inline(EntryEdit),
+    Replace(Box<Replacement>),
     Mode(crate::properties::Permissions, u32),
     Restore {
         original: PathBuf,
@@ -410,6 +418,10 @@ impl Undo {
         for step in &self.steps {
             match step {
                 Step::Inline(edit) => paths.push(&edit.path),
+                Step::Replace(replacement) => {
+                    paths.push(&replacement.destination);
+                    paths.extend(&replacement.back);
+                }
                 Step::Mode(entry, _) => paths.push(&entry.path),
                 Step::Restore { original, .. } | Step::Recreate(original, _) => {
                     paths.push(original)
@@ -434,7 +446,11 @@ impl Undo {
         if !self.available() {
             return Err(FsError::InvalidName("no complete operation to undo"));
         }
-        let trash = if self.steps.iter().any(|s| matches!(s, Step::Restore { .. })) {
+        let trash = if self
+            .steps
+            .iter()
+            .any(|s| matches!(s, Step::Restore { .. } | Step::Replace(_)))
+        {
             records()?
         } else {
             Vec::new()
@@ -465,11 +481,21 @@ impl Undo {
             if cancel.load(Ordering::Relaxed) {
                 return Err(FsError::Cancelled);
             }
-            if let Step::Restore { original, id } = step {
-                restore_entry(original, *id)?.verify()?;
+            match step {
+                Step::Restore { original, id } => restore_entry(original, *id)?.verify()?,
+                Step::Replace(replacement) => {
+                    let prior = restore_entry(&replacement.destination, replacement.previous.id)?;
+                    prior.verify()?;
+                    if !prior.stamp.same_after_move(replacement.previous) {
+                        return Err(
+                            io::Error::other("the previous version changed in Trash").into()
+                        );
+                    }
+                }
+                _ => {}
             }
         }
-        while let Some(step) = self.steps.last() {
+        while let Some(step) = self.steps.last_mut() {
             if cancel.load(Ordering::Relaxed) {
                 return Err(FsError::Cancelled);
             }
@@ -494,6 +520,20 @@ impl Undo {
                     )?;
                 }
                 Step::Mode(entry, mode) => entry.set(*mode)?,
+                Step::Replace(replacement) => {
+                    let prior = restore_entry(&replacement.destination, replacement.previous.id)?;
+                    let retained = replacement.undo(prior, cancel)?;
+                    self.steps.pop();
+                    let cleanup = prior.finish_restore();
+                    if let Some(message) = retained {
+                        return Err(FsError::TrashCleanup(match cleanup {
+                            Ok(()) => message,
+                            Err(error) => format!("{message}. {error}"),
+                        }));
+                    }
+                    cleanup?;
+                    continue;
+                }
                 Step::Restore { original, id } => {
                     let entry = restore_entry(original, *id)?;
                     entry.restore_payload()?;
@@ -504,7 +544,7 @@ impl Undo {
                 }
                 Step::Recreate(path, mode) => {
                     use std::os::unix::fs::DirBuilderExt as _;
-                    fs::DirBuilder::new().mode(mode & 0o777).create(path)?;
+                    fs::DirBuilder::new().mode(*mode & 0o777).create(path)?;
                 }
                 Step::Transfer {
                     destination,

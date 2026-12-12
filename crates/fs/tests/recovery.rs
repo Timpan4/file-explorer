@@ -325,6 +325,7 @@ fn partial_merge_reports_nested_changes_and_prompts_at_canonical_paths() {
 fn cross_device_replace_and_undo() {
     const TEST: &str = "EXPLORER_TEST_REPLACE_SANDBOX";
     if std::env::var_os(TEST).is_none() {
+        let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let run = std::process::Command::new("/usr/bin/bwrap")
             .args([
                 "--unshare-all",
@@ -342,6 +343,12 @@ fn cross_device_replace_and_undo() {
                 "/tmp/replace-test",
                 "--tmpfs",
                 "/tmp/volume",
+                "--bind",
+                first.path().to_str().unwrap(),
+                "/tmp/mount-one",
+                "--bind",
+                second.path().to_str().unwrap(),
+                "/tmp/mount-two",
                 "--setenv",
                 TEST,
                 "1",
@@ -382,37 +389,49 @@ fn cross_device_replace_and_undo() {
         root.metadata().unwrap().dev(),
         volume.metadata().unwrap().dev()
     );
-    let source = root.join("a file");
-    let dest = volume.join("a file");
-    fs::write(&source, b"new").unwrap();
-    fs::write(&dest, b"old").unwrap();
-    let request = TransferRequest {
-        id: 1,
-        kind: TransferKind::Move,
-        sources: vec![source.clone()],
-        destination: Some(volume.into()),
-    };
-    let cancel = CancelFlag::default();
-    let (reports, mut undo) = execute_recoverable(
-        &request,
-        &cancel,
-        |_| {},
-        |_, _, extra| {
-            assert_eq!(extra, Some(ConflictChoice::Replace));
-            ConflictChoice::Replace
-        },
+    let first = Path::new("/tmp/mount-one");
+    let second = Path::new("/tmp/mount-two");
+    assert_eq!(
+        first.metadata().unwrap().dev(),
+        second.metadata().unwrap().dev()
     );
-    assert!(
-        matches!(reports[0].outcome, ItemOutcome::Completed { .. }),
-        "{reports:?}"
-    );
-    assert_eq!(fs::read(&dest).unwrap(), b"new");
-    assert!(!source.exists());
-    assert!(undo.available());
-    undo.execute(&cancel).unwrap();
-    assert_eq!(fs::read(&source).unwrap(), b"new");
-    assert_eq!(fs::read(&dest).unwrap(), b"old");
-    assert!(!undo.available());
+    for (from, to, name) in [
+        (root, volume, "to volume"),
+        (volume, root, "from volume"),
+        (first, second, "bind mounts"),
+    ] {
+        let source = from.join(name);
+        let dest = to.join(name);
+        fs::write(&source, b"new").unwrap();
+        fs::write(&dest, b"old").unwrap();
+        let request = TransferRequest {
+            id: 1,
+            kind: TransferKind::Move,
+            sources: vec![source.clone()],
+            destination: Some(to.into()),
+        };
+        let cancel = CancelFlag::default();
+        let (reports, mut undo) = execute_recoverable(
+            &request,
+            &cancel,
+            |_| {},
+            |_, _, extra| {
+                assert_eq!(extra, Some(ConflictChoice::Replace));
+                ConflictChoice::Replace
+            },
+        );
+        assert!(
+            matches!(reports[0].outcome, ItemOutcome::Completed { .. }),
+            "{reports:?}"
+        );
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
+        assert!(!source.exists());
+        assert!(undo.available());
+        undo.execute(&cancel).unwrap();
+        assert_eq!(fs::read(&source).unwrap(), b"new");
+        assert_eq!(fs::read(&dest).unwrap(), b"old");
+        assert!(!undo.available());
+    }
 }
 
 #[test]
