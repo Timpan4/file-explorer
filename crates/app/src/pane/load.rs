@@ -199,6 +199,7 @@ impl Pane {
         self.cancel_reprojection();
         self.stale = false;
         self.provisional = true;
+        let switched = self.listing.dir != self.dir();
         self.details_warning = None;
         self.size_warning = None;
         self.git_status.clear();
@@ -212,6 +213,9 @@ impl Pane {
         };
         self.set_projection(projected);
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        if switched {
+            cx.emit(super::PaneEvent::FolderShown);
+        }
         self.changed(cx);
     }
 
@@ -262,6 +266,9 @@ impl Pane {
             self.watch(&listing.dir, cx);
         }
         self.listing = listing;
+        if !same_folder {
+            cx.emit(super::PaneEvent::FolderShown);
+        }
         self.load_git(cx);
         let single = self.select_after_load.take();
         let selected_by_name = if let Some((names, revision)) = self.reveal_after_load.take() {

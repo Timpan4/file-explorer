@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 pub enum PaneEvent {
     /// The pane's folder changed; the address bar follows it.
     Navigated,
+    /// A preview or completed listing has replaced the previous folder’s rows.
+    FolderShown,
     ViewChanged {
         dir: PathBuf,
         sort: SortSpec,

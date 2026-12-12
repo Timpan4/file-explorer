@@ -394,8 +394,15 @@ impl Panel {
                 if pane == self.active_pane() {
                     self.error = None;
                     self.editing_address = false;
-                    self.use_folder_view(cx);
+                    if !pane.read(cx).is_showing_previous_folder() {
+                        self.use_folder_view(cx);
+                    }
                     self.sync_filter(window, cx);
+                }
+            }
+            PaneEvent::FolderShown => {
+                if pane == self.active_pane() && !pane.read(cx).is_showing_previous_folder() {
+                    self.use_folder_view(cx);
                 }
             }
             // Prepaint already showed the new viewport. Saving it needs no redraw.
