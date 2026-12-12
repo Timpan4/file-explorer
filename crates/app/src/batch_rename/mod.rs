@@ -38,8 +38,8 @@ struct Refresh {
 }
 
 impl Refresh {
-    fn finish(mut self, workspace: &Workspace, applied: bool, cx: &mut Context<Workspace>) {
-        for pane in workspace.live_panes_in(&self.dir, cx) {
+    fn finish(mut self, applied: bool, cx: &mut App) -> PathBuf {
+        for pane in Workspace::live_panes_in(&self.dir, None, cx) {
             let previous = self
                 .panes
                 .iter()
@@ -56,6 +56,7 @@ impl Refresh {
                 }
             });
         }
+        self.dir
     }
 }
 
@@ -179,8 +180,7 @@ impl Workspace {
     }
 
     fn batch_refresh(&self, dir: &Path, plan: &Plan, cx: &Context<Self>) -> Refresh {
-        let panes = self
-            .live_panes_in(dir, cx)
+        let panes = Self::live_panes_in(dir, Some((self, cx.entity_id())), cx)
             .into_iter()
             .filter_map(|pane| {
                 let active = pane.read(cx);
@@ -236,6 +236,7 @@ impl Workspace {
             let result = result.map(|undo| {
                 queue.update(cx, |queue, cx| queue.record_batch(undo, cx));
             });
+            let dir = AsyncApp::update(cx, |cx| refresh.finish(result.is_ok(), cx));
             this.update_in(cx, |workspace, window, cx| {
                 if !workspace.complete_batch(&cancel) {
                     return;
@@ -243,18 +244,15 @@ impl Workspace {
                 let current = workspace.batch_dialog().is_some_and(|view| view == dialog);
                 match result {
                     Ok(()) => {
-                        refresh.finish(workspace, true, cx);
                         if current {
                             workspace.close_batch_dialog(window, cx);
                         }
                         notice(format!("Renamed {count} entries"), window, cx);
                     }
                     Err(error) => {
-                        let reason =
-                            format!("Batch rename in {} failed. {error}", refresh.dir.display());
+                        let reason = format!("Batch rename in {} failed. {error}", dir.display());
                         let cancelled = error.cancelled && error.rollback.is_empty();
                         let keep_error = error.left_changes();
-                        refresh.finish(workspace, false, cx);
                         if cancelled {
                             notice("Batch rename cancelled".into(), window, cx);
                         } else if current {
@@ -283,7 +281,8 @@ impl Workspace {
         if self.batch_rename.pending.is_some() || self.batch_dialog_open() {
             return;
         }
-        let Some(undo) = self.file_ops.update(cx, |queue, cx| queue.take_batch(cx)) else {
+        let Some((revision, undo)) = self.file_ops.update(cx, |queue, cx| queue.take_batch(cx))
+        else {
             return;
         };
         let cancel = Arc::new(CancelFlag::default());
@@ -299,23 +298,20 @@ impl Workspace {
                 })
                 .await;
             if result.is_err() {
-                queue.update(cx, |queue, cx| queue.retry_batch(undo, cx));
+                queue.update(cx, |queue, cx| queue.retry_batch(revision, undo, cx));
             }
+            let dir = AsyncApp::update(cx, |cx| refresh.finish(result.is_ok(), cx));
             this.update_in(cx, |workspace, window, cx| {
                 if !workspace.complete_batch(&cancel) {
                     return;
                 }
                 match result {
                     Ok(()) => {
-                        refresh.finish(workspace, true, cx);
                         notice(format!("Restored {count} names"), window, cx);
                     }
                     Err(error) => {
-                        let reason = format!(
-                            "Undo batch rename in {} failed. {error}",
-                            refresh.dir.display()
-                        );
-                        refresh.finish(workspace, false, cx);
+                        let reason =
+                            format!("Undo batch rename in {} failed. {error}", dir.display());
                         workspace.report_batch_error(reason, cx);
                     }
                 }

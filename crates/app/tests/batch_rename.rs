@@ -704,7 +704,13 @@ fn undo_in_a_second_window_restores_the_latest_batch(cx: &mut TestAppContext) {
         dir.path(),
         &[("photo-1.txt", "a.txt"), ("photo-2.txt", "b.txt")],
     );
+    assert!(first.debug_bounds("file-ops-undo").is_some());
+    let dismiss = first.debug_bounds("file-ops-dismiss").unwrap();
+    first.simulate_click(dismiss.center(), gpui_kit::Modifiers::none());
+    first.run_until_parked();
+    assert!(first.debug_bounds("file-ops-bar").is_none());
     second.update(|window, _| window.activate_window());
+    assert!(second.debug_bounds("file-row-photo-1.txt").is_some());
     keys(&mut second, "ctrl-z");
     assert_contents(dir.path(), &[("a.txt", "a.txt"), ("b.txt", "b.txt")]);
 }

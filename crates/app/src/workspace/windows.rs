@@ -235,7 +235,11 @@ impl Workspace {
     }
 
     // Batch completion can race an ordinary navigation or a cross-window tab move.
-    pub(super) fn live_panes_in(&self, dir: &Path, cx: &Context<Self>) -> Vec<Entity<Pane>> {
+    pub(super) fn live_panes_in(
+        dir: &Path,
+        borrowed: Option<(&Self, gpui_kit::EntityId)>,
+        cx: &App,
+    ) -> Vec<Entity<Pane>> {
         let mut panes = Vec::new();
         let mut collect = |ws: &Self| {
             panes.extend(
@@ -249,11 +253,12 @@ impl Workspace {
                     .cloned(),
             );
         };
-        collect(self);
         for member in &cx.global::<Windows>().members {
-            if member.view.entity_id() != cx.entity_id()
-                && let Some(view) = member.view.upgrade()
+            if let Some((workspace, id)) = borrowed
+                && id == member.view.entity_id()
             {
+                collect(workspace);
+            } else if let Some(view) = member.view.upgrade() {
                 collect(view.read(cx));
             }
         }

@@ -57,13 +57,64 @@ fn escape_on_an_empty_selection_discards_a_pending_batch_restore(cx: &mut TestAp
     cx.run_until_parked();
     assert!(cx.update(|_, cx| pane.read(cx).selected_paths().is_empty()));
     cx.simulate_keystrokes("escape");
-    cx.update(|_, cx| workspace.update(cx, |ws, cx| refresh.finish(ws, true, cx)));
+    cx.update(|_, cx| refresh.finish(true, cx));
     cx.run_until_parked();
     assert_eq!(
         cx.update(|_, cx| late.read(cx).entries()[0].name.clone()),
         "new"
     );
     assert!(cx.update(|_, cx| pane.read(cx).selected_paths().is_empty()));
+}
+
+#[gpui_kit::test]
+fn committed_batch_refresh_survives_the_origin_window(cx: &mut TestAppContext) {
+    use gpui_kit::{VisualTestContext, px, size};
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    fs::write(dir.join("before"), "test").unwrap();
+    cx.update(|cx| {
+        crate::init(cx);
+        cx.set_global(LiveRefresh(false));
+    });
+    let make = |cx: &mut TestAppContext| {
+        let mut workspace = None;
+        let handle = cx.open_window(size(px(1100.), px(720.)), |window, cx| {
+            let view = cx.new(|cx| Workspace::new(dir.to_owned(), window, cx));
+            workspace = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        (
+            workspace.unwrap(),
+            VisualTestContext::from_window(handle.into(), cx),
+        )
+    };
+    let (first, mut origin) = make(cx);
+    let (second, mut survivor) = make(cx);
+    origin.run_until_parked();
+    let plan = Plan::from_preview(&[Row {
+        old: "before".into(),
+        new: Some("after".into()),
+        status: Status::Renamed,
+    }])
+    .unwrap();
+    let refresh = first.update(cx, |ws, cx| ws.batch_refresh(dir, &plan, cx));
+    fs::rename(dir.join("before"), dir.join("after")).unwrap();
+    origin.update(|window, _| window.remove_window());
+    let weak = first.downgrade();
+    drop(first);
+    survivor.run_until_parked();
+    assert!(weak.upgrade().is_none());
+    let pane = cx.update(|cx| second.read(cx).active_pane(cx));
+    assert_eq!(
+        cx.update(|cx| pane.read(cx).entries()[0].name.clone()),
+        "before"
+    );
+    cx.update(|cx| refresh.finish(true, cx));
+    survivor.run_until_parked();
+    assert_eq!(
+        cx.update(|cx| pane.read(cx).entries()[0].name.clone()),
+        "after"
+    );
 }
 
 #[gpui_kit::test]

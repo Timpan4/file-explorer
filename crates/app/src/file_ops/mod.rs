@@ -104,6 +104,8 @@ pub struct FileOpsQueue {
     active: Option<ActiveJob>,
     auxiliary: Option<work::Running>,
     undo: Option<UndoRecord>,
+    undo_revision: u64,
+    undo_dismissed: bool,
     task: Option<Task<()>>,
     summary: TransferSummary,
     issues: Vec<String>,
@@ -124,6 +126,8 @@ impl FileOpsQueue {
             active: None,
             auxiliary: None,
             undo: None,
+            undo_revision: 0,
+            undo_dismissed: false,
             task: None,
             summary: TransferSummary::default(),
             issues: Vec::new(),
@@ -294,7 +298,7 @@ impl FileOpsQueue {
             });
             this.update(cx, |queue, cx| {
                 if undo.available() || undo.incomplete() {
-                    queue.undo = undo.available().then_some(UndoRecord::Files(undo));
+                    queue.replace_undo(undo.available().then_some(UndoRecord::Files(undo)));
                 }
                 queue.finish(&request, cut, reports, cx);
             })
@@ -571,6 +575,11 @@ impl FileOpsQueue {
         .map(|(count, label)| format!("{count} {label}"))
         .collect::<Vec<_>>()
         .join(" · ");
+        let text = if text.is_empty() && self.undo.is_some() {
+            "Last file operation".to_owned()
+        } else {
+            text
+        };
         let danger = cx.theme().danger;
         div()
             .flex()
@@ -589,13 +598,15 @@ impl FileOpsQueue {
             )
             .when(self.undo.is_some(), |row| {
                 row.child(
-                    Button::new("file-ops-undo")
-                        .small()
-                        .ghost()
-                        .label("Undo")
-                        .on_click(cx.listener(|_, _, window, cx| {
-                            window.dispatch_action(Box::new(actions::UndoLast), cx);
-                        })),
+                    div().debug_selector(|| "file-ops-undo".into()).child(
+                        Button::new("file-ops-undo")
+                            .small()
+                            .ghost()
+                            .label("Undo")
+                            .on_click(cx.listener(|_, _, window, cx| {
+                                window.dispatch_action(Box::new(actions::UndoLast), cx);
+                            })),
+                    ),
                 )
             })
             .when(!self.issues.is_empty(), |row| {
@@ -627,6 +638,7 @@ impl FileOpsQueue {
                             window.dispatch_action(Box::new(FocusList), cx);
                             queue.summary = TransferSummary::default();
                             queue.issues.clear();
+                            queue.undo_dismissed = true;
                             queue.show_details = false;
                             cx.notify();
                         })),
@@ -642,6 +654,7 @@ impl Render for FileOpsQueue {
         let idle = self.active.is_none()
             && self.auxiliary.is_none()
             && self.summary == TransferSummary::default()
+            && (self.undo.is_none() || self.undo_dismissed)
             && !self.close_requested;
         if idle {
             return div().into_any_element();

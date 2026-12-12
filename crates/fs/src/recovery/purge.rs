@@ -82,10 +82,15 @@ impl TrashEntry {
     }
 
     pub fn purge_with_cancel(&self, cancel: &CancelFlag) -> Result<(), FsError> {
-        self.purge_checked(cancel, || {})
+        self.purge_with_progress(cancel, || {})
     }
 
-    fn purge_checked(&self, cancel: &CancelFlag, mut removed: impl FnMut()) -> Result<(), FsError> {
+    /// Signal every permanent removal, even when a later step fails.
+    pub fn purge_with_progress(
+        &self,
+        cancel: &CancelFlag,
+        mut removed: impl FnMut(),
+    ) -> Result<(), FsError> {
         check(cancel)?;
         if let Some(reason) = self.purge_blocker() {
             return Err(FsError::Trash(reason.to_owned()));
@@ -139,6 +144,7 @@ impl TrashEntry {
             }
             return Err(error);
         }
+        removed();
         self.remove_info()
     }
 }
@@ -179,7 +185,7 @@ mod tests {
         assert_eq!(fs::read_dir(&entry.file).unwrap().count(), 3);
         cancel.store(false, Ordering::Relaxed);
         let error = entry
-            .purge_checked(&cancel, || cancel.store(true, Ordering::Relaxed))
+            .purge_with_progress(&cancel, || cancel.store(true, Ordering::Relaxed))
             .unwrap_err();
         assert!(
             error.to_string().contains("permanently removing 1"),

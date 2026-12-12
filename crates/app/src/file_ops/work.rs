@@ -39,6 +39,7 @@ impl Work {
         cancel: &CancelFlag,
         affected: &mut HashSet<PathBuf>,
         log: &mut Option<Undo>,
+        trash_changed: &mut bool,
     ) -> Result<(), FsError> {
         match self {
             Self::Permissions(entry, mode) => {
@@ -97,15 +98,17 @@ impl Work {
                     if cancel.load(Ordering::Relaxed) {
                         return Err(FsError::Cancelled);
                     }
-                    entry.purge_with_cancel(cancel).map_err(|error| {
-                        if matches!(error, FsError::Cancelled) {
-                            return error;
-                        }
-                        FsError::Trash(format!(
-                            "Cannot remove {} from Trash. {error}",
-                            entry.original().display()
-                        ))
-                    })?;
+                    entry
+                        .purge_with_progress(cancel, || *trash_changed = true)
+                        .map_err(|error| {
+                            if matches!(error, FsError::Cancelled) {
+                                return error;
+                            }
+                            FsError::Trash(format!(
+                                "Cannot remove {} from Trash. {error}",
+                                entry.original().display()
+                            ))
+                        })?;
                 }
                 Ok(())
             }
@@ -126,12 +129,18 @@ impl Drop for Running {
 }
 
 impl FileOpsQueue {
+    pub(super) fn replace_undo(&mut self, record: Option<UndoRecord>) {
+        self.undo = record;
+        self.undo_revision += 1;
+        self.undo_dismissed = false;
+    }
+
     pub(crate) fn record_edit(
         &mut self,
         edit: Option<file_explorer_fs::recovery::EntryEdit>,
         cx: &mut Context<Self>,
     ) {
-        self.undo = edit.map(Undo::inline).map(UndoRecord::Files);
+        self.replace_undo(edit.map(Undo::inline).map(UndoRecord::Files));
         cx.notify();
     }
 
@@ -150,11 +159,11 @@ impl FileOpsQueue {
     }
 
     pub(crate) fn record_batch(&mut self, undo: BatchUndo, cx: &mut Context<Self>) {
-        self.undo = Some(UndoRecord::Batch(undo));
+        self.replace_undo(Some(UndoRecord::Batch(undo)));
         cx.notify();
     }
 
-    pub(crate) fn take_batch(&mut self, cx: &mut Context<Self>) -> Option<BatchUndo> {
+    pub(crate) fn take_batch(&mut self, cx: &mut Context<Self>) -> Option<(u64, BatchUndo)> {
         if self.is_busy() || !matches!(self.undo, Some(UndoRecord::Batch(_))) {
             return None;
         }
@@ -162,11 +171,11 @@ impl FileOpsQueue {
             return None;
         };
         cx.notify();
-        Some(undo)
+        Some((self.undo_revision, undo))
     }
 
-    pub(crate) fn retry_batch(&mut self, undo: BatchUndo, cx: &mut Context<Self>) {
-        if self.undo.is_none() {
+    pub(crate) fn retry_batch(&mut self, revision: u64, undo: BatchUndo, cx: &mut Context<Self>) {
+        if self.undo_revision == revision && self.undo.is_none() {
             self.record_batch(undo, cx);
         }
     }
@@ -181,6 +190,7 @@ impl FileOpsQueue {
         }
         let cancel = Arc::new(CancelFlag::default());
         let title = work.title();
+        let revision = self.undo_revision;
         self.auxiliary = Some(Running {
             title,
             cancellable: !matches!(work, Work::Restore(_)),
@@ -198,11 +208,12 @@ impl FileOpsQueue {
                 };
                 let mut affected = HashSet::new();
                 let mut log = None;
-                let status = work.execute(&cancel, &mut affected, &mut log);
+                let mut trash_changed = false;
+                let status = work.execute(&cancel, &mut affected, &mut log, &mut trash_changed);
                 if let Err(FsError::PublishedElsewhere(path)) = &status {
                     affected.extend(path.parent().map(Path::to_owned));
                 }
-                let _ = done.send((work, affected, status, log));
+                let _ = done.send((work, affected, status, log, trash_changed));
             });
         let failed = match launch {
             Err(error) => Some((work, error)),
@@ -214,7 +225,7 @@ impl FileOpsQueue {
         if let Some((work, error)) = failed {
             self.auxiliary = None;
             if let Work::Undo(undo) = work {
-                self.undo = Some(UndoRecord::Files(undo));
+                self.replace_undo(Some(UndoRecord::Files(undo)));
             }
             self.summary.failed += 1;
             self.issues.push(format!("Cannot start {title}. {error}"));
@@ -228,19 +239,25 @@ impl FileOpsQueue {
                 queue.auxiliary = None;
                 queue.task = None;
                 let status = match result {
-                    Ok((work, directories, status, log)) => {
+                    Ok((work, directories, status, log, trash_changed)) => {
                         if let Work::Undo(undo) = work {
-                            if undo.available() && queue.undo.is_none() {
-                                queue.undo = Some(UndoRecord::Files(undo));
+                            if undo.available()
+                                && queue.undo.is_none()
+                                && queue.undo_revision == revision
+                            {
+                                queue.replace_undo(Some(UndoRecord::Files(undo)));
+                            }
+                        } else if matches!(work, Work::Empty(_)) {
+                            if trash_changed && queue.undo_revision == revision {
+                                queue.replace_undo(None);
                             }
                         } else if status.is_ok()
                             || matches!(
                                 status,
                                 Err(FsError::TrashCleanup(_) | FsError::PublishedElsewhere(_))
                             )
-                            || matches!(work, Work::Empty(_))
                         {
-                            queue.undo = log.filter(Undo::available).map(UndoRecord::Files);
+                            queue.replace_undo(log.filter(Undo::available).map(UndoRecord::Files));
                         }
                         cx.emit(Finished {
                             directories,
@@ -313,6 +330,44 @@ impl FileOpsQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[gpui_kit::test]
+    fn a_completed_newer_edit_suppresses_a_late_batch_retry(cx: &mut gpui_kit::TestAppContext) {
+        use file_explorer_core::batch_rename::{Plan, Row, Status};
+        use file_explorer_fs::{archive::list_location, batch_rename::Snapshot};
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a"), b"a").unwrap();
+        let cancel = CancelFlag::default();
+        let (mut entries, source) = list_location(root.path(), &cancel).unwrap();
+        source.populate_with_report(&mut entries, &cancel).unwrap();
+        let identities = entries
+            .into_iter()
+            .map(|entry| (entry.raw_name, entry.identity.unwrap()))
+            .collect();
+        let plan = Plan::from_preview(&[Row {
+            old: "a".into(),
+            new: Some("b".into()),
+            status: Status::Renamed,
+        }])
+        .unwrap();
+        let undo = Snapshot::capture(root.path(), &identities)
+            .unwrap()
+            .apply(&plan, &cancel)
+            .unwrap();
+        let (_, edit) = file_explorer_fs::recovery::EntryEdit::create_file(root.path()).unwrap();
+        cx.update(|cx| {
+            let clipboard = cx.new(|_| FileClipboard::default());
+            let queue = cx.new(|cx| FileOpsQueue::new(clipboard, cx));
+            queue.update(cx, |q, cx| {
+                q.record_batch(undo, cx);
+                let (revision, batch) = q.take_batch(cx).unwrap();
+                q.record_edit(edit, cx);
+                assert!(matches!(q.undo.take(), Some(UndoRecord::Files(_))));
+                q.retry_batch(revision, batch, cx);
+                assert!(q.undo.is_none());
+            });
+        });
+    }
+
     #[test]
     fn adding_archive_context_preserves_cancellation() {
         for action in ["extract archive", "create ZIP from"] {
