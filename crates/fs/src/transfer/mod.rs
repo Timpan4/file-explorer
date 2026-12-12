@@ -223,25 +223,19 @@ mod linux {
         Retained(String),
     }
 
-    pub(super) enum Transfer {
-        Skipped,
-        Published {
-            dest: PathBuf,
-            proof: OutputProof,
-            effect: Effect,
-        },
+    pub(super) struct Published {
+        dest: PathBuf,
+        proof: OutputProof,
+        effect: Effect,
     }
 
-    impl Transfer {
+    impl Published {
         pub(super) fn record(self, source: &Path, undo: &mut Undo) -> Result<ItemOutcome, FsError> {
-            let Self::Published {
+            let Self {
                 dest,
                 proof,
                 effect,
-            } = self
-            else {
-                return Ok(ItemOutcome::Skipped);
-            };
+            } = self;
             let back = match effect {
                 Effect::Renamed => Some(source.to_owned()),
                 Effect::Copied => None,
@@ -271,7 +265,7 @@ mod linux {
         cancel: &CancelFlag,
         copied: &mut impl FnMut(u64),
         conflict: &mut impl FnMut(&Path) -> ConflictChoice,
-    ) -> Result<Transfer, FsError> {
+    ) -> Result<Option<Published>, FsError> {
         let name = source
             .file_name()
             .ok_or(FsError::InvalidName("source must name a file or folder"))?;
@@ -309,7 +303,7 @@ mod linux {
         if kind == TransferKind::Move
             && identity(&source_folder.dir.metadata()?) == destination_identity
         {
-            return Ok(Transfer::Skipped);
+            return Ok(None);
         }
         if metadata.is_dir() {
             destination.reject_ancestor(&metadata)?;
@@ -335,13 +329,13 @@ mod linux {
                 Err(FsError::Io(error)) if error.kind() == io::ErrorKind::CrossesDevices => {}
                 Ok(Some(dest)) => {
                     let proof = proof.published(&dest)?;
-                    return Ok(Transfer::Published {
+                    return Ok(Some(Published {
                         dest,
                         proof,
                         effect: Effect::Renamed,
-                    });
+                    }));
                 }
-                Ok(None) => return Ok(Transfer::Skipped),
+                Ok(None) => return Ok(None),
                 Err(error) => return Err(at_target(&target, error)),
             }
         }
@@ -350,7 +344,7 @@ mod linux {
         if (kind == TransferKind::Duplicate || target.exists()?)
             && !target.resolve_collision(cancel, conflict)?
         {
-            return Ok(Transfer::Skipped);
+            return Ok(None);
         }
         let staging =
             Staging::new(&destination, cancel).map_err(|error| at_target(&target, error))?;
@@ -380,7 +374,7 @@ mod linux {
             .claim(&staged, cancel, conflict, || Ok(()))
             .map_err(|error| at_target(&target, error))?
         else {
-            return Ok(Transfer::Skipped);
+            return Ok(None);
         };
         let proof = proof.published(&dest)?;
         let effect = if cross_device {
@@ -398,11 +392,11 @@ mod linux {
         } else {
             Effect::Copied
         };
-        Ok(Transfer::Published {
+        Ok(Some(Published {
             dest,
             proof,
             effect,
-        })
+        }))
     }
 
     struct CopyTree<'a, F> {

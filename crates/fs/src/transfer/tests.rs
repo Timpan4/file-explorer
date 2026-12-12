@@ -382,7 +382,7 @@ fn a_new_arrival_before_undo_registration_is_never_this_transfers_output() {
         fs::write(&published, "arrival").unwrap();
         let mut undo = Undo::default();
         assert!(
-            matches!(result.record(&source, &mut undo), Err(FsError::PublishedElsewhere(path)) if path == published)
+            matches!(result.expect("published transfer").record(&source, &mut undo), Err(FsError::PublishedElsewhere(path)) if path == published)
         );
         assert!(!undo.available());
         assert_eq!(fs::read(&published).unwrap(), b"arrival");

@@ -231,7 +231,10 @@ impl Job<'_> {
                 }
             },
         )?;
-        outcome.record(source, self.undo)
+        match outcome {
+            Some(published) => published.record(source, self.undo),
+            None => Ok(ItemOutcome::Skipped),
+        }
     }
 
     fn replace(
@@ -273,9 +276,9 @@ impl Job<'_> {
                 &mut self.copied,
                 &mut |_| ConflictChoice::Skip,
             )?;
-            let super::linux::Transfer::Published { .. } = result else {
+            if result.is_none() {
                 return Err(io::Error::other("cannot stage replacement").into());
-            };
+            }
             let path = temp.path().join(name);
             if self.kind == TransferKind::Move {
                 fs::File::open(&path)?.sync_all()?;
