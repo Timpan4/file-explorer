@@ -3,14 +3,18 @@
 use file_explorer_core::clipboard_formats::{decode_uri, file_uri};
 use file_explorer_fs::launch::{Intent, Targets, resolve};
 use futures::{
+    FutureExt as _,
     channel::oneshot,
     future::{Either, select},
 };
 use std::ffi::OsString;
+use std::io::{self, Read as _, Write as _};
+use std::os::fd::{AsFd as _, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zbus::{
     Connection,
     connection::Builder,
@@ -23,6 +27,34 @@ const FM: &str = "org.freedesktop.FileManager1";
 const LIMIT: usize = 1024;
 const MAX_URI_BYTES: usize = 1024 * 1024;
 const CALL_TIMEOUT: Duration = Duration::from_secs(8);
+// Leave time to transmit an explicit error before the client's method timeout.
+const DELIVERY_TIMEOUT: Duration = Duration::from_secs(7);
+pub const LAUNCH_FLAG: &str = "--file-manager-request";
+
+pub fn acknowledge() -> io::Result<()> {
+    let fd = io::stdin().as_fd().try_clone_to_owned()?;
+    UnixStream::from(fd).write_all(b"1")
+}
+
+fn wait_for_window(mut peer: UnixStream, timeout: Duration) -> io::Result<()> {
+    peer.set_read_timeout(Some(timeout))?;
+    let mut ack = [0];
+    match peer.read_exact(&mut ack) {
+        Ok(()) if ack == *b"1" => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) =>
+        {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Explorer did not open a window in time",
+            ))
+        }
+        _ => Err(io::Error::other("Explorer did not acknowledge a window")),
+    }
+}
 
 // An unresponsive filesystem can outlive a D-Bus request. Keep its slot
 // occupied through the actual syscall, even if the caller has timed out.
@@ -154,9 +186,10 @@ impl Request {
     }
 }
 
-pub struct Delivery {
-    pub request: Request,
-    pub reply: oneshot::Sender<Result<(), String>>,
+struct Delivery {
+    request: Request,
+    deadline: Instant,
+    reply: oneshot::Sender<Result<(), String>>,
 }
 
 struct Application(async_channel::Sender<Delivery>);
@@ -170,9 +203,16 @@ impl Application {
             _ => return Err(fdo::Error::InvalidArgs("Unknown file action".into())),
         };
         let request = Request::from_uris(intent, &uris)?;
+        static PENDING: AtomicUsize = AtomicUsize::new(0);
+        let _slot = Slot::reserve(&PENDING, 32)
+            .ok_or_else(|| fdo::Error::LimitsExceeded("Too many pending folder requests".into()))?;
         let (reply, result) = oneshot::channel();
         self.0
-            .try_send(Delivery { request, reply })
+            .try_send(Delivery {
+                request,
+                reply,
+                deadline: Instant::now() + DELIVERY_TIMEOUT,
+            })
             .map_err(|_| fdo::Error::Failed("Explorer cannot accept more requests".into()))?;
         result
             .await
@@ -183,10 +223,55 @@ impl Application {
 
 pub struct Instance {
     _connection: Option<Connection>,
-    pub requests: async_channel::Receiver<Delivery>,
+    requests: async_channel::Receiver<Delivery>,
 }
 
 impl Instance {
+    /// Start draining immediately. Only routing needs a restored workspace.
+    pub fn listen(self, cx: &mut gpui_kit::App) -> oneshot::Sender<()> {
+        let (opened, ready) = oneshot::channel();
+        let ready = ready.shared();
+        cx.spawn(async move |cx| {
+            let _connection = self._connection;
+            while let Ok(Delivery {
+                request,
+                reply,
+                deadline,
+            }) = self.requests.recv().await
+            {
+                let ready = ready.clone();
+                cx.spawn(async move |cx| {
+                    let executor = cx.background_executor().clone();
+                    let timer = executor.timer(deadline.saturating_duration_since(Instant::now()));
+                    let resolve = Box::pin(async move {
+                        let targets = request.resolve(&executor).await?;
+                        ready
+                            .await
+                            .map_err(|_| "Explorer did not open a window".to_owned())?;
+                        Ok::<_, String>(targets)
+                    });
+                    let result = match select(resolve, timer).await {
+                        Either::Left((result, _)) => result.and_then(|targets| {
+                            if reply.is_canceled() || Instant::now() >= deadline {
+                                return Err("The folder request expired".into());
+                            }
+                            cx.update(|cx| file_explorer::Workspace::route_targets(targets, cx))
+                                .then_some(())
+                                .ok_or_else(|| "No Explorer window is available".into())
+                        }),
+                        Either::Right(_) => {
+                            Err("Explorer is still starting. Try again shortly.".into())
+                        }
+                    };
+                    let _ = reply.send(result);
+                })
+                .detach();
+            }
+        })
+        .detach();
+        opened
+    }
+
     pub fn acquire(request: &Request) -> zbus::Result<Option<Self>> {
         let (sender, requests) = async_channel::bounded(32);
         zbus::block_on(async {
@@ -251,7 +336,11 @@ impl FileManager {
             fdo::Error::LimitsExceeded("Explorer is starting, try again shortly".into())
         })?;
         let failed = |e: std::io::Error| fdo::Error::Failed(e.to_string());
+        let (peer, child) = UnixStream::pair().map_err(failed)?;
         let mut command = Command::new(&self.executable);
+        command
+            .stdin(Stdio::from(OwnedFd::from(child)))
+            .arg(LAUNCH_FLAG);
         match intent {
             Intent::Open => {}
             Intent::Reveal => {
@@ -268,9 +357,12 @@ impl FileManager {
             .name("desktop-launch".into())
             .spawn(move || {
                 let _slot = slot;
-                match command.spawn() {
+                let spawned = command.spawn();
+                // Do not retain a second copy of the child's socket on exit.
+                drop(command);
+                match spawned {
                     Ok(mut child) => {
-                        let _ = send.send(Ok(()));
+                        let _ = send.send(wait_for_window(peer, CALL_TIMEOUT));
                         let _ = child.wait();
                     }
                     Err(error) => {
@@ -347,6 +439,24 @@ pub fn serve() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn child_must_acknowledge_before_exit_or_timeout() {
+        let (peer, child) = UnixStream::pair().unwrap();
+        drop(child);
+        assert!(wait_for_window(peer, CALL_TIMEOUT).is_err());
+        let (peer, mut child) = UnixStream::pair().unwrap();
+        assert_eq!(
+            wait_for_window(peer, Duration::from_millis(10))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(child.write_all(b"1").is_err());
+        let (peer, mut child) = UnixStream::pair().unwrap();
+        child.write_all(b"1").unwrap();
+        wait_for_window(peer, CALL_TIMEOUT).unwrap();
+    }
 
     #[test]
     fn both_entry_points_bound_percent_encoded_paths_and_property_groups() {

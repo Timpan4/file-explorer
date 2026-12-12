@@ -104,6 +104,16 @@ fs.watch(root,check);
 check();'
 }
 
+# The private staged launcher can exit successfully without creating a
+# window. FileManager1 must report failure even though spawn succeeded.
+if [[ $EXPLORER_TEST_BIN == "$HOME/stage/.cargo/bin/file-explorer" ]]; then
+    mv -T "$EXPLORER_TEST_BIN" "$EXPLORER_TEST_BIN.real"
+    printf '#!/bin/sh\nexit 0\n' > "$EXPLORER_TEST_BIN"
+    chmod 755 "$EXPLORER_TEST_BIN"
+    if fm ShowFolders "file://$HOME/one" 2>"$HOME/no-window"; then exit 1; fi
+    grep -Fq 'did not acknowledge a window' "$HOME/no-window"
+    mv -T "$EXPLORER_TEST_BIN.real" "$EXPLORER_TEST_BIN"
+fi
 # Exercise the cold launch after replacing the executable, then the live route.
 fm ShowFolders "file://$HOME/one"
 gdbus wait --session -t 10 dev.file_explorer.Application

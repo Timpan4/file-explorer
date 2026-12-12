@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static WINDOW_FAILED: AtomicBool = AtomicBool::new(false);
 
 fn main() -> ExitCode {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.first().is_some_and(|s| s == "--portal") {
         return file_explorer::portal::serve();
     }
@@ -22,6 +22,10 @@ fn main() -> ExitCode {
     if args.first().is_some_and(|s| s == "--desktop-service") {
         return desktop_bus::serve();
     }
+    let from_manager = args.first().is_some_and(|s| s == desktop_bus::LAUNCH_FLAG);
+    if from_manager {
+        args.remove(0);
+    }
     let request = match Request::parse(args) {
         Ok(request) => request,
         Err(error) => {
@@ -30,8 +34,13 @@ fn main() -> ExitCode {
         }
     };
     let instance = match Instance::acquire(&request) {
-        Ok(Some(instance)) => Some(instance),
-        Ok(None) => return ExitCode::SUCCESS,
+        Ok(Some(instance)) => instance,
+        Ok(None) => {
+            if from_manager {
+                let _ = desktop_bus::acknowledge();
+            }
+            return ExitCode::SUCCESS;
+        }
         Err(error) => {
             eprintln!("file-explorer: {error}");
             return ExitCode::FAILURE;
@@ -60,6 +69,7 @@ fn main() -> ExitCode {
             if let Some(locations) = Locations::from_environment() {
                 cx.set_global(AppLocations(locations));
             }
+            let opened_window = instance.listen(cx);
             let startup = StartupState::load(file_explorer_fs::home_dir(), None, cx);
             let executor = cx.background_executor().clone();
             let initial = cx.spawn(async move |_| request.resolve(&executor).await);
@@ -80,22 +90,9 @@ fn main() -> ExitCode {
                     cx.update(|cx| cx.quit());
                     return;
                 }
-                if let Some(instance) = instance {
-                    while let Ok(delivery) = instance.requests.recv().await {
-                        cx.spawn(async move |cx| {
-                            let targets = delivery.request.resolve(cx.background_executor()).await;
-                            let result = targets.and_then(|targets| {
-                                if delivery.reply.is_canceled() {
-                                    return Err("The caller left before the folder opened".into());
-                                }
-                                cx.update(|cx| Workspace::route_targets(targets, cx))
-                                    .then_some(())
-                                    .ok_or_else(|| "No Explorer window is available".into())
-                            });
-                            let _ = delivery.reply.send(result);
-                        })
-                        .detach();
-                    }
+                let _ = opened_window.send(());
+                if from_manager {
+                    let _ = desktop_bus::acknowledge();
                 }
             })
             .detach();

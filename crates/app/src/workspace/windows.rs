@@ -317,7 +317,7 @@ impl Workspace {
         let active = cx.active_window();
         let mut members = windows.members.clone();
         members.sort_by_key(|member| Some(member.handle) != active);
-        let matching = members.iter().find(|m| {
+        let matching = members.iter().position(|m| {
             let Some(ws) = m.view.upgrade() else {
                 return false;
             };
@@ -330,19 +330,25 @@ impl Workspace {
                 })
             })
         });
-        if let Some(member) = matching.or_else(|| members.first()) {
-            member
-                .handle
-                .update(cx, |_, window, cx| {
-                    member
-                        .view
-                        .update(cx, |ws, cx| ws.show_targets(targets, window, cx))
-                        .is_ok()
-                })
-                .unwrap_or(false)
-        } else {
-            false
+        if let Some(index) = matching {
+            members[..=index].rotate_right(1);
         }
+        let mut pending = Some(targets);
+        for member in members {
+            // A retained workspace can outlive its native window. Only take
+            // the request once both updates have actually started.
+            let _ = member.handle.update(cx, |_, window, cx| {
+                let _ = member.view.update(cx, |ws, cx| {
+                    if let Some(targets) = pending.take() {
+                        ws.show_targets(targets, window, cx);
+                    }
+                });
+            });
+            if pending.is_none() {
+                return true;
+            }
+        }
+        false
     }
 
     pub(super) fn new_window(&mut self, detach: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -433,6 +439,43 @@ fn open_window(
 mod tests {
     use super::*;
     use gpui_kit::TestAppContext;
+
+    #[gpui_kit::test]
+    fn a_closed_matching_window_does_not_consume_a_forwarded_request(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.set_global(crate::pane::LiveRefresh(false));
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let matching = temp.path().join("matching");
+        std::fs::create_dir(&matching).unwrap();
+        let make = |cx: &mut TestAppContext, path: PathBuf| {
+            let mut view = None;
+            let handle = cx.open_window(size(px(1000.), px(670.)), |window, cx| {
+                let ws = cx.new(|cx| Workspace::new(path, window, cx));
+                view = Some(ws.clone());
+                Root::new(ws, window, cx)
+            });
+            (view.unwrap(), handle)
+        };
+        let (closed, window) = make(cx, matching.clone());
+        let (live, _) = make(cx, temp.path().into());
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(cx.global::<Windows>().members.len(), 2);
+            let request = Targets {
+                folders: vec![(matching.clone(), vec![])],
+                ..Default::default()
+            };
+            assert!(Workspace::route_targets(request, cx));
+            assert_eq!(live.read(cx).active_pane(cx).read(cx).dir(), matching);
+            assert_eq!(closed.read(cx).active_panel().read(cx).tab_count(), 1);
+        });
+    }
 
     #[gpui_kit::test]
     async fn detaching_moves_the_live_pane_and_keeps_shared_operations(cx: &mut TestAppContext) {
