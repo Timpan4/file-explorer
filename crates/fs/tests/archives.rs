@@ -50,3 +50,44 @@ fn rejects_unsafe_or_ambiguous_names_without_publishing_a_partial_tree() {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }
+
+#[test]
+fn single_member_ignores_unrelated_links_but_refuses_a_conflicting_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancelFlag::default();
+    for second in ["other-link", "folder", "folder/./file"] {
+        let zip_path = dir.path().join("links.zip");
+        let mut zip = ZipWriter::new(fs::File::create(&zip_path).unwrap());
+        let options = SimpleFileOptions::default();
+        zip.start_file("folder/file", options).unwrap();
+        zip.write_all(b"selected").unwrap();
+        zip.add_symlink(second, "folder/file", options).unwrap();
+        zip.finish().unwrap();
+        assert!(extract(&zip_path, &cancel).is_err());
+        let outcome = open_member(&zip_path.join("folder/file"), &cancel);
+        if second == "other-link" {
+            let member = outcome.unwrap();
+            assert_eq!(fs::read(&member.path).unwrap(), b"selected");
+        } else {
+            assert!(outcome.is_err());
+        }
+    }
+
+    let tar_path = dir.path().join("links.tar");
+    let mut tar = tar::Builder::new(fs::File::create(&tar_path).unwrap());
+    let mut link = tar::Header::new_gnu();
+    link.set_entry_type(tar::EntryType::Symlink);
+    link.set_size(0);
+    tar.append_link(&mut link, "ignored", "a").unwrap();
+    for (name, body) in [("a", "selected"), ("unrelated", "1"), ("./unrelated", "2")] {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(body.len() as u64);
+        tar.append_data(&mut h, name, body.as_bytes()).unwrap();
+    }
+    tar.finish().unwrap();
+    drop(tar);
+    assert!(extract(&tar_path, &cancel).is_err());
+    let member = open_member(&tar_path.join("a"), &cancel).unwrap();
+    assert_eq!(fs::read(&member.path).unwrap(), b"selected");
+    assert!(open_member(&tar_path.join("unrelated"), &cancel).is_err());
+}

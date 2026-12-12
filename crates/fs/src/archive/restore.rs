@@ -44,9 +44,8 @@ pub fn restored_folder(
         check_cancel(cancel)?;
         match std::fs::metadata(ancestor) {
             Ok(stat) if stat.is_dir() => return Ok(ancestor.to_owned()),
-            Ok(_) => {}
-            Err(error)
-                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Ok(_) => return Err(std::io::Error::from(ErrorKind::NotADirectory).into()),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
     }
@@ -56,6 +55,18 @@ pub fn restored_folder(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_replaced_folder_does_not_restore_as_its_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("folder");
+        std::fs::write(&file, b"changed").unwrap();
+        for path in [file.clone(), file.join("child")] {
+            assert!(
+                matches!(restored_folder(&path,false,&false.into()),Err(FsError::Io(error)) if error.kind()==ErrorKind::NotADirectory)
+            );
+        }
+    }
+
     #[test]
     fn unavailable_mounts_never_fall_back_to_the_host_filesystem() {
         for name in [

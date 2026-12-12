@@ -25,6 +25,9 @@ pub(crate) fn rename_noreplace(_source: &Path, _dest: &Path) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) use linux::fd_path;
+
+#[cfg(target_os = "linux")]
 pub(super) mod linux {
     use super::*;
     use crate::transfer::check_cancel;

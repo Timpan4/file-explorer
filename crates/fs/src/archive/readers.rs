@@ -16,10 +16,14 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, UNIX_EPOCH};
 
 const READ_CHUNK: usize = 1024 * 1024;
-const ENTRY_LIMIT: usize = 1_000_000;
+#[cfg(target_os = "linux")]
+pub(super) const PATH_BYTES_LIMIT: usize = 4096;
+#[cfg(target_os = "linux")]
+pub(super) const DEPTH_LIMIT: usize = 128;
+pub(super) const ENTRY_LIMIT: usize = 1_000_000;
 // A streaming decoder must visit every TAR body to find the next header. Allow
 // multi-gigabyte backups while bounding the work one browse can do.
-const DECODED_LIMIT: u64 = 16 * 1024 * 1024 * 1024;
+pub(super) const DECODED_LIMIT: u64 = 16 * 1024 * 1024 * 1024;
 
 pub(super) struct Limits {
     pub entries: usize,

@@ -8,7 +8,7 @@ use std::path::{Component, Path};
 
 // TAR long names and ZIP names can each be large, so the entry bound alone does
 // not bound an index's memory. New names count against this budget.
-const NAME_BYTES_LIMIT: usize = 64 * 1024 * 1024;
+pub(super) const NAME_BYTES_LIMIT: usize = 64 * 1024 * 1024;
 
 pub(super) struct Index {
     nodes: Vec<Node>,

@@ -6,7 +6,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 pub(in crate::archive) fn unpack(
-    file: File,
+    file: &File,
     format: Format,
     dir: &Path,
     only: Option<&Path>,
@@ -70,6 +70,12 @@ impl Output<'_> {
             cancellation_error(self.cancel)?;
             let member = member?;
             let separators = Separators::SlashOrBackslash;
+            let name = member.name()?.replace('\\', "/");
+            let path = Path::new(&name);
+            let dir = member.is_dir() && !member.is_symlink();
+            if !self.relevant(path, dir)? {
+                continue;
+            }
             if !safe_member_path(member.name_raw(), separators)
                 || member.is_symlink()
                 || member
@@ -78,9 +84,6 @@ impl Output<'_> {
             {
                 return Err(invalid("unsafe ZIP entry or unsupported link"));
             }
-            let name = member.name()?.replace('\\', "/");
-            let path = Path::new(&name);
-            let dir = member.is_dir();
             let size = member.size();
             if self.prepare(path, dir, size)? {
                 let mut reader = member.with_reader(files.reader_mut(), Default::default())?;
@@ -106,10 +109,13 @@ impl Output<'_> {
             }
             let mut member = member?;
             let ty = member.header().entry_type();
+            let path = member.path()?.into_owned();
+            if !self.relevant(&path, ty.is_dir())? {
+                continue;
+            }
             if !(ty.is_file() || ty.is_dir()) {
                 return Err(invalid("unsupported TAR link or special file"));
             }
-            let path = member.path()?.into_owned();
             let size = member.size();
             if self.prepare(&path, ty.is_dir(), size)? {
                 body.set(size);
@@ -127,11 +133,34 @@ impl Output<'_> {
         Ok(())
     }
 
+    fn relevant(&self, path: &Path, directory: bool) -> io::Result<bool> {
+        let Some(wanted) = self.only else {
+            return Ok(true);
+        };
+        let path: PathBuf = path
+            .components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir))
+            .collect();
+        if path == wanted {
+            return if directory {
+                Err(invalid("expected a regular archive member"))
+            } else {
+                Ok(true)
+            };
+        }
+        // Neither another file at a parent component nor children under the
+        // selected file can be reconciled with the requested regular member.
+        if path.starts_with(wanted) || (!directory && wanted.starts_with(&path)) {
+            return Err(invalid("conflicting archive member"));
+        }
+        Ok(false)
+    }
+
     fn prepare(&mut self, path: &Path, dir: bool, size: u64) -> io::Result<bool> {
         let raw = path.as_os_str().as_bytes();
         if !safe_member_path(raw, Separators::Slash)
-            || raw.len() > 4096
-            || path.components().count() > 128
+            || raw.len() > PATH_BYTES_LIMIT
+            || path.components().count() > DEPTH_LIMIT
         {
             return Err(invalid("unsafe archive member path"));
         }
@@ -143,18 +172,15 @@ impl Output<'_> {
             };
         }
         self.name_bytes += raw.len();
-        if self.name_bytes > 64 * 1024 * 1024 {
+        if self.name_bytes > crate::archive::index::NAME_BYTES_LIMIT {
             return Err(invalid("archive names exceed 64 MiB"));
         }
         let normalized: PathBuf = path
             .components()
             .filter(|c| matches!(c, std::path::Component::Normal(_)))
             .collect();
-        if !self.seen.insert(normalized.clone()) {
+        if !self.seen.insert(normalized) {
             return Err(invalid("duplicate archive member"));
-        }
-        if self.only.is_some_and(|p| normalized != p) {
-            return Ok(false);
         }
         let target = self.dir.join(path);
         if dir {
