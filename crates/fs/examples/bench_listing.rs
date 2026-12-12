@@ -59,7 +59,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let options = parse_args(std::env::args().skip(1))?;
     if let Some(root) = &options.create {
         fs::create_dir(root)?;
-        return populate(root, options.files.unwrap_or(DEFAULT_FILES));
+        let files = options.files.unwrap_or(DEFAULT_FILES);
+        populate(root, files)?;
+        println!("{}", files + FIXTURE_FOLDERS);
+        return Ok(());
     }
     match &options.dir {
         Some(dir) => benchmark(dir, &options),
@@ -90,7 +93,10 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options, Box<dyn Err
             _ => return Err(format!("unknown argument: {arg}").into()),
         }
     }
-    if (options.files.is_some() || options.create.is_some()) && options.dir.is_some() {
+    if options.create.is_some() && options.dir.is_some() {
+        return Err("--create-fixture cannot be combined with --dir".into());
+    }
+    if options.files.is_some() && options.dir.is_some() {
         return Err("--files builds a fixture and cannot be combined with --dir".into());
     }
     if options.runs < 2 {
@@ -134,7 +140,7 @@ fn populate(root: &Path, files: usize) -> Result<(), Box<dyn Error>> {
     for index in 0..FIXTURE_FOLDERS {
         fs::create_dir(root.join(format!("Folder {index:03}")))?;
     }
-    println!(
+    eprintln!(
         "created fixture {} with {files} files and {FIXTURE_FOLDERS} folders in {:.2} s",
         root.display(),
         started.elapsed().as_secs_f64()

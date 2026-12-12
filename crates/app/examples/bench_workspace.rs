@@ -30,6 +30,7 @@ enum Stage {
     Empty,
     Missing,
     Cancel,
+    Drain,
 }
 
 struct Probe {
@@ -52,6 +53,7 @@ struct Probe {
     recorder: Option<presentation::Recorder>,
     frames: Vec<(Duration, Duration)>,
     previous_offset: f32,
+    dispatched_step: Option<f32>,
 }
 
 fn ms(d: Duration) -> f64 {
@@ -227,9 +229,14 @@ impl Probe {
             Stage::Scroll => {
                 let offset =
                     -f32::from(self.pane.read(cx).scroll.0.borrow().base_handle.offset().y);
-                if offset <= self.previous_offset {
+                let Some(step) = self.dispatched_step.take() else {
                     return;
-                }
+                };
+                assert!(
+                    offset > self.previous_offset,
+                    "scroll stalled at {offset}px (previous {}px, requested {step}px)",
+                    self.previous_offset
+                );
                 self.previous_offset = offset;
                 self.frames
                     .push((elapsed, now.duration_since(frame.started)));
@@ -265,19 +272,44 @@ impl Probe {
                 assert_eq!(self.pane.read(cx).dir(), self.empty);
                 assert_eq!(frame.entries, 0);
                 println!("cancel_to_empty_ms {:.3}", ms(elapsed));
-                let fps = self.report_frames();
-                if fps >= f64::from(self.min_fps) {
-                    println!("BENCHMARK_COMPLETE");
-                } else {
-                    println!(
-                        "Presented {fps:.3} fps, below the requested {} fps",
-                        self.min_fps
-                    );
-                }
-                cx.quit();
+                self.begin(Stage::Drain);
+                self.drain_feedback(cx);
             }
             _ => {}
         }
+    }
+
+    fn drain_feedback(&mut self, cx: &mut Context<Self>) {
+        let pending = self
+            .recorder
+            .as_mut()
+            .expect("scroll recorder")
+            .pending()
+            .expect("read Wayland presentation feedback");
+        if pending > 0 {
+            assert!(
+                self.started.elapsed() < Duration::from_secs(2),
+                "timed out waiting for {pending} presentation results"
+            );
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(5))
+                    .await;
+                this.update(cx, |this, cx| this.drain_feedback(cx)).ok();
+            })
+            .detach();
+            return;
+        }
+        let fps = self.report_frames();
+        if fps >= f64::from(self.min_fps) {
+            println!("BENCHMARK_COMPLETE");
+        } else {
+            println!(
+                "Presented {fps:.3} fps, below the requested {} fps",
+                self.min_fps
+            );
+        }
+        cx.quit();
     }
 
     fn start_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -334,6 +366,7 @@ impl Probe {
                 .expect("scroll timer")
                 .request(window)
                 .expect("request presentation timestamp");
+            this.dispatched_step = Some(step);
             for _ in 0..events {
                 window.dispatch_event(
                     PlatformInput::Scroll(ScrollEvent {
@@ -434,9 +467,9 @@ fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     let large = PathBuf::from(args.next().expect("fixture")).canonicalize()?;
     let empty = PathBuf::from(args.next().expect("empty folder")).canonicalize()?;
-    let files: usize = args.next().expect("file count").parse()?;
+    let expected: usize = args.next().expect("entry count").parse()?;
     let runs: usize = args.next().expect("number of runs").parse()?;
-    anyhow::ensure!(files >= 1000 && runs >= 2 && args.next().is_none());
+    anyhow::ensure!(expected >= 1000 && runs >= 2 && args.next().is_none());
     let min_fps = std::env::var("EXPLORER_BENCH_MIN_FPS")
         .unwrap_or_else(|_| "0".into())
         .parse::<u16>()?;
@@ -514,7 +547,7 @@ fn main() -> anyhow::Result<()> {
                             pane,
                             large,
                             empty,
-                            expected: files + 300,
+                            expected,
                             runs,
                             run: 0,
                             stage: Stage::Startup,
@@ -528,6 +561,7 @@ fn main() -> anyhow::Result<()> {
                             passive,
                             frames: Vec::with_capacity(frame_count),
                             previous_offset: 0.,
+                            dispatched_step: None,
                         });
                         cx.new(|cx| Root::new(probe, window, cx).bg(gpui_kit::transparent_black()))
                     })

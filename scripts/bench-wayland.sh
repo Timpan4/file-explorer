@@ -45,13 +45,18 @@ if "$live"; then
 fi
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/explorer-bench.XXXXXXXX")
+runtime=
+cleanup() {
+    rm -rf -- "$work"
+    if [[ -n $runtime ]]; then rm -rf -- "$runtime"; fi
+}
+trap cleanup EXIT
 runtime=$(mktemp -d /tmp/explorer-display.XXXXXXXX)
-trap 'rm -rf -- "$work" "$runtime"' EXIT
 work=$(realpath "$work")
 echo "Kernel $(uname -rm), $(rustc --version), release"
 LC_ALL=C lscpu | grep -E '^Model name:|^CPU\(s\):'
-echo "Fixture filesystem $(stat -f -c %T "$work"), $files files, 300 directories, $runs runs, no cache drop"
-"$examples/bench_listing" --files "$files" --create-fixture "$work/listing"
+echo "Fixture filesystem $(stat -f -c %T "$work"), $files files, $runs runs, no cache drop"
+entries=$("$examples/bench_listing" --files "$files" --create-fixture "$work/listing")
 mkdir "$work/empty" "$work/home"
 # If timeout terminates GPUI, its TempDir destructor cannot run.
 export TMPDIR="$work" HOME="$work/home" XDG_RUNTIME_DIR="$runtime" XDG_SESSION_TYPE=wayland GTK_A11Y=none
@@ -84,7 +89,7 @@ else
 fi
 # Timeout the client inside the session so Weston and the private bus exit with it.
 if ! "${command[@]}" timeout -k 2 "${EXPLORER_BENCH_TIMEOUT:-90}" "$examples/bench_workspace" \
-    "$work/listing" "$work/empty" "$files" "$runs" | tee "$runtime/result" ||
+    "$work/listing" "$work/empty" "$entries" "$runs" | tee "$runtime/result" ||
     ! grep -qx BENCHMARK_COMPLETE "$runtime/result"; then
     [[ ! -s $runtime/weston.log ]] || tail -n 8 "$runtime/weston.log" >&2
     echo "Benchmark failed or incomplete" >&2

@@ -122,10 +122,18 @@ impl Recorder {
         Ok(())
     }
 
-    pub(super) fn finish(mut self, count: usize) -> Result<Report> {
-        // Several further frames (empty, missing, cancelled) have been submitted
-        // since scrolling. Drain the guest queue outside the timed interval.
-        self.queue.roundtrip(&mut self.events)?;
+    // The host event loop reads the display. Only drain our guest queue here.
+    pub(super) fn pending(&mut self) -> Result<usize> {
+        self.queue.dispatch_pending(&mut self.events)?;
+        Ok(self
+            .events
+            .frames
+            .iter()
+            .filter(|s| matches!(s, Sample::Pending))
+            .count())
+    }
+
+    pub(super) fn finish(self, count: usize) -> Result<Report> {
         ensure!(
             self.events.frames.len() == count,
             "missing feedback requests"
