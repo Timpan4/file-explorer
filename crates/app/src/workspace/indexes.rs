@@ -77,8 +77,8 @@ impl Workspace {
                 let mut title = "Search indexes    ·    Names and paths on one mount".to_owned();
                 match catalog {
                     Ok(catalog) => {
-                        if catalog.failed != 0 {
-                            title = format!("{} indexes unavailable", catalog.failed);
+                        if let Some(reason) = catalog.errors.first() {
+                            title = format!("{} unavailable · {reason}", catalog.failed);
                         }
                         for info in catalog.roots {
                             if !roots.contains(&info.root) {

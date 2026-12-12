@@ -1,6 +1,7 @@
 use super::*;
 use crate::search::IGNORED_DIRS;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const CREATE: &str = "
@@ -15,7 +16,6 @@ const CREATE: &str = "
 
 fn open_root(root: &Path, selected: &File) -> io::Result<File> {
     use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
-    use std::os::unix::fs::MetadataExt;
     let dir = File::from(
         openat2(
             CWD,
@@ -52,10 +52,24 @@ impl Index {
         );
         let root = root.canonicalize()?;
         let anchor = open_root(&root, &selected)?;
-        let _lock = self.exclusive()?;
-        let temp = tempfile::NamedTempFile::new_in(&self.directory)?;
+        let locked = self.exclusive()?;
+        let directory = crate::transfer::publish::fd_path(&locked);
+        let temp = tempfile::NamedTempFile::new_in(&directory)?;
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        let mut db = Connection::open_with_flags(temp.path(), flags).map_err(sql)?;
+        // SQLite's NOFOLLOW also rejects /proc/self/fd. Resolve its staging
+        // filename once, then verify the locked directory before writing.
+        let sqlite_path = temp.path().canonicalize()?;
+        let mut db = Connection::open_with_flags(&sqlite_path, flags).map_err(sql)?;
+        self.check_directory(&locked)?;
+        let same_stage = || -> io::Result<()> {
+            let metadata = temp.as_file().metadata()?;
+            let current = sqlite_path.symlink_metadata()?;
+            if (metadata.dev(), metadata.ino()) != (current.dev(), current.ino()) {
+                return Err(io::Error::other("the index staging file changed"));
+            }
+            Ok(())
+        };
+        same_stage()?;
         let stop = cancel.clone();
         db.progress_handler(4000, Some(move || stop.load(Ordering::Relaxed)))
             .map_err(sql)?;
@@ -87,7 +101,9 @@ impl Index {
         temp.as_file().sync_all()?;
         check(&cancel)?;
         open_root(&root, &anchor)?;
-        temp.persist(self.path(&root))
+        self.check_directory(&locked)?;
+        same_stage()?;
+        temp.persist(directory.join(Self::filename(&root)))
             .map_err(|error| error.error)?;
         Ok(Summary {
             root,

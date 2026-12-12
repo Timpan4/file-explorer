@@ -186,3 +186,60 @@ fn unavailable_snapshot_cleanup_is_scoped_to_the_file_shown() {
     assert!(!file.exists());
     assert_eq!(fs::read(&other).unwrap(), b"other");
 }
+
+#[test]
+fn forget_uses_the_same_folder_key_as_rebuild_and_survives_unmount() {
+    let temp = tempfile::tempdir().unwrap();
+    let real = temp.path().join("real");
+    fs::create_dir(&real).unwrap();
+    let alias = temp.path().join("alias");
+    symlink(&real, &alias).unwrap();
+    let index = Index::new(temp.path());
+    let info = index.rebuild(&alias, Arc::default(), |_| {}).unwrap();
+    index.forget(&alias).unwrap();
+    assert!(!index.path(&info.root).exists());
+    index.rebuild(&alias, Arc::default(), |_| {}).unwrap();
+    fs::remove_dir(&real).unwrap();
+    index.forget(&info.root).unwrap();
+    assert!(!index.path(&info.root).exists());
+}
+
+#[test]
+fn a_replaced_cache_does_not_receive_a_locked_build() {
+    let temp = tempfile::tempdir().unwrap();
+    let index = Index::new(temp.path());
+    let dir = temp.path().join("tree");
+    fs::create_dir(&dir).unwrap();
+    for i in 0..5000 {
+        File::create(dir.join(i.to_string())).unwrap();
+    }
+    let result = index.rebuild(&dir, Arc::default(), |_| {
+        fs::rename(&index.directory, temp.path().join("old")).unwrap();
+        fs::create_dir(&index.directory).unwrap();
+    });
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("index directory changed")
+    );
+    assert!(fs::read_dir(index.directory).unwrap().next().is_none());
+}
+
+#[test]
+fn temporarily_unreadable_snapshot_is_retryable() {
+    use std::os::unix::fs::PermissionsExt;
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let index = Index::new(temp.path());
+    fs::create_dir(&index.directory).unwrap();
+    let path = index.path(Path::new("/offline"));
+    fs::write(&path, b"unreadable").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0)).unwrap();
+    let result = index.query("", Default::default(), Arc::default()).unwrap();
+    assert_eq!(result.failed, 1);
+    assert!(result.errors[0].contains("Retry later"));
+    assert!(result.unavailable.is_empty());
+}

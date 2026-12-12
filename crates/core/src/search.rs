@@ -102,9 +102,15 @@ impl TopHits {
 
     fn trim(&mut self) {
         self.hits.sort_by(compare_hits);
-        let mut seen = std::collections::HashSet::with_capacity(self.hits.len());
-        self.hits
-            .retain(|hit| seen.insert(hit.candidate.raw_path.clone()));
+        let keep = {
+            let mut seen = std::collections::HashSet::with_capacity(self.hits.len());
+            self.hits
+                .iter()
+                .map(|hit| seen.insert(hit.candidate.raw_path.as_os_str()))
+                .collect::<Vec<_>>()
+        };
+        let mut keep = keep.into_iter();
+        self.hits.retain(|_| keep.next() == Some(true));
         self.limited |= self.hits.len() > self.limit;
         self.hits.truncate(self.limit);
     }

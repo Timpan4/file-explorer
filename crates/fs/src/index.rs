@@ -56,12 +56,35 @@ pub struct Results {
     pub hits: Vec<SearchHit>,
     pub roots: Vec<Summary>,
     pub failed: usize,
+    pub errors: Vec<String>,
     pub unavailable: Vec<UnavailableIndex>,
     pub limited: bool,
 }
 
 fn sql(error: rusqlite::Error) -> FsError {
     io::Error::other(error).into()
+}
+
+fn invalid_snapshot(error: &FsError) -> bool {
+    let FsError::Io(error) = error else {
+        return false;
+    };
+    if error.kind() == io::ErrorKind::InvalidData {
+        return true;
+    }
+    let Some(sql) = error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<rusqlite::Error>())
+    else {
+        return false;
+    };
+    matches!(
+        sql,
+        rusqlite::Error::QueryReturnedNoRows | rusqlite::Error::InvalidColumnType(..)
+    ) || matches!(
+        sql.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+    )
 }
 
 fn check(cancel: &CancelFlag) -> Result<(), FsError> {
@@ -107,14 +130,34 @@ impl Index {
         }
     }
 
-    fn path(&self, root: &Path) -> PathBuf {
+    fn filename(root: &Path) -> String {
         let hash = hex(&Sha256::digest(root.as_os_str().as_bytes()));
-        self.directory.join(format!("{hash}.sqlite"))
+        format!("{hash}.sqlite")
+    }
+
+    fn path(&self, root: &Path) -> PathBuf {
+        self.directory.join(Self::filename(root))
+    }
+
+    fn check_directory(&self, locked: &File) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let expected = locked.metadata()?;
+        let current = self.directory.symlink_metadata()?;
+        if expected.dev() != current.dev() || expected.ino() != current.ino() {
+            return Err(io::Error::other("the index directory changed"));
+        }
+        Ok(())
     }
 
     fn exclusive(&self) -> Result<File, FsError> {
         cache::prepare(&self.directory)?;
-        let dir = File::open(&self.directory)?;
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = File::options()
+            .read(true)
+            .custom_flags(
+                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::DIRECTORY).bits() as i32,
+            )
+            .open(&self.directory)?;
         dir.try_lock().map_err(|error| match error {
             fs::TryLockError::WouldBlock => io::Error::other("an index update is already running"),
             fs::TryLockError::Error(error) => error,
@@ -143,8 +186,16 @@ impl Index {
     }
 
     pub fn forget(&self, root: &Path) -> Result<(), FsError> {
-        let _lock = self.exclusive()?;
-        fs::remove_file(self.path(root))?;
+        let locked = self.exclusive()?;
+        let folder = crate::transfer::publish::fd_path(&locked);
+        // Prefer the catalog key, which works even after an unmount.
+        let key = if root.is_absolute() && folder.join(Self::filename(root)).try_exists()? {
+            root.to_owned()
+        } else {
+            root.canonicalize()?
+        };
+        self.check_directory(&locked)?;
+        fs::remove_file(folder.join(Self::filename(&key)))?;
         Ok(())
     }
 
@@ -185,17 +236,34 @@ impl Index {
                 let info = summary(&db)?;
                 check(&cancel)?;
                 if !info.root.is_absolute() || self.path(&info.root) != path {
-                    return Err(io::Error::other("invalid index root").into());
+                    return Err(
+                        io::Error::new(io::ErrorKind::InvalidData, "invalid index root").into(),
+                    );
                 }
 
                 let rows = lookup(&db, &info.root, &needle, options, limit, &cancel)?;
                 Ok::<_, FsError>((info, rows))
             })();
             check(&cancel)?;
-            let Ok((info, rows)) = result else {
-                results.failed += 1;
-                results.unavailable.extend(snapshot);
-                continue;
+            let (info, rows) = match result {
+                Ok(data) => data,
+                Err(error) => {
+                    results.failed += 1;
+                    let invalid = invalid_snapshot(&error);
+                    let advice = if invalid {
+                        "Invalid snapshot"
+                    } else {
+                        "Retry later"
+                    };
+                    let label = path.file_stem().unwrap_or_default().to_string_lossy();
+                    results
+                        .errors
+                        .push(format!("{advice} · {:.12} · {error}", label));
+                    if invalid {
+                        results.unavailable.extend(snapshot);
+                    }
+                    continue;
+                }
             };
             results.roots.push(info);
             ranked.merge(rows);
