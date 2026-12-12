@@ -14,7 +14,6 @@ struct WaitingPaste {
     id: u64,
     generation: u64,
     destination: PathBuf,
-    pane: WeakEntity<Pane>,
 }
 
 pub(in crate::file_ops) struct NativePaste {
@@ -74,6 +73,8 @@ impl FileOpsQueue {
         if paths.is_empty() {
             return;
         }
+        let previous = self.clipboard.read(cx).generation();
+        self.cancel_waiters(previous, cx);
         let paths = Arc::new(paths);
         let generation = self.clipboard.update(cx, |clipboard, cx| {
             let generation = clipboard.capture(mode, paths.clone());
@@ -103,19 +104,22 @@ impl FileOpsQueue {
         if !published {
             // A stopped adapter may drop the sender without a loss event.
             self.lose_selection(generation, cx);
+            return;
         }
         self.discard_lost_selection(cx);
         let Some(native) = &mut self.native else {
             return;
         };
-        if published
-            && native
-                .publishing
-                .as_ref()
-                .is_some_and(|s| s.generation == generation)
+        if !native
+            .publishing
+            .as_ref()
+            .is_some_and(|s| s.generation == generation)
+            || native.ownership.is_lost(generation)
         {
-            native.offered = native.publishing.take();
+            self.cancel_waiters(generation, cx);
+            return;
         }
+        native.offered = native.publishing.take();
         // One completion owns all waiters. Independent tasks may wake in
         // reverse order and let a later destination claim a Cut first.
         let waiting = native
@@ -123,12 +127,59 @@ impl FileOpsQueue {
             .extract_if(.., |w| w.generation == generation)
             .collect::<Vec<_>>();
         for request in waiting {
-            if self.clipboard.read(cx).generation() == generation {
-                self.dispatch_paste(request.id, request.destination, request.pane, cx);
+            // Never re-enter the native-read path from a speculative paste.
+            let job = if self.clipboard.read(cx).generation() == generation
+                && self
+                    .native
+                    .as_ref()
+                    .is_some_and(|n| !n.ownership.is_lost(generation))
+            {
+                self.local_paste(request.destination, cx)
             } else {
-                self.fill_paste(request.id, None, cx);
-            }
+                None
+            };
+            self.fill_paste(request.id, job, cx);
         }
+    }
+
+    fn cancel_waiters(&mut self, generation: u64, cx: &mut Context<Self>) {
+        let Some(native) = &mut self.native else {
+            return;
+        };
+        let ids = native
+            .waiting
+            .extract_if(.., |w| w.generation == generation)
+            .map(|w| w.id)
+            .collect::<std::collections::HashSet<_>>();
+        if !ids.is_empty() {
+            self.pending
+                .retain(|entry| !matches!(entry, Pending::Paste(id) if ids.contains(id)));
+            self.start_next(cx);
+            cx.notify();
+        }
+    }
+
+    fn local_paste(&mut self, destination: PathBuf, cx: &mut Context<Self>) -> Option<Job> {
+        let (kind, sources, cut) = self
+            .clipboard
+            .update(cx, |clipboard, _| clipboard.begin_paste())?;
+        if let Some(cut) = cut
+            && let Some(source) = self
+                .native
+                .as_ref()
+                .and_then(|native| native.source(cut.get()))
+        {
+            source.set_payloads(None);
+        }
+        Some(Job {
+            request: TransferRequest {
+                id: 0,
+                kind,
+                sources,
+                destination: Some(destination),
+            },
+            cut,
+        })
     }
 
     pub(crate) fn paste(
@@ -151,7 +202,6 @@ impl FileOpsQueue {
                 id,
                 generation: source.generation,
                 destination,
-                pane,
             });
             cx.notify();
             return;
@@ -167,31 +217,8 @@ impl FileOpsQueue {
         cx: &mut Context<Self>,
     ) {
         if self.clipboard.read(cx).has_contents() {
-            if let Some((kind, sources, cut)) = self
-                .clipboard
-                .update(cx, |clipboard, _| clipboard.begin_paste())
-            {
-                let job = Job {
-                    request: TransferRequest {
-                        id: 0,
-                        kind,
-                        sources,
-                        destination: Some(destination),
-                    },
-                    cut,
-                };
-                if let Some(cut) = cut
-                    && let Some(source) = self
-                        .native
-                        .as_ref()
-                        .and_then(|native| native.source(cut.get()))
-                {
-                    source.set_payloads(None);
-                }
-                self.fill_paste(id, Some(job), cx);
-            } else {
-                self.fill_paste(id, None, cx);
-            }
+            let job = self.local_paste(destination, cx);
+            self.fill_paste(id, job, cx);
             return;
         }
 
@@ -274,6 +301,7 @@ impl FileOpsQueue {
     }
 
     fn lose_selection(&mut self, generation: u64, cx: &mut Context<Self>) {
+        self.cancel_waiters(generation, cx);
         if let Some(native) = &mut self.native
             && native.source(generation).is_some()
         {

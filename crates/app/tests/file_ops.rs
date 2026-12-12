@@ -594,18 +594,24 @@ async fn wayland_clipboard_interoperability(cx: &mut TestAppContext) {
     let incoming = dir.join("peer");
     let (workspace, cx) = open_with_clipboard(cx, &files, Some(native));
     cx.simulate_keystrokes("ctrl-a");
+    let queue = cx.update(|_, cx| workspace.read(cx).file_operations().clone());
+    fs::write(dir.join("delay"), "").unwrap();
     for (keys, check) in [("ctrl-c", "copy"), ("ctrl-x", "cut")] {
         cx.simulate_keystrokes(keys);
         cx.run_until_parked();
+        assert_eq!(signals.next().unwrap().unwrap(), "delayed");
         assert_eq!(signals.next().unwrap().unwrap(), "selected");
         assert!(Command::new(&peer).arg(check).status().unwrap().success());
     }
+    fs::remove_file(dir.join("delay")).unwrap();
     fs::write(dir.join("reject-second"), "").unwrap();
     cx.simulate_keystrokes("ctrl-c ctrl-x");
     cx.run_until_parked();
     assert_eq!(signals.next().unwrap().unwrap(), "selected");
     assert_eq!(signals.next().unwrap().unwrap(), "rejected");
     fs::remove_file(dir.join("reject-second")).unwrap();
+    assert!(Command::new(&peer).arg("copy").status().unwrap().success());
+    assert_eq!(signals.next().unwrap().unwrap(), "destroyed");
     assert!(Command::new(&peer).arg("copy").status().unwrap().success());
     for (format, name, content) in [
         ("gnome", "new file", "copied"),
@@ -617,7 +623,16 @@ async fn wayland_clipboard_interoperability(cx: &mut TestAppContext) {
             fs::write(dir.join("reject"), "").unwrap();
             cx.simulate_keystrokes("home ctrl-x");
             assert_eq!(signals.next().unwrap().unwrap(), "rejected");
+            // A paste queued against a rejected Cut cannot silently adopt
+            // the foreign selection. Only a fresh paste can read that source.
+            cx.simulate_keystrokes("ctrl-v");
+            assert!(cx.update(|_, cx| queue.read(cx).is_busy()));
             fs::remove_file(dir.join("reject")).unwrap();
+            assert_eq!(signals.next().unwrap().unwrap(), "destroyed");
+            cx.condition(&queue, |queue, _| !queue.is_busy()).await;
+            cx.run_until_parked();
+            assert!(!files.join(name).exists());
+            assert!(!cx.update(|_, cx| workspace.read(cx).is_cut(&files.join("out file"), cx)));
         }
         cx.simulate_keystrokes("ctrl-v");
         wait_for_outcome(&workspace, cx).await;

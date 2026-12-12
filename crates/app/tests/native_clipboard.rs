@@ -707,3 +707,69 @@ async fn foreign_archive_member_does_not_block_regular_files(cx: &mut TestAppCon
     );
     assert!(!folders.destination.join("inside.txt").exists());
 }
+
+#[gpui_kit::test]
+async fn superseding_a_gated_cut_unblocks_later_work_before_confirmation(cx: &mut TestAppContext) {
+    let folders = Folders::new();
+    let source = folders.write("a");
+    let other = folders.write("b");
+    let (ws, recorder, cx) = open_recorded(cx, &folders.source);
+    let release = recorder.pause_next_offer();
+    cx.simulate_keystrokes("home ctrl-x");
+    navigate(&ws, &folders.destination, cx);
+    cx.simulate_keystrokes("ctrl-v");
+    cx.run_until_parked();
+    let queue = cx.update(|_, cx| ws.read(cx).file_operations().clone());
+    ws.update(cx, |ws, cx| {
+        ws.enqueue(
+            TransferRequest {
+                id: 0,
+                kind: TransferKind::Copy,
+                sources: vec![other],
+                destination: Some(folders.destination.clone()),
+            },
+            cx,
+        )
+    });
+    assert_eq!(queue.read_with(cx, |q, _| q.transfers_started()), 0);
+    navigate(&ws, &folders.source, cx);
+    cx.simulate_keystrokes("home ctrl-c");
+    cx.condition(&queue, |q, _| q.transfers_started() == 1 && !q.is_busy())
+        .await;
+    assert!(folders.destination.join("b").exists());
+    assert!(source.exists());
+    assert!(!folders.destination.join("a").exists());
+    release.send(()).unwrap();
+    cx.run_until_parked();
+    assert_eq!(queue.read_with(cx, |q, _| q.transfers_started()), 1);
+}
+
+#[gpui_kit::test]
+async fn a_waiting_cut_never_adopts_a_foreign_kde_cut(cx: &mut TestAppContext) {
+    let folders = Folders::new();
+    let local = folders.write("a");
+    let foreign = folders.write("b");
+    let (ws, recorder, cx) = open_recorded(cx, &folders.source);
+    let release = recorder.pause_next_offer();
+    cx.simulate_keystrokes("home ctrl-x");
+    navigate(&ws, &folders.destination, cx);
+    cx.simulate_keystrokes("ctrl-v");
+    cx.run_until_parked();
+    let queue = cx.update(|_, cx| ws.read(cx).file_operations().clone());
+    assert!(queue.read_with(cx, |q, _| q.is_busy()));
+    recorder.set_foreign(
+        None,
+        Some(format!("file://{}", foreign.display()).into_bytes()),
+        Some(b"1".to_vec()),
+    );
+    cx.run_until_parked();
+    assert!(!queue.read_with(cx, |q, _| q.is_busy()));
+    release.send(()).unwrap();
+    cx.run_until_parked();
+    assert_eq!(queue.read_with(cx, |q, _| q.transfers_started()), 0);
+    assert!(foreign.exists() && local.exists());
+    assert!(fs::read_dir(&folders.destination).unwrap().next().is_none());
+    cx.simulate_keystrokes("ctrl-v");
+    wait_for_row(&ws, "b", cx).await;
+    assert!(local.exists() && !foreign.exists());
+}

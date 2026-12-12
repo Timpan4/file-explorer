@@ -33,6 +33,22 @@ pub(super) enum Device {
     ),
 }
 
+pub(super) enum SourceProxy {
+    Ext(ext_source::ExtDataControlSourceV1),
+    Wlr(wlr_source::ZwlrDataControlSourceV1),
+}
+
+impl Drop for SourceProxy {
+    fn drop(&mut self) {
+        // A compositor can silently ignore set_selection without cancelling it.
+        match self {
+            Self::Ext(source) if source.is_alive() => source.destroy(),
+            Self::Wlr(source) if source.is_alive() => source.destroy(),
+            _ => {}
+        }
+    }
+}
+
 impl Device {
     pub(super) fn bind(
         registry: &wl_registry::WlRegistry,
@@ -66,7 +82,7 @@ impl Device {
         generation: u64,
         marker: &str,
         handle: &QueueHandle<State>,
-    ) {
+    ) -> SourceProxy {
         let mimes = payloads.mime_types();
         match self {
             Self::Ext(manager, device) => {
@@ -76,6 +92,7 @@ impl Device {
                 }
                 source.offer(marker.into());
                 device.set_selection(Some(&source));
+                SourceProxy::Ext(source)
             }
             Self::Wlr(manager, device) => {
                 let source = manager.create_data_source(handle, generation);
@@ -84,6 +101,7 @@ impl Device {
                 }
                 source.offer(marker.into());
                 device.set_selection(Some(&source));
+                SourceProxy::Wlr(source)
             }
         }
     }
@@ -173,13 +191,10 @@ macro_rules! data_control_dispatch {
         }
 
         impl Dispatch<$source::$source_ty, u64> for State {
-            fn event(state: &mut Self, source: &$source::$source_ty, event: $source::Event, generation: &u64, _: &Connection, _: &QueueHandle<Self>) {
+            fn event(state: &mut Self, _: &$source::$source_ty, event: $source::Event, generation: &u64, _: &Connection, _: &QueueHandle<Self>) {
                 match event {
                     $source::Event::Send { mime_type, fd } => state.serve(*generation, mime_type, fd),
-                    $source::Event::Cancelled => {
-                        source.destroy();
-                        state.cancelled(*generation);
-                    }
+                    $source::Event::Cancelled => state.cancelled(*generation),
                     _ => {}
                 }
             }

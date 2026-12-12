@@ -10,16 +10,22 @@ test -x "$EXPLORER_TEST_PEER"
 export EXPLORER_TEST_PEER
 binary=$(cargo test -q -p file-explorer --test file_ops --no-run --message-format=json | artifact file_ops)
 test -x "$binary"
-fixture=$(mktemp -d /tmp/explorer-clipboard.XXXXXXXX)
-trap 'rm -rf -- "$fixture"' EXIT
-cc -O2 -DNDEBUG -DWLR_USE_UNSTABLE scripts/test-seat.c -o "$fixture/seat" $(pkg-config --cflags --libs wlroots-0.20 wayland-server)
-export HOME="$fixture" XDG_RUNTIME_DIR="$fixture" XDG_CONFIG_HOME="$fixture/config"
-export XDG_CACHE_HOME="$fixture/cache" XDG_DATA_HOME="$fixture/data" XDG_STATE_HOME="$fixture/state"
-export EXPLORER_TEST_SEAT="$fixture" WAYLAND_DISPLAY=wayland-explorer-test
-unset DISPLAY WAYLAND_SOCKET XDG_ACTIVATION_TOKEN DBUS_SESSION_BUS_ADDRESS
-mkdir -p "$fixture"/{files,peer}
-printf 'sent' > "$fixture/files/out file"
-printf 'copied' > "$fixture/peer/new file"
-printf 'moved' > "$fixture/peer/move file"
-timeout 20 "$binary" --exact wayland_clipboard_interoperability --ignored --nocapture | tee "$fixture/result"
-grep -q '1 passed' "$fixture/result"
+run_seat() (
+    export EXPLORER_TEST_PROTOCOL="$1"
+    echo "Testing the $1 Wayland clipboard"
+    fixture=$(mktemp -d /tmp/explorer-clipboard.XXXXXXXX)
+    trap 'rm -rf -- "$fixture"' EXIT
+    cc -Wall -Wextra -Werror -O2 -DNDEBUG -DWLR_USE_UNSTABLE scripts/test-seat.c -o "$fixture/seat" $(pkg-config --cflags --libs wlroots-0.20 wayland-server)
+    export HOME="$fixture" XDG_RUNTIME_DIR="$fixture" XDG_CONFIG_HOME="$fixture/config"
+    export XDG_CACHE_HOME="$fixture/cache" XDG_DATA_HOME="$fixture/data" XDG_STATE_HOME="$fixture/state"
+    export EXPLORER_TEST_SEAT="$fixture" WAYLAND_DISPLAY=wayland-explorer-test
+    unset DISPLAY WAYLAND_SOCKET XDG_ACTIVATION_TOKEN DBUS_SESSION_BUS_ADDRESS
+    mkdir -p "$fixture"/{files,peer}
+    printf 'sent' > "$fixture/files/out file"
+    printf 'copied' > "$fixture/peer/new file"
+    printf 'moved' > "$fixture/peer/move file"
+    timeout 20 "$binary" --exact wayland_clipboard_interoperability --ignored --nocapture | tee "$fixture/result"
+    grep -q '1 passed' "$fixture/result"
+)
+run_seat ext
+run_seat wlr
