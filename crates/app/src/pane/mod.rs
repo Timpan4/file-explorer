@@ -38,6 +38,7 @@ pub enum LoadState {
 /// folder runs, then swapped in one step.
 struct Listing {
     dir: PathBuf,
+    directory_id: Option<(u64, u64)>,
     entries: Arc<[Entry]>,
     archive: Option<PathBuf>,
     /// False until the first listing classifies this location, even if it is empty.
@@ -172,6 +173,7 @@ impl Pane {
             pending_reveal: None,
             listing: Listing {
                 dir,
+                directory_id: None,
                 entries: Arc::default(),
                 archive: None,
                 resolved: false,
@@ -208,6 +210,12 @@ impl Pane {
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
         }
+    }
+
+    pub(crate) fn directory_id(&self) -> Option<(u64, u64)> {
+        self.listing
+            .directory_id
+            .filter(|_| self.listing.dir == self.dir())
     }
 
     pub fn dir(&self) -> &Path {

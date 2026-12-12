@@ -36,7 +36,10 @@ fn escape_on_an_empty_selection_discards_a_pending_batch_restore(cx: &mut TestAp
         workspace.update(cx, |workspace, cx| {
             let pane = workspace.active_pane(cx);
             assert_eq!(pane.read(cx).selected_paths(), std::slice::from_ref(&old));
-            (workspace.batch_refresh(folder.path(), &plan, cx), pane)
+            (
+                workspace.batch_refresh(folder.path(), None, &plan, cx),
+                pane,
+            )
         })
     });
     // This tab was never captured with the selection. It still needs the completed listing.
@@ -70,7 +73,11 @@ fn escape_on_an_empty_selection_discards_a_pending_batch_restore(cx: &mut TestAp
 fn committed_batch_refresh_survives_the_origin_window(cx: &mut TestAppContext) {
     use gpui_kit::{VisualTestContext, px, size};
     let root = tempfile::tempdir().unwrap();
-    let dir = root.path();
+    let folder = root.path().join("folder");
+    let alias = root.path().join("alias");
+    fs::create_dir(&folder).unwrap();
+    std::os::unix::fs::symlink(&folder, &alias).unwrap();
+    let dir = folder.as_path();
     // Create in reverse order. Directory iteration order differs across filesystems.
     fs::write(dir.join("second"), "two").unwrap();
     fs::write(dir.join("before"), "one").unwrap();
@@ -78,7 +85,7 @@ fn committed_batch_refresh_survives_the_origin_window(cx: &mut TestAppContext) {
         crate::init(cx);
         cx.set_global(LiveRefresh(false));
     });
-    let make = |cx: &mut TestAppContext| {
+    let make = |cx: &mut TestAppContext, dir: &std::path::Path| {
         let mut workspace = None;
         let handle = cx.open_window(size(px(1100.), px(720.)), |window, cx| {
             let view = cx.new(|cx| Workspace::new(dir.to_owned(), window, cx));
@@ -90,8 +97,8 @@ fn committed_batch_refresh_survives_the_origin_window(cx: &mut TestAppContext) {
             VisualTestContext::from_window(handle.into(), cx),
         )
     };
-    let (first, mut origin) = make(cx);
-    let (second, mut survivor) = make(cx);
+    let (first, mut origin) = make(cx, dir);
+    let (second, mut survivor) = make(cx, &alias);
     origin.update(|window, _| window.activate_window());
     origin.run_until_parked();
     let (release, gate) = futures::channel::oneshot::channel();
@@ -115,6 +122,7 @@ fn committed_batch_refresh_survives_the_origin_window(cx: &mut TestAppContext) {
     let pane = cx.update(|cx| second.read(cx).active_pane(cx));
     let assert_visible = |cx: &mut TestAppContext, expected: [&str; 2]| {
         pane.read_with(cx, |pane, _| {
+            assert_eq!(pane.dir(), alias);
             let names = pane
                 .rows()
                 .iter()

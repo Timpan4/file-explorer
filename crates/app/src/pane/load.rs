@@ -110,6 +110,7 @@ impl Pane {
                     pane.restored_path(&dir, cx);
                     pane.apply_listing(
                         Listing {
+                            directory_id: None,
                             dir: dir.clone(),
                             entries: entries.clone(),
                             archive: source.archive_path().map(Path::to_path_buf),
@@ -153,7 +154,7 @@ impl Pane {
                     let projected = view
                         .orders_by_metadata()
                         .then(|| Projection::new(view, &entries));
-                    Ok::<_, FsError>((entries.into(), projected, warning))
+                    Ok::<_, FsError>((entries.into(), projected, warning, source.directory_id()))
                 }))
                 .await;
             let _ = this.update(cx, |pane, cx| {
@@ -161,7 +162,8 @@ impl Pane {
                     return;
                 }
                 match enriched {
-                    Ok((entries, projected, warning)) => {
+                    Ok((entries, projected, warning, directory_id)) => {
+                        pane.listing.directory_id = directory_id;
                         pane.details_warning = warning;
                         pane.apply_metadata(generation, entries, projected, cx)
                     }
@@ -195,6 +197,7 @@ impl Pane {
         self.git_status.clear();
         self.selection.clear();
         self.listing = Listing {
+            directory_id: None,
             dir: self.dir().to_owned(),
             entries,
             archive: None,
@@ -439,6 +442,7 @@ impl Pane {
         let keep = self.listing.resolved && !self.provisional && self.listing.dir == self.dir();
         if !keep {
             self.listing = Listing {
+                directory_id: None,
                 dir: self.dir().to_owned(),
                 entries: Arc::default(),
                 archive,

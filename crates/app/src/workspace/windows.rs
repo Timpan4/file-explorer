@@ -253,6 +253,7 @@ impl Workspace {
     // Batch completion can race an ordinary navigation or a cross-window tab move.
     pub(super) fn live_panes_in(
         dir: &Path,
+        directory_id: Option<(u64, u64)>,
         borrowed: Option<(&Self, gpui_kit::EntityId)>,
         cx: &App,
     ) -> Vec<Entity<Pane>> {
@@ -264,7 +265,9 @@ impl Workspace {
                     .flat_map(|slot| slot.panel.read(cx).panes())
                     .filter(|pane| {
                         let pane = pane.read(cx);
-                        !pane.is_deferred() && pane.dir() == dir
+                        !pane.is_deferred()
+                            && (pane.dir() == dir
+                                || directory_id.is_some() && pane.directory_id() == directory_id)
                     })
                     .cloned(),
             );

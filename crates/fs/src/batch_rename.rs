@@ -106,6 +106,10 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 impl Snapshot {
+    pub fn directory_id(&self) -> (u64, u64) {
+        (self.root.identity.dev, self.root.identity.ino)
+    }
+
     pub fn capture(dir: &Path, sources: &HashMap<OsString, Identity>) -> Result<Self, Error> {
         let folder = Folder::open(dir)?;
         let root = Root {
@@ -183,6 +187,10 @@ impl Snapshot {
 }
 
 impl Undo {
+    pub fn directory_id(&self) -> (u64, u64) {
+        (self.root.identity.dev, self.root.identity.ino)
+    }
+
     pub fn dir(&self) -> &Path {
         &self.root.path
     }

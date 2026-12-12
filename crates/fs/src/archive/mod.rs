@@ -85,6 +85,17 @@ enum Source {
 }
 
 impl ListingSource {
+    /// Read during enrichment, so the first rows do not wait for folder metadata.
+    #[cfg(unix)]
+    pub fn directory_id(&self) -> Option<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let Source::Directory(path) = &self.0 else {
+            return None;
+        };
+        let metadata = path.metadata().ok()?;
+        Some((metadata.dev(), metadata.ino()))
+    }
+
     pub fn archive_path(&self) -> Option<&Path> {
         match &self.0 {
             Source::Directory(_) => None,

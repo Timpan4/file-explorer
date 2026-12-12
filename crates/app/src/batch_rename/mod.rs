@@ -36,12 +36,13 @@ enum Event {
 
 struct Refresh {
     dir: PathBuf,
+    directory_id: Option<(u64, u64)>,
     panes: Vec<(WeakEntity<Pane>, BatchSelection, u64)>,
 }
 
 impl Refresh {
     fn finish(mut self, applied: bool, cx: &mut App) -> PathBuf {
-        for pane in Workspace::live_panes_in(&self.dir, None, cx) {
+        for pane in Workspace::live_panes_in(&self.dir, self.directory_id, None, cx) {
             let previous = self
                 .panes
                 .iter()
@@ -181,12 +182,18 @@ impl Workspace {
         cx.notify();
     }
 
-    fn batch_refresh(&self, dir: &Path, plan: &Plan, cx: &Context<Self>) -> Refresh {
-        let panes = Self::live_panes_in(dir, Some((self, cx.entity_id())), cx)
+    fn batch_refresh(
+        &self,
+        dir: &Path,
+        directory_id: Option<(u64, u64)>,
+        plan: &Plan,
+        cx: &Context<Self>,
+    ) -> Refresh {
+        let panes = Self::live_panes_in(dir, directory_id, Some((self, cx.entity_id())), cx)
             .into_iter()
             .filter_map(|pane| {
                 let active = pane.read(cx);
-                (active.dir() == dir && active.has_complete_listing()).then(|| {
+                active.has_complete_listing().then(|| {
                     (
                         pane.downgrade(),
                         active.batch_selection(plan),
@@ -196,6 +203,7 @@ impl Workspace {
             })
             .collect();
         Refresh {
+            directory_id,
             dir: dir.to_owned(),
             panes,
         }
@@ -232,7 +240,7 @@ impl Workspace {
         let gate = self.batch_rename.completion_gate.take();
         self.batch_rename.pending = Some(cancel.clone());
         dialog.update(cx, |dialog, cx| dialog.set_running(window, cx));
-        let refresh = self.batch_refresh(dir, &plan, cx);
+        let refresh = self.batch_refresh(dir, Some(snapshot.directory_id()), &plan, cx);
         let count = plan.changed_count();
         let dialog = dialog.downgrade();
         cx.spawn_in(window, async move |this, cx| {
@@ -313,7 +321,7 @@ impl Workspace {
         };
         self.batch_rename.pending = Some(cancel.clone());
         let count = undo.plan().changed_count();
-        let refresh = self.batch_refresh(undo.dir(), undo.plan(), cx);
+        let refresh = self.batch_refresh(undo.dir(), Some(undo.directory_id()), undo.plan(), cx);
         let queue = self.file_ops.clone();
         cx.spawn_in(window, async move |this, cx| {
             let (result, undo) = cx
@@ -323,7 +331,14 @@ impl Workspace {
                 })
                 .await;
             queue.update(cx, |queue, cx| {
-                queue.finish_batch(revision, result.is_err().then_some(undo), cx)
+                queue.finish_batch(
+                    revision,
+                    result
+                        .as_ref()
+                        .is_err_and(|error| !error.left_changes())
+                        .then_some(undo),
+                    cx,
+                )
             });
             let dir = AsyncApp::update(cx, |cx| refresh.finish(result.is_ok(), cx));
             this.update_in(cx, |workspace, window, cx| {
