@@ -86,15 +86,17 @@ def exercise(display, binary):
                                                      "wayland:" + handles[0], "Select", {})),
                         None, flags, 10000, None, finished)
             wait_for(lambda: events or outcomes, "compositor parent association")
-            assert events and events[0] == b"attached 1", (events, outcomes)
-            events.pop(0)
+            assert events, outcomes
+            attached, count, imported = events.pop(0).split()
+            assert (attached, count) == (b"attached", b"1") and int(imported) > 0
             if attempt == 0:
                 client.close_sync(None)
             else:
                 client.call_sync(backend, request, "org.freedesktop.impl.portal.Request", "Close",
                                  None, None, flags, 3000, None)
-            wait_for(lambda: events, "picker teardown")
-            assert events.pop(0) == b"closed"
+            wait_for(lambda: len(events) >= 2, "picker closure and xdg-foreign import destruction")
+            assert sorted(events) == [b"closed", b"released " + imported], events
+            events.clear()
             if attempt == 0:
                 # A replacement frontend must be able to reuse this request path.
                 client = owner()

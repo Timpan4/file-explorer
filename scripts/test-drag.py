@@ -4,7 +4,8 @@ import subprocess
 import time
 from pathlib import Path
 import gi
-from PIL import ImageChops, ImageGrab
+from PIL import ImageGrab
+from selection_band import selected_band
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk","4.0")
@@ -36,6 +37,7 @@ Gtk.init()
 loop = GLib.MainLoop()
 received = []
 previews = []
+errors = []
 mouse = None
 window = Gtk.Window()
 window.set_decorated(False)
@@ -55,26 +57,20 @@ def frame():
     return ImageGrab.grab(xdisplay=display).convert("RGB")
 
 
-def select():
-    global baseline
-    baseline = frame()
-    subprocess.run([root / "input", "Control_L", "a"], check=True)
-    GLib.timeout_add(300, drag)
-
-
-def drag():
-    after = frame()
-    diff = ImageChops.difference(baseline, after)
-    lines = []
-    for y in range(0, after.height, 3):
-        changed = [x for x in range(0, after.width, 12) if max(diff.getpixel((x, y))) > 12]
-        if len(changed) > 40:
-            lines.append((changed[0], y, changed[-1]))
-    if not lines:
-        print("No selected rows in Explorer", flush=True)
+def select(deadline):
+    if app.poll() is not None or time.monotonic() >= deadline:
+        if os.environ.get("EXPLORER_TEST_SHOTS"):
+            frame().save(Path(os.environ["EXPLORER_TEST_SHOTS"]) / "drag-timeout.png")
+        errors.append("Explorer failed to start and select its rows")
         loop.quit()
         return False
-    left, row, right = lines[len(lines)//4]
+    # Selecting all is idempotent while the window maps and loads. Wait for
+    # a painted selection covering the fixture before attempting the drop.
+    lines, after = selected_band()
+    if len(lines) < 5 * len(expected):
+        subprocess.run([root / "input", "Control_L", "a"], check=True)
+        return True
+    left, row, _ = lines[len(lines)//4]
     x = left + 90
     points = [(a, b) for a in range(75, after.width-220, 40)
               for b in range(75, after.height-95, 40)
@@ -120,7 +116,7 @@ def drag():
 def start():
     global app
     app = subprocess.Popen([os.environ["EXPLORER_TEST_BIN"],folder])
-    GLib.timeout_add(1600, select)
+    GLib.timeout_add(120, select, time.monotonic() + 8)
 
 
 drop.connect("drop", receive)
@@ -128,9 +124,11 @@ window.add_controller(drop)
 window.fullscreen()
 window.present()
 GLib.timeout_add(500, start)
-GLib.timeout_add_seconds(8, lambda: loop.quit())
+GLib.timeout_add_seconds(14, lambda: loop.quit())
 try:
     loop.run()
+    if errors:
+        raise AssertionError(errors[0])
     if len(received) != len(expected) or set(received) != expected:
         raise AssertionError((received, expected))
     if not previews:

@@ -26,15 +26,28 @@ static struct wlr_output *output;
 static struct wl_client *picker_client;
 static struct wl_client *importer_client;
 static unsigned importer_bindings;
+static uint32_t live_import;
 
 static void protocol(void *data, enum wl_protocol_logger_type direction,
                      const struct wl_protocol_logger_message *message) {
     (void)data;
+    if (direction != WL_PROTOCOL_LOGGER_REQUEST) return;
+    const char *interface = wl_resource_get_class(message->resource);
+    const char *method = message->message->name;
+    struct wl_client *sender = wl_resource_get_client(message->resource);
+    if (!strcmp(interface, "zxdg_importer_v2") && !strcmp(method, "import_toplevel")) {
+        if (sender != importer_client || live_import) exit(1);
+        live_import = message->arguments[0].n;
+        if (!live_import) exit(1);
+    }
+    if (!strcmp(interface, "zxdg_imported_v2") && !strcmp(method, "destroy")) {
+        if (sender != picker_client || live_import != wl_resource_get_id(message->resource)) exit(1);
+        printf("released %u\n", live_import);
+        live_import = 0;
+    }
     /* Graphics drivers also create registries. Count only the importer's
        protocol binding on the connection that owns the picker. */
-    if (direction == WL_PROTOCOL_LOGGER_REQUEST &&
-        !strcmp(wl_resource_get_class(message->resource), "wl_registry") &&
-        !strcmp(message->message->name, "bind") &&
+    if (!strcmp(interface, "wl_registry") && !strcmp(method, "bind") &&
         !strcmp(message->arguments[1].s, "zxdg_importer_v2")) {
         struct wl_client *client = wl_resource_get_client(message->resource);
         if (client != importer_client) {
@@ -76,7 +89,8 @@ static void parent_changed(struct wl_listener *listener, void *data) {
     if (client != importer_client || (picker_client && picker_client != client)) exit(1);
     picker_client = client;
     view->attached = true;
-    printf("attached %u\n", importer_bindings);
+    if (!live_import) exit(1);
+    printf("attached %u %u\n", importer_bindings, live_import);
 }
 
 static void destroyed(struct wl_listener *listener, void *data) {

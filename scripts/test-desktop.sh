@@ -133,6 +133,7 @@ fm ShowItems "file://$HOME/three/selected"
 await_tab three 4
 # Enter with no row selected does nothing. Only the revealed row can
 # navigate into this directory. Nothing else touches selection here.
+uv run --no-project --python /usr/bin/python --no-managed-python python scripts/selection_band.py
 "$HOME/input" Return
 await_tab three/selected 4
 "$HOME/input" Alt_L Left
