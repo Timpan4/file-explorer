@@ -5,6 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 if [[ ${1:-} == --inside ]]; then
     [[ $HOME == /tmp/explorer-arch-test && $XDG_RUNTIME_DIR == "$HOME" && -e /usr/bin/file-explorer ]]
+    [[ ! -v DBUS_SYSTEM_BUS_ADDRESS && ! -S /run/dbus/system_bus_socket ]]
     mkdir -m700 "$HOME"
     mkdir -m1777 /tmp/.X11-unix
     # The disposable namespace has no hardware devices. Use Mesa software rendering.
@@ -119,9 +120,11 @@ grep -Fq "upgraded file-explorer ($oldver -> $newver)" "$root/var/log/pacman.log
 # The read-only overlay makes the real /usr/bin and /usr/share paths visible
 # without writing to the host. Require an isolated /tmp, even on a live install.
 bwrap --ro-bind / / --unshare-net --unshare-ipc --unshare-pid --proc /proc --dev /dev \
-    --overlay-src /usr --overlay-src "$root/usr" --ro-overlay /usr --tmpfs /tmp \
+    --overlay-src /usr --overlay-src "$root/usr" --ro-overlay /usr \
+    --tmpfs /tmp --tmpfs /run --unsetenv DBUS_SYSTEM_BUS_ADDRESS \
+    --ro-bind "$PWD" /tmp/explorer-source --chdir /tmp/explorer-source \
     --setenv HOME /tmp/explorer-arch-test --setenv XDG_RUNTIME_DIR /tmp/explorer-arch-test \
-    --unsetenv EXPLORER_TEST_SHOTS --unsetenv EXPLORER_WINDOWS_ONLY -- bash "$0" --inside
+    --unsetenv EXPLORER_TEST_SHOTS --unsetenv EXPLORER_WINDOWS_ONLY -- bash scripts/test-arch.sh --inside
 private_pacman -Udd --noscriptlet "$older"
 test "$(private_pacman -Q "$name")" = "$name $oldver"
 private_pacman -Rdd --noscriptlet "$name"

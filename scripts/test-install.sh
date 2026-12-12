@@ -19,7 +19,7 @@ previous="$XDG_DATA_HOME/applications/file-explorer.desktop"
 executable="$CARGO_HOME/bin/file-explorer"
 cp /usr/bin/true "$executable"
 printf 'original session\n' > "$XDG_STATE_HOME/file-explorer/session.json"
-printf '[preferred]\ndefault=cosmic;gtk;\norg.freedesktop.impl.portal.FileChooser=cosmic;\norg.freedesktop.impl.portal.Secret=custom;\n' > "$portal"
+printf '[preferred]\ndefault=cosmic;gtk;\norg.freedesktop.impl.portal.FileChooser=custom;fileexplorer;cosmic;*;fileexplorer;\norg.freedesktop.impl.portal.Secret=custom;\n' > "$portal"
 printf '[Desktop Entry]\nType=Application\nName=Old\nExec=%s %%F\nMimeType=inode/directory;\n' "$executable" > "$previous"
 printf '[Default Applications]\ninode/directory=file-explorer.desktop\ntext/plain=untouched.desktop\n' > "$XDG_CONFIG_HOME/mimeapps.list"
 specific=$XDG_CONFIG_HOME/cosmic-mimeapps.list
@@ -38,8 +38,8 @@ cmp "$XDG_STATE_HOME/file-explorer/session.json" "$backup$XDG_STATE_HOME/file-ex
 grep -qx 'Name=Old' "$backup$previous"
 grep -qx 'file-explorer.desktop' "$backup/previous-handler"
 grep -Fxq "$XDG_CONFIG_HOME/autostart/dev.file-explorer.Service.desktop" "$backup/created"
-grep -Fxq 'org.freedesktop.impl.portal.FileChooser=cosmic;' "$backup$portal"
-grep -Fxq 'org.freedesktop.impl.portal.FileChooser=fileexplorer;cosmic;gtk;' "$portal"
+grep -Fxq 'org.freedesktop.impl.portal.FileChooser=custom;fileexplorer;cosmic;*;fileexplorer;' "$backup$portal"
+grep -Fxq 'org.freedesktop.impl.portal.FileChooser=fileexplorer;custom;cosmic;*;' "$portal"
 test "$(grep -c '^org.freedesktop.impl.portal.FileChooser=' "$portal")" = 1
 grep -Fxq 'org.freedesktop.impl.portal.Secret=custom;' "$portal"
 grep -Fxq 'text/plain=untouched.desktop' "$XDG_CONFIG_HOME/mimeapps.list"
@@ -86,10 +86,30 @@ bash scripts/install-cosmic.sh --restore "$backup"
 cmp /usr/bin/true "$executable"
 cmp "$specific" "$backup$specific"
 grep -Fxq 'current session' "$XDG_STATE_HOME/file-explorer/session.json"
-grep -Fxq 'org.freedesktop.impl.portal.FileChooser=cosmic;' "$portal"
+grep -Fxq 'org.freedesktop.impl.portal.FileChooser=custom;fileexplorer;cosmic;*;fileexplorer;' "$portal"
 test ! -e "$XDG_CONFIG_HOME/autostart/dev.file-explorer.Service.desktop"
 test "$(xdg-mime query default inode/directory)" = file-explorer.desktop
 echo 'Rollback restored the original files and preserved later user changes'
+
+# The editor and installer do not share a lock. Inject a later preference
+# write after other files have been published, just before the MIME rename.
+cat > "$fixture/fail/install" <<'STUB'
+#!/usr/bin/env bash
+/usr/bin/install "$@" || exit 1
+if [[ $3 == */mimeapps.list ]]; then
+    printf '# concurrent user choice\n' >> "$XDG_CONFIG_HOME/mimeapps.list"
+fi
+STUB
+chmod +x "$fixture/fail/install"
+if PATH="$fixture/fail:$PATH" bash scripts/install-cosmic.sh --install > "$fixture/race" 2>"$fixture/race-error"; then exit 1;fi
+grep -Fq 'Changed during desktop update' "$fixture/race-error"
+grep -Fxq '# concurrent user choice' "$XDG_CONFIG_HOME/mimeapps.list"
+cmp /usr/bin/true "$executable"
+cmp "$portal" "$backup$portal"
+cmp "$previous" "$backup$previous"
+test ! -e "$XDG_CONFIG_HOME/autostart/dev.file-explorer.Service.desktop"
+rm "$fixture/fail/install"
+echo 'Concurrent preference change survived, earlier replacements rolled back'
 
 # Identical bytes with different permissions are still a change to undo.
 cp "$EXPLORER_BIN" "$executable"

@@ -64,6 +64,7 @@ fi
 pending=''
 scratch=$(mktemp -d)
 rollback=false
+declare -A attempted=() before=() restoring=()
 cleanup(){
     local status=$?
     trap - EXIT
@@ -114,6 +115,14 @@ file_state(){
     if [[ $# == 2 ]]; then permissions=$2; else permissions=$(stat -c %a -- "$1") || return 1; fi
     printf '%s:%s\n' "$digest" "$permissions"
 }
+unchanged(){
+    local actual
+    actual=$(file_state "$1") || return 1
+    if [[ $actual != "$2" ]]; then
+        echo "Changed during desktop update, leaving $1 in place" >&2
+        return 1
+    fi
+}
 restore_files(){
     local file old
     for file in "${changed[@]}"; do
@@ -122,9 +131,11 @@ restore_files(){
             mkdir -p -- "$(dirname "$file")"
             pending=$(mktemp "$(dirname "$file")/.explorer-restore.XXXXXXXX")
             cp -p -- "$old" "$pending"
+            unchanged "$file" "${restoring[$file]}"
             mv -T -- "$pending" "$file"
             pending=''
         elif grep -Fxq -- "$file" "$backup/created"; then
+            unchanged "$file" "${restoring[$file]}"
             rm -f -- "$file"
         else
             echo "Missing backup for $file" >&2
@@ -146,6 +157,7 @@ prepare_restore(){
             if [[ $file == "$candidate" ]];then found=true;break;fi
         done
         "$found" || { echo "Unknown desktop path: $file" >&2; exit 1; }
+        if "$rollback" && [[ ! ${attempted[$file]+yes} ]]; then continue; fi
         if [[ -f $backup$file && ! -L $backup$file ]];then
             original=$(file_state "$backup$file")
         elif grep -Fxq -- "$file" "$backup/created"; then
@@ -159,11 +171,17 @@ prepare_restore(){
         if [[ -f $backup/before ]] && ! grep -Fxq -- "$recorded"$'\t'"$file" "$backup/before"; then
             echo "Changed backup for $file" >&2; exit 1
         fi
-        current=$(file_state "$file")
+        if ! current=$(file_state "$file"); then
+            if "$rollback"; then continue; fi
+            exit 1
+        fi
+        restoring["$file"]=$current
         if [[ $current == "$original" ]]; then continue; fi
         if [[ ! -f $backup/format ]];then current=${current%%:*};fi
         if [[ $current != "$digest" ]];then
-            echo "Changed since install, refusing to overwrite $file" >&2; exit 1
+            echo "Changed since install, refusing to overwrite $file" >&2
+            if "$rollback"; then continue; fi
+            exit 1
         fi
         changed+=("$file")
     done < "$backup/after"
@@ -255,6 +273,33 @@ else
     add_file "$scratch/$service" "$data/dbus-1/services/$service"
 fi
 
+# Snapshot all managed inputs before deriving replacements from them.
+if [[ $mode != --stage ]]; then
+    backup=$(mktemp -d "$installs/before.XXXXXXXX")
+    printf '2\n' > "$backup/format"
+    echo "Backup: $backup"
+    changed=("${destinations[@]}" "${retire[@]}" "$portal" "$config/mimeapps.list")
+    if [[ -e $config/cosmic-mimeapps.list || -L $config/cosmic-mimeapps.list ]]; then
+        changed+=("$config/cosmic-mimeapps.list")
+    fi
+    : > "$backup/created"
+    for file in "${changed[@]}"; do
+        if [[ -L $file || -e $file && ! -f $file ]];then
+            echo "Will not replace non-regular file $file" >&2
+            exit 1
+        fi
+        if [[ -f $file ]];then
+            mkdir -p "$backup$(dirname "$file")"
+            cp -p -- "$file" "$backup$file"
+        else
+            printf '%s\n' "$file" >> "$backup/created"
+        fi
+        digest=$(file_state "$backup$file")
+        before["$file"]=$digest
+        printf '%s\t%s\n' "$digest" "$file" >> "$backup/before"
+    done
+fi
+
 # A per-user portals.conf replaces the system file. Preserve every unrelated choice.
 base="$template/cosmic-portals.conf.example"
 IFS=: read -r -a config_dirs <<< "${XDG_CONFIG_DIRS:-/etc/xdg}"
@@ -263,19 +308,33 @@ for dir in "$config" "${config_dirs[@]}" /etc "$data" "${data_dirs[@]}" /usr/sha
     [[ $dir == /* ]] || continue
     for name in cosmic-portals.conf portals.conf; do
         candidate="$dir/xdg-desktop-portal/$name"
+        if [[ $mode != --stage && $candidate == "$portal" ]]; then candidate=$backup$portal; fi
         if [[ -f $candidate ]];then base=$candidate;break 2;fi
     done
 done
 awk '
-  /^[[:space:]]*\[preferred\][[:space:]]*$/ {
-    print
-    print "org.freedesktop.impl.portal.FileChooser=fileexplorer;cosmic;gtk;"
-    preferred=1
+  /^[[:space:]]*\[/ { preferred = 0 }
+  /^[[:space:]]*\[preferred\][[:space:]]*$/ { preferred = 1; header = NR }
+  preferred && /^[[:space:]]*default[[:space:]]*=/ { fallback = substr($0,index($0,"=")+1) }
+  preferred && /^[[:space:]]*org\.freedesktop\.impl\.portal\.FileChooser[[:space:]]*=/ {
+    chooser = substr($0,index($0,"=")+1)
     next
   }
-  /^[[:space:]]*org\.freedesktop\.impl\.portal\.FileChooser[[:space:]]*=/ {next}
-  {print}
-  END { if (!preferred) exit 1 }
+  { lines[NR]=$0 }
+  END {
+    if (!header) exit 1
+    n=split(chooser != "" ? chooser : (fallback != "" ? fallback : "cosmic;gtk;"), list, ";")
+    for (i=1; i<=NR; ++i) {
+      if (i in lines) print lines[i]
+      if (i != header) continue
+      printf "org.freedesktop.impl.portal.FileChooser=fileexplorer;"
+      for (j=1; j<=n; ++j) {
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", list[j])
+        if (list[j] != "" && list[j] != "fileexplorer") printf "%s;", list[j]
+      }
+      print ""
+    }
+  }
 ' "$base" > "$scratch/portals.conf" || { echo "Invalid portal preference file $base" >&2;exit 1; }
 add_file "$scratch/portals.conf" "$portal" 600
 
@@ -284,12 +343,9 @@ if [[ $mode != --stage ]];then
     # same config directory can take precedence over the generic one.
     for name in mimeapps.list cosmic-mimeapps.list; do
         file=$config/$name
-        if [[ $name == cosmic-* && ! -e $file && ! -L $file ]]; then continue; fi
+        if [[ $name == cosmic-* && ! ${before[$file]+yes} ]]; then continue; fi
         input=/dev/null
-        if [[ -e $file || -L $file ]]; then
-            [[ -f $file && ! -L $file ]] || { echo "Not a regular file: $file" >&2; exit 1; }
-            input=$file
-        fi
+        if [[ -f $backup$file ]]; then input=$backup$file; fi
         awk '
             /^[[:space:]]*\[/ { defaults = 0 }
             /^[[:space:]]*\[Default Applications\][[:space:]]*$/ {
@@ -304,25 +360,6 @@ if [[ $mode != --stage ]];then
             END { if (!found) print "[Default Applications]\ninode/directory=dev.file-explorer.desktop" }
         ' "$input" > "$scratch/$name"
         add_file "$scratch/$name" "$file" 600
-    done
-    backup=$(mktemp -d "$installs/before.XXXXXXXX")
-    printf '2\n' > "$backup/format"
-    echo "Backup: $backup"
-    changed=("${destinations[@]}" "${retire[@]}")
-    : > "$backup/created"
-    for file in "${changed[@]}"; do
-        if [[ -L $file || -e $file && ! -f $file ]];then
-            echo "Will not replace non-regular file $file" >&2
-            exit 1
-        fi
-        if [[ -f $file ]];then
-            mkdir -p "$backup$(dirname "$file")"
-            cp -p -- "$file" "$backup$file"
-        else
-            printf '%s\n' "$file" >> "$backup/created"
-        fi
-        digest=$(file_state "$backup$file")
-        printf '%s\t%s\n' "$digest" "$file" >> "$backup/before"
     done
     # Older builds need to be able to read their pre-upgrade session again.
     # Keep a copy without changing any Explorer state during installation.
@@ -343,7 +380,8 @@ if [[ $mode != --stage ]];then
     mv -T "$backup/after.tmp" "$backup/after"
     rollback=true
     for file in "${retire[@]}"; do
-        cmp -- "$file" "$backup$file"
+        unchanged "$file" "${before[$file]}"
+        attempted["$file"]=1
         rm -- "$file"
     done
 fi
@@ -352,6 +390,10 @@ for i in "${!sources[@]}"; do
     mkdir -p -- "$(dirname "$file")"
     pending=$(mktemp "$(dirname "$file")/.explorer-install.XXXXXXXX")
     install -m "${modes[i]}" "${sources[i]}" "$pending"
+    if [[ $mode != --stage ]]; then
+        unchanged "$file" "${before[$file]}"
+        attempted["$file"]=1
+    fi
     mv -T -- "$pending" "$file"
     pending=''
 done
