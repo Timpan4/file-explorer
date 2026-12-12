@@ -512,13 +512,14 @@ fn device_capacity_and_bookmark_probe_errors_have_independent_lifetimes(cx: &mut
             .map(|p| (p, Usage { total: 10, free: 2 }))
             .collect();
         ws.merge_usage(None);
-        assert_eq!(ws.usage.len(), 1);
-        assert_eq!(ws.usage[&current].free, 2);
+        assert!(ws.usage.is_empty());
         ws.merge_usage(Some(HashMap::from([(
             current.clone(),
             Usage { total: 10, free: 8 },
         )])));
         assert_eq!(ws.usage[&current].free, 8);
+        ws.merge_usage(Some(HashMap::new()));
+        assert!(ws.usage.is_empty());
         ws.bookmark_error = Some("opening failed".into());
         ws.bookmark_refresh_error = Some("refresh failed".into());
         ws.bookmarks = vec![Bookmark {

@@ -29,6 +29,7 @@ impl Workspace {
             this.focus_list(window, cx);
             cx.notify();
         });
+        self.index_lookup = None;
         self.overlay = Some(Overlay::new(trash.into(), vec![close]));
         cx.notify();
     }

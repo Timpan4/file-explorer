@@ -144,7 +144,6 @@ impl Workspace {
             let current = mounts.iter().find(|m| m.root == *path);
             match (previous, current) {
                 (Some(a), Some(b)) => a.uuid.is_some() && a.uuid == b.uuid,
-                (None, None) => true,
                 _ => false,
             }
         });

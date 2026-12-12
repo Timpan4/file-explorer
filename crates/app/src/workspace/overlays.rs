@@ -136,6 +136,7 @@ impl Workspace {
         } else {
             let view = cx.new(|cx| build(window, cx));
             let subscription = cx.subscribe_in(&view, window, Self::on_overlay_event);
+            self.index_lookup = None;
             self.overlay = Some(Overlay::new(view.clone().into(), vec![subscription]));
             Some(view)
         };

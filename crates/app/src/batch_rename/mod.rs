@@ -172,6 +172,7 @@ impl Workspace {
                 }
             },
         );
+        self.index_lookup = None;
         self.overlay = Some(Overlay::new(view.into(), vec![subscription]));
         cx.notify();
     }

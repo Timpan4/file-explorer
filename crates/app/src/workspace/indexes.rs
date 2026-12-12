@@ -16,6 +16,7 @@ fn presets(current: PathBuf, home: PathBuf) -> Vec<PathBuf> {
 
 impl Workspace {
     pub(super) fn open_index(&mut self, manage: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.index_lookup = None;
         let Some(manager) = IndexManager::get(cx) else {
             self.active_panel().update(cx, |panel, cx| {
                 panel.show_action_error("Search needs a cache directory".into(), cx)
@@ -33,7 +34,7 @@ impl Workspace {
             cx.notify();
         }
         let state = manager.read(cx);
-        if state.running() {
+        if let Some(token) = state.running_token() {
             self.sheet(
                 state.status.clone(),
                 Content::Choices(vec!["Keep indexing".into(), "Stop indexing".into()]),
@@ -41,7 +42,7 @@ impl Workspace {
                 cx,
                 move |_, answer, _, cx| {
                     if matches!(answer, Answer::Row(1)) {
-                        manager.update(cx, IndexManager::stop);
+                        manager.update(cx, |index, cx| index.stop_if_current(&token, cx));
                     }
                 },
             );
@@ -51,7 +52,7 @@ impl Workspace {
         let folder = self.active_pane(cx).read(cx).dir().to_path_buf();
         let listing =
             cx.background_spawn(async move { index.query("", Default::default(), Arc::default()) });
-        cx.spawn_in(window, async move |this, cx| {
+        self.index_lookup = Some(cx.spawn_in(window, async move |this, cx| {
             let catalog = listing.await;
             this.update_in(cx, |this, window, cx| {
                 if this.overlay.is_some() || this.active_pane(cx).read(cx).dir() != folder {
@@ -126,8 +127,7 @@ impl Workspace {
                 );
             })
             .ok();
-        })
-        .detach();
+        }));
     }
 }
 

@@ -48,6 +48,18 @@ impl IndexManager {
     pub fn running(&self) -> bool {
         self.job.is_some()
     }
+    pub fn running_token(&self) -> Option<Arc<CancelFlag>> {
+        self.job.as_ref().map(|job| job.cancel.clone())
+    }
+    pub fn stop_if_current(&mut self, token: &Arc<CancelFlag>, cx: &mut Context<Self>) {
+        if self
+            .job
+            .as_ref()
+            .is_some_and(|job| Arc::ptr_eq(&job.cancel, token))
+        {
+            self.stop(cx);
+        }
+    }
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         if let Some(job) = &self.job {
             job.cancel.store(true, Ordering::Relaxed);

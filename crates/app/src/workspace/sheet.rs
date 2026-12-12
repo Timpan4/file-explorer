@@ -90,6 +90,7 @@ impl Workspace {
                 cx.notify();
             }
         });
+        self.index_lookup = None;
         self.overlay = Some(Overlay::new(sheet.into(), vec![subscription]));
         cx.notify();
     }

@@ -106,6 +106,7 @@ pub struct Workspace {
     /// Folders visited this session in any panel.
     recent: RecentFolders,
     overlay: Option<overlays::Overlay>,
+    index_lookup: Option<Task<()>>,
     batch_rename: batch_rename::BatchRename,
     /// The right-hand dock, following the active pane. `None` while hidden.
     inspector: Option<Entity<Inspector>>,
@@ -219,6 +220,7 @@ impl Workspace {
             _persistence_subscription: persistence_subscription,
             recent: RecentFolders::default(),
             overlay: None,
+            index_lookup: None,
             batch_rename: batch_rename::BatchRename::default(),
             inspector: None,
             clipboard,
@@ -326,14 +328,7 @@ impl Workspace {
     }
 
     fn merge_usage(&mut self, measured: Option<HashMap<PathBuf, Usage>>) {
-        self.usage.retain(|path, _| {
-            self.places
-                .iter()
-                .any(|place| is_device(place) && place.path == *path)
-        });
-        if let Some(values) = measured {
-            self.usage.extend(values);
-        }
+        self.usage = measured.unwrap_or_default();
     }
 
     pub fn panel_layout(&self) -> &PanelLayout {
@@ -484,6 +479,10 @@ impl Workspace {
                     PanelEvent::Closed => this.close_panel(panel, window, cx),
                     PanelEvent::CloseWindow => this.close_window(window, cx),
                     PanelEvent::Activated(pane) => {
+                        if panel == this.active_panel() {
+                            this.index_lookup = None;
+                            this.bookmark_error = None;
+                        }
                         if panel == this.active_panel()
                             && this
                                 .bookmark_navigation
@@ -496,13 +495,16 @@ impl Workspace {
                     PanelEvent::Scrolled(pane) => this.record_scroll(panel, *pane, cx),
                     PanelEvent::Visited(origin, dir) => {
                         this.recent.visit(dir);
+                        if this.active_pane(cx).entity_id() == *origin {
+                            this.index_lookup = None;
+                            this.bookmark_error = None;
+                        }
                         if this
                             .bookmark_navigation
                             .as_ref()
                             .is_some_and(|(id, _)| id == origin)
                         {
                             this.bookmark_navigation = None;
-                            this.bookmark_error = None;
                         }
                         this.remember_session(cx);
                         cx.notify();
@@ -523,6 +525,8 @@ impl Workspace {
                 if let Some(index) = this.panels.iter().position(|slot| slot.panel == panel)
                     && this.active != index
                 {
+                    this.index_lookup = None;
+                    this.bookmark_error = None;
                     this.bookmark_navigation = None;
                     this.active = index;
                     this.active_pane(cx).update(cx, Pane::ensure_loaded);
@@ -610,6 +614,8 @@ impl Workspace {
 
     /// Call after `active` changes: focuses its list and re-points the inspector.
     fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.index_lookup = None;
+        self.bookmark_error = None;
         self.bookmark_navigation = None;
         self.focus_list(window, cx);
         self.sync_inspector(cx);
