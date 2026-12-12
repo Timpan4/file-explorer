@@ -1,5 +1,4 @@
 use super::*;
-use crate::actions::Checksum;
 use file_explorer_fs::properties::Identity;
 use gpui_kit as gpui;
 
@@ -18,6 +17,7 @@ use gpui_kit::ClipboardItem;
 pub(super) struct ChecksumState {
     pub(super) requested: bool,
     pub(super) copy: Option<Identity>,
+    expected: Option<Identity>,
     task: Option<Task<()>>,
     result: Option<Result<String, String>>,
 }
@@ -27,6 +27,7 @@ impl ChecksumState {
         Self {
             requested: self.requested || self.task.is_some(),
             copy: self.copy,
+            expected: self.expected,
             ..Default::default()
         }
     }
@@ -35,6 +36,21 @@ impl ChecksumState {
 impl Inspector {
     pub fn checksum(&self) -> Option<&str> {
         self.checksum.result.as_ref()?.as_deref().ok()
+    }
+
+    pub(super) fn hash_displayed(
+        &mut self,
+        path: &Path,
+        identity: Identity,
+        cx: &mut Context<Self>,
+    ) {
+        if self.checksum.task.is_some()
+            || !matches!(&self.target,Target::One(request) if request.path==path)
+        {
+            return;
+        }
+        self.checksum.expected = Some(identity);
+        self.request_hash(cx);
     }
 
     pub(crate) fn request_hash(&mut self, cx: &mut Context<Self>) {
@@ -50,6 +66,7 @@ impl Inspector {
             self.checksum.requested = true;
             return;
         }
+        let expected = self.checksum.expected.take();
         let Some(snapshot) = &self.snapshot else {
             return;
         };
@@ -62,6 +79,15 @@ impl Inspector {
         if details.kind != InspectKind::File {
             return;
         }
+        if expected.is_some_and(|old| old != identity) {
+            self.checksum.result = Some(Err(format!(
+                "Cannot hash {}. The displayed file changed. Try again.",
+                snapshot.path.display()
+            )));
+            cx.notify();
+            return;
+        }
+        self.checksum.expected = expected;
         let copy = copy.filter(|original| *original == identity);
         let path = snapshot.path.clone();
         let cancel = self.cancel.clone();
@@ -76,6 +102,7 @@ impl Inspector {
             this.update(cx, |this, cx| {
                 this.checksum.task = None;
                 this.checksum.copy = None;
+                this.checksum.expected = None;
                 if copy.is_some()
                     && let Ok(value) = &result
                 {
@@ -105,6 +132,7 @@ impl Inspector {
             executable: true,
             ..edit.clone()
         };
+        let displayed = path.to_owned();
         let hash_label = if self.checksum.task.is_some() {
             "Hashing…"
         } else if self.checksum().is_some() {
@@ -147,9 +175,9 @@ impl Inspector {
                         .xsmall()
                         .ghost()
                         .label(hash_label)
-                        .on_click(|_, window, cx| {
-                            window.dispatch_action(Checksum.boxed_clone(), cx)
-                        }),
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.hash_displayed(&displayed, identity, cx)
+                        })),
                 )
             });
         div().flex().flex_col().mt_1().child(row).when_some(

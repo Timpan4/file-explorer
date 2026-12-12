@@ -13,6 +13,20 @@ static WINDOW_FAILED: AtomicBool = AtomicBool::new(false);
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.len() > 1
+        && args[0].to_str().is_some_and(|arg| {
+            matches!(
+                arg,
+                "--portal" | "--volume-service" | "--desktop-service" | desktop_bus::LAUNCH_FLAG
+            )
+        })
+    {
+        eprintln!(
+            "file-explorer: {} must be used alone",
+            args[0].to_string_lossy()
+        );
+        return ExitCode::FAILURE;
+    }
     if args.first().is_some_and(|s| s == "--portal") {
         return file_explorer::portal::serve();
     }

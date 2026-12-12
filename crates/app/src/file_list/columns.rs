@@ -45,7 +45,7 @@ impl Columns {
         columns
     }
 
-    fn max_drag_width(self, width: Pixels, column: DetailColumn) -> Option<i64> {
+    fn max_drag_width(self, width: Pixels, column: DetailColumn) -> Option<f32> {
         let dragged = match column {
             DetailColumn::Modified => self.modified,
             DetailColumn::Type => self.kind,
@@ -55,7 +55,7 @@ impl Columns {
             + self.kind.unwrap_or_default()
             + self.size.unwrap_or_default();
         let available = f32::from(width) - ROW_CHROME_WIDTH - NAME_MIN_WIDTH - occupied;
-        Some((dragged + available).floor() as i64)
+        Some(dragged + available)
     }
 }
 
@@ -162,10 +162,8 @@ impl HeaderResize {
         // Name absorbs the change, so the fixed column's right edge stays put.
         let width = f32::from(press.width) + f32::from(press.x - x);
         // Preserve the starting set of visible columns while accounting for a panel resize.
-        let shrink = f32::from(press.panel_width - self.list_width)
-            .max(0.)
-            .ceil() as i64;
-        let limit = press.limit - shrink;
+        let shrink = f32::from(press.panel_width - self.list_width).max(0.);
+        let limit = (press.limit - shrink).floor() as i64;
         if limit < i64::from(column.min_width()) {
             self.press.set(None);
             return;
@@ -193,7 +191,7 @@ struct Press {
     panel_width: Pixels,
     x: Pixels,
     width: u16,
-    limit: i64,
+    limit: f32,
 }
 
 struct ResizeDrag {
@@ -230,7 +228,7 @@ mod tests {
             gesture.press.set(Some(Press {
                 x: px(100.),
                 width: 140,
-                limit: 140,
+                limit: 140.,
                 panel_width: px(520.),
             }));
             gesture.drag_to(DetailColumn::Modified, px(120.), cx);

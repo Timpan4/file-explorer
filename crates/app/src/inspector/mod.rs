@@ -815,6 +815,24 @@ mod tests {
             assert_ne!(view.checksum().unwrap(), previous);
             assert!(view.checksum.copy.is_none());
         });
+        let path = dir.path().join("a");
+        std::fs::write(&path, "different contents").unwrap();
+        pane.update(cx, |pane, cx| pane.toggle_lock(cx));
+        inspector.update(cx, |view, cx| {
+            assert!(view.loading);
+            let identity = view
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .details
+                .as_ref()
+                .unwrap()
+                .identity
+                .unwrap();
+            view.hash_displayed(&path, identity, cx);
+        });
+        cx.run_until_parked();
+        inspector.read_with(cx, |view, _| assert!(view.checksum().is_none()));
         pane.update(cx, |pane, cx| pane.toggle_lock(cx));
         inspector.update(cx, |view, cx| view.request_hash(cx));
         pane.update(cx, |p, cx| p.move_cursor_to(1, false, cx));
