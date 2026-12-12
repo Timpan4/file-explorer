@@ -28,12 +28,15 @@ if [[ ${1:-} != --inside ]]; then
         EXPLORER_BIN="$binary" bash scripts/install-cosmic.sh --stage "$fixture/stage"
         export EXPLORER_TEST_BIN="$fixture/stage/.cargo/bin/file-explorer"
     fi
+    # XDG_DESKTOP_PORTAL_DIR also redirects preferences. Keep normal XDG
+    # discovery so the frontend must honor the installer's FileChooser entry.
     if [[ ${1:-} == --package ]]; then
-        export XDG_DESKTOP_PORTAL_DIR=/usr/share/xdg-desktop-portal/portals
+        test -s /usr/share/xdg-desktop-portal/portals/fileexplorer.portal
     else
-        export XDG_DESKTOP_PORTAL_DIR="$XDG_DATA_HOME/xdg-desktop-portal/portals"
+        test -s "$XDG_DATA_HOME/xdg-desktop-portal/portals/fileexplorer.portal"
     fi
-    test -s "$XDG_DESKTOP_PORTAL_DIR/fileexplorer.portal"
+    grep -Eq '^org\.freedesktop\.impl\.portal\.FileChooser=fileexplorer;' \
+        "$XDG_CONFIG_HOME/xdg-desktop-portal/cosmic-portals.conf"
     mkdir -p "$fixture/files"
     printf 'original' > "$fixture/files/a file.txt"
     cc -O2 -DNDEBUG scripts/test-input.c -o "$fixture/input" -lX11 -lXtst
