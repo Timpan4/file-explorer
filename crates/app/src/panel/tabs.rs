@@ -83,6 +83,16 @@ impl Panel {
         self.activate(index, window, cx);
     }
 
+    pub(crate) fn append_background(
+        &mut self,
+        pane: gpui_kit::Entity<Pane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.insert_pane(self.tabs.len(), pane, window, cx);
+        cx.notify();
+    }
+
     pub(super) fn insert_pane(
         &mut self,
         index: usize,

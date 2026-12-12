@@ -41,7 +41,7 @@ use file_explorer_fs::{Place, PlaceKind, Usage, places, usage};
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, Theme};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Theme};
 use gpui_kit::{
     Action, AppContext as _, Context, Corners, ElementId, Entity, Hsla, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
@@ -98,6 +98,7 @@ pub struct Workspace {
     bookmark_probe: Option<Task<()>>,
     bookmark_navigation: Option<(gpui_kit::EntityId, Task<()>)>,
     bookmark_error: Option<String>,
+    bookmark_refresh_error: Option<String>,
     startup_warnings: Vec<String>,
     persistence: Option<Entity<Persistence>>,
     _persistence_subscription: Option<Subscription>,
@@ -210,6 +211,7 @@ impl Workspace {
             bookmark_probe: None,
             bookmark_navigation: None,
             bookmark_error: None,
+            bookmark_refresh_error: None,
             startup_warnings: warnings,
             persistence,
             _persistence_subscription: persistence_subscription,
@@ -308,18 +310,28 @@ impl Workspace {
                         .filter_map(|path| Some((path.clone(), usage(&path)?)))
                         .collect::<HashMap<_, _>>())
                 }))
-                .await
-                .unwrap_or_default();
+                .await;
             this.update(cx, |this, cx| {
                 if epoch != this.volumes.generation {
                     return;
                 }
-                this.usage = usage;
+                this.merge_usage(usage.ok());
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    fn merge_usage(&mut self, measured: Option<HashMap<PathBuf, Usage>>) {
+        self.usage.retain(|path, _| {
+            self.places
+                .iter()
+                .any(|place| is_device(place) && place.path == *path)
+        });
+        if let Some(values) = measured {
+            self.usage.extend(values);
+        }
     }
 
     pub fn panel_layout(&self) -> &PanelLayout {
@@ -461,7 +473,7 @@ impl Workspace {
                 &panel,
                 window,
                 |this, panel, event, window, cx| match event {
-                    PanelEvent::Connect(uri) => this.connect(uri.clone(), cx),
+                    PanelEvent::Connect(uri) => this.connect(panel, uri.clone(), cx),
                     PanelEvent::Vacated => {
                         if this.panels.len() > 1 {
                             this.close_panel(panel, window, cx);

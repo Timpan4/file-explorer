@@ -53,6 +53,7 @@ impl Workspace {
     pub(super) fn refresh_bookmarks(&mut self, cx: &mut Context<Self>) {
         if self.bookmarks.is_empty() {
             self.bookmark_probe = None;
+            self.bookmark_refresh_error = None;
             self.unavailable_bookmarks.clear();
             return;
         }
@@ -65,9 +66,13 @@ impl Workspace {
             let result = task.await;
             this.update(cx, |this, cx| {
                 match result {
-                    Ok(unavailable) => this.unavailable_bookmarks = unavailable,
+                    Ok(unavailable) => {
+                        this.unavailable_bookmarks = unavailable;
+                        this.bookmark_refresh_error = None;
+                    }
                     Err(error) => {
-                        this.bookmark_error = Some(format!("Cannot check bookmarks. {error}"))
+                        this.bookmark_refresh_error =
+                            Some(format!("Cannot check bookmarks. {error}"))
                     }
                 }
                 cx.notify();

@@ -114,11 +114,20 @@ fn respond(challenge: &Challenge, serial: u64, response: Option<Response>) {
     op.reply(MountOperationResult::Handled);
 }
 
-fn operation(challenge: &Challenge, serial: &Rc<Cell<u64>>) -> MountOperation {
+fn operation(
+    challenge: &Challenge,
+    serial: &Rc<Cell<u64>>,
+    cancel: &gio::Cancellable,
+) -> MountOperation {
     let op = MountOperation::new();
     let pending = challenge.clone();
     let next = serial.clone();
+    let cancelled = cancel.clone();
     op.connect_ask_password(move |op, message, user, domain, flags| {
+        if cancelled.is_cancelled() {
+            op.reply(MountOperationResult::Aborted);
+            return;
+        }
         let mut fields = Vec::new();
         if flags.contains(gio::AskPasswordFlags::NEED_USERNAME) {
             fields.push(Field::User(user.into()));
@@ -135,11 +144,12 @@ fn operation(challenge: &Challenge, serial: &Rc<Cell<u64>>) -> MountOperation {
     let pending = challenge.clone();
     let next = serial.clone();
     // gio-rs does not generate a typed helper for the GStrv question signal.
+    let cancelled = cancel.clone();
     op.connect_local("ask-question", false, move |args| {
         let operation = args.first()?.get::<MountOperation>().ok()?;
         let message = args.get(1)?.get::<String>().ok()?;
         let choices = args.get(2)?.get::<Vec<String>>().ok()?;
-        if choices.is_empty() {
+        if choices.is_empty() || cancelled.is_cancelled() {
             operation.reply(MountOperationResult::Aborted);
         } else {
             prompt(
@@ -161,11 +171,31 @@ fn location(file: gio::File) -> Result<Option<String>, String> {
         .ok_or_else(|| "Mounted, but no local path is available. Enable GVfs FUSE.".into())
 }
 
+// A cancellation request starts cleanup. Only the GIO completion callback
+// releases the device for a subsequent operation.
+type Completion = Box<dyn FnOnce(Result<(), glib::Error>)>;
+async fn completion(start: impl FnOnce(Completion)) -> Result<(), glib::Error> {
+    let (sender, receiver) = futures::channel::oneshot::channel();
+    start(Box::new(move |result| {
+        let _ = sender.send(result);
+    }));
+    receiver.await.unwrap_or_else(|_| {
+        Err(glib::Error::new(
+            gio::IOErrorEnum::Failed,
+            "Drive operation stopped without a reply",
+        ))
+    })
+}
+
 async fn perform(
     command: Action,
     monitor: &VolumeMonitor,
     op: &MountOperation,
+    cancel: &gio::Cancellable,
 ) -> Result<Option<String>, String> {
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
     let missing = || "This device is no longer available".to_owned();
     match command {
         Action::Mount(id) => {
@@ -174,7 +204,7 @@ async fn perform(
                 .into_iter()
                 .find(|v| volume_id(v).as_ref() == Some(&id))
                 .ok_or_else(missing)?;
-            v.mount_future(gio::MountMountFlags::NONE, Some(op))
+            completion(|done| v.mount(gio::MountMountFlags::NONE, Some(op), Some(cancel), done))
                 .await
                 .map_err(|e| e.to_string())?;
             location(v.get_mount().ok_or_else(missing)?.root())
@@ -187,9 +217,11 @@ async fn perform(
                 .find(|m| m.root().uri().as_str() == id)
             {
                 if matches!(command, Action::Eject(_)) {
-                    m.eject_with_operation_future(flags, Some(op)).await
+                    completion(|done| m.eject_with_operation(flags, Some(op), Some(cancel), done))
+                        .await
                 } else {
-                    m.unmount_with_operation_future(flags, Some(op)).await
+                    completion(|done| m.unmount_with_operation(flags, Some(op), Some(cancel), done))
+                        .await
                 }
             } else if matches!(command, Action::Eject(_)) {
                 let v = monitor
@@ -197,7 +229,7 @@ async fn perform(
                     .into_iter()
                     .find(|v| volume_id(v).as_ref() == Some(id))
                     .ok_or_else(missing)?;
-                v.eject_with_operation_future(flags, Some(op)).await
+                completion(|done| v.eject_with_operation(flags, Some(op), Some(cancel), done)).await
             } else {
                 return Err(missing());
             }
@@ -207,9 +239,15 @@ async fn perform(
         Action::Connect(uri) => {
             validate_remote(&uri)?;
             let file = gio::File::for_uri(&uri);
-            match file
-                .mount_enclosing_volume_future(gio::MountMountFlags::NONE, Some(op))
-                .await
+            match completion(|done| {
+                file.mount_enclosing_volume(
+                    gio::MountMountFlags::NONE,
+                    Some(op),
+                    Some(cancel),
+                    done,
+                )
+            })
+            .await
             {
                 Ok(()) => {}
                 Err(error) if error.matches(gio::IOErrorEnum::AlreadyMounted) => {}
@@ -253,7 +291,7 @@ pub fn serve() -> ExitCode {
     context.spawn_local(async move {
         let challenge = Challenge::default();
         let serial = Rc::new(Cell::new(0));
-        let busy = Rc::new(RefCell::new(None::<futures::future::AbortHandle>));
+        let busy = Rc::new(RefCell::new(None::<gio::Cancellable>));
         while let Ok(command) = recv.recv().await {
             if let Action::Respond { serial, values } = command {
                 respond(&challenge, serial, values);
@@ -261,9 +299,10 @@ pub fn serve() -> ExitCode {
             }
             if matches!(command, Action::Cancel) {
                 if let Some(handle) = busy.borrow().as_ref() {
-                    handle.abort();
+                    handle.cancel();
                 }
-                if let Some((_, op)) = challenge.borrow_mut().take() {
+                let pending = challenge.borrow_mut().take();
+                if let Some((_, op)) = pending {
                     op.reply(MountOperationResult::Aborted);
                 }
                 continue;
@@ -275,17 +314,19 @@ pub fn serve() -> ExitCode {
             if busy.borrow().is_some() {
                 continue;
             }
-            let (handle, registration) = futures::future::AbortHandle::new_pair();
-            *busy.borrow_mut() = Some(handle);
+            let cancel = gio::Cancellable::new();
+            *busy.borrow_mut() = Some(cancel.clone());
             let monitor = monitor.clone();
             let busy = busy.clone();
             let challenge = challenge.clone();
-            let op = operation(&challenge, &serial);
+            let op = operation(&challenge, &serial, &cancel);
             glib::MainContext::default().spawn_local(async move {
-                let result =
-                    futures::future::Abortable::new(perform(command, &monitor, &op), registration)
-                        .await
-                        .unwrap_or(Ok(None));
+                let result = perform(command, &monitor, &op, &cancel).await;
+                let result = if cancel.is_cancelled() {
+                    Ok(None)
+                } else {
+                    result
+                };
                 challenge.borrow_mut().take();
                 busy.borrow_mut().take();
                 list(&monitor);
@@ -296,4 +337,27 @@ pub fn serve() -> ExitCode {
     });
     main.run();
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cancellation_keeps_waiting_for_the_gio_callback() {
+        futures::executor::block_on(async {
+            let cancel = gio::Cancellable::new();
+            let callback = RefCell::new(None);
+            let work = completion(|done| *callback.borrow_mut() = Some(done));
+            futures::pin_mut!(work);
+            assert!(futures::poll!(&mut work).is_pending());
+            cancel.cancel();
+            assert!(cancel.is_cancelled());
+            assert!(futures::poll!(&mut work).is_pending());
+            callback.borrow_mut().take().unwrap()(Err(glib::Error::new(
+                gio::IOErrorEnum::Cancelled,
+                "cancelled",
+            )));
+            assert!(work.await.unwrap_err().matches(gio::IOErrorEnum::Cancelled));
+        });
+    }
 }

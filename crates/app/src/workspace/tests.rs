@@ -413,3 +413,114 @@ fn git_preference_reaches_other_windows_and_inactive_tabs(cx: &mut TestAppContex
     other.run_until_parked();
     assert!(marked(&hidden, cx));
 }
+
+#[gpui_kit::test]
+fn filtering_does_not_change_section_state_and_connecting_opens_the_cancel_sheet(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        crate::init(cx);
+        cx.set_global(crate::pane::LiveRefresh(false));
+    });
+    let home = tempfile::tempdir().unwrap();
+    let test = home.path().join("match");
+    std::fs::create_dir(&test).unwrap();
+    let (ws, cx) = cx.add_window_view(|w, cx| Workspace::new(home.path().to_owned(), w, cx));
+    cx.update(|w, _| w.activate_window());
+    cx.simulate_resize(size(px(1000.), px(900.)));
+    cx.run_until_parked();
+    ws.update(cx, |ws, cx| {
+        ws.bookmarks = vec![Bookmark {
+            label: "match".into(),
+            path: test.clone(),
+        }];
+        ws.recent.visit(&test);
+        ws.places = [PlaceKind::Home, PlaceKind::Mount]
+            .into_iter()
+            .map(|kind| Place {
+                kind,
+                label: "match".into(),
+                path: test.clone(),
+            })
+            .collect();
+        ws.volumes.pending = Some(ws.active_panel().downgrade());
+        ws.bookmarks_open = false;
+        ws.places_open = false;
+        ws.recents_open = false;
+        ws.devices_open = false;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let input = cx.debug_bounds("sidebar-filter").unwrap();
+    cx.simulate_click(input.center(), Modifiers::none());
+    cx.simulate_input("match");
+    cx.run_until_parked();
+    for name in [
+        "bookmarks-toggle",
+        "places-toggle",
+        "devices-toggle",
+        "recents-toggle",
+    ] {
+        let toggle = cx.debug_bounds(name).expect(name);
+        cx.simulate_click(toggle.center(), Modifiers::none());
+        cx.run_until_parked();
+    }
+    ws.read_with(cx, |ws, _| {
+        assert!(!ws.places_open && !ws.devices_open && !ws.bookmarks_open && !ws.recents_open);
+    });
+    cx.simulate_click(input.center(), Modifiers::none());
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("connecting");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("manage-drives").is_some());
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    ws.read_with(cx, |ws, _| assert!(ws.sheet_open()));
+}
+
+#[gpui_kit::test]
+fn device_capacity_and_bookmark_probe_errors_have_independent_lifetimes(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    cx.update(|cx| {
+        crate::init(cx);
+        cx.set_global(crate::pane::LiveRefresh(false));
+    });
+    let (ws, cx) = cx.add_window_view(|w, cx| Workspace::new(dir.path().into(), w, cx));
+    cx.run_until_parked();
+    ws.update(cx, |ws, cx| {
+        let current = dir.path().to_owned();
+        ws.places = vec![Place {
+            kind: PlaceKind::Mount,
+            label: "drive".into(),
+            path: current.clone(),
+        }];
+        ws.usage = [current.clone(), current.join("gone")]
+            .into_iter()
+            .map(|p| (p, Usage { total: 10, free: 2 }))
+            .collect();
+        ws.merge_usage(None);
+        assert_eq!(ws.usage.len(), 1);
+        assert_eq!(ws.usage[&current].free, 2);
+        ws.merge_usage(Some(HashMap::from([(
+            current.clone(),
+            Usage { total: 10, free: 8 },
+        )])));
+        assert_eq!(ws.usage[&current].free, 8);
+        ws.bookmark_error = Some("opening failed".into());
+        ws.bookmark_refresh_error = Some("refresh failed".into());
+        ws.bookmarks = vec![Bookmark {
+            label: "here".into(),
+            path: current,
+        }];
+        ws.refresh_bookmarks(cx);
+    });
+    cx.run_until_parked();
+    ws.update(cx, |ws, cx| {
+        assert!(ws.bookmark_refresh_error.is_none());
+        assert_eq!(ws.bookmark_error.as_deref(), Some("opening failed"));
+        ws.bookmark_refresh_error = Some("refresh failed".into());
+        ws.bookmarks.clear();
+        ws.refresh_bookmarks(cx);
+        assert!(ws.bookmark_refresh_error.is_none());
+    });
+}

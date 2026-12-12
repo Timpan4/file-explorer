@@ -1,7 +1,16 @@
 mod bookmarks;
 use super::*;
+use gpui_kit::component::Disableable as _;
 
 impl Workspace {
+    fn drive_label(&self) -> &'static str {
+        if self.volumes.pending.is_some() {
+            "Connecting…"
+        } else {
+            "Manage drives"
+        }
+    }
+
     /// The filter text, trimmed and lowercased for [`label_matches`].
     fn sidebar_needle(&self, cx: &gpui_kit::App) -> String {
         self.sidebar_filter.read(cx).value().trim().to_lowercase()
@@ -59,7 +68,7 @@ impl Workspace {
             } else if let Some(path) = folder {
                 self.active_panel()
                     .update(cx, |panel, cx| panel.navigate(path, window, cx));
-            } else if label_matches("Manage drives", &needle) {
+            } else if label_matches(self.drive_label(), &needle) {
                 self.manage_devices(window, cx);
                 return;
             } else if let Some(path) = self.recents_in(&needle).next().cloned() {
@@ -89,6 +98,7 @@ impl Workspace {
             .iter()
             .cloned()
             .chain(self.bookmark_error.iter().cloned())
+            .chain(self.bookmark_refresh_error.iter().cloned())
             .chain(
                 self.persistence
                     .iter()
@@ -311,7 +321,7 @@ impl Workspace {
             && devices.is_empty()
             && recents.is_empty()
             && !label_matches("Trash", &needle)
-            && !label_matches("Manage drives", &needle);
+            && !label_matches(self.drive_label(), &needle);
 
         // A section with no rows left is dropped, heading and all. The filter
         // shows its matches whether or not their section is collapsed.
@@ -321,7 +331,7 @@ impl Workspace {
                     .flex()
                     .flex_none()
                     .flex_col()
-                    .child(heading.flex_none().w_full())
+                    .child(heading.disabled(filtering).flex_none().w_full())
                     .when(open || filtering, |el| el.children(rows))
             })
         };
@@ -397,7 +407,7 @@ impl Workspace {
                 .children(places)
                 .children(devices)
                 .when(
-                    !filtering || label_matches("Manage drives", &needle),
+                    !filtering || label_matches(self.drive_label(), &needle),
                     |list| {
                         list.child(
                             Button::new("manage-drives")
@@ -407,11 +417,7 @@ impl Workspace {
                                 .h(px(SIDEBAR_ROW))
                                 .px_1p5()
                                 .child(Icon::new(AssetIcon::HardDrive).xsmall())
-                                .child(div().flex_1().child(if self.volumes.busy {
-                                    "Connecting…"
-                                } else {
-                                    "Manage drives"
-                                }))
+                                .child(div().flex_1().child(self.drive_label()))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.manage_devices(window, cx)
                                 })),

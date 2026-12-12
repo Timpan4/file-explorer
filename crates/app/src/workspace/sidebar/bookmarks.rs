@@ -27,6 +27,7 @@ impl Workspace {
             theme.muted_foreground,
         )
         .flex_1()
+        .disabled(filtering)
         .on_click(cx.listener(|this, _, _, cx| {
             this.bookmarks_open = !this.bookmarks_open;
             if this.bookmarks_open {

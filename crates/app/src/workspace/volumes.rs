@@ -30,7 +30,7 @@ pub(super) struct Volumes {
     drives: Vec<Device>,
     pub(super) mounts: Option<Vec<file_explorer_core::state::MountHint>>,
     pub(super) generation: u64,
-    pub(super) busy: bool,
+    pub(super) pending: Option<gpui_kit::WeakEntity<Panel>>,
     task: Option<Task<()>>,
     refresh: Option<Task<()>>,
 }
@@ -117,12 +117,24 @@ impl Workspace {
                 self.set_drives(drives, cx);
             }
             Event::Complete(result) => {
-                self.volumes.busy = false;
+                let origin = self.volumes.pending.take();
                 match result {
                     Ok(Some(uri)) => {
-                        if let Some(path) = decode_uri(uri.as_bytes()) {
-                            self.active_panel()
-                                .update(cx, |panel, cx| panel.open_tab(path, window, cx));
+                        if let Some(path) = decode_uri(uri.as_bytes())
+                            && let Some(panel) = origin.and_then(|panel| panel.upgrade())
+                            && self.panels.iter().any(|slot| slot.panel == panel)
+                        {
+                            if self.active_panel() == &panel {
+                                panel.update(cx, |panel, cx| panel.open_tab(path, window, cx));
+                            } else {
+                                let pane = cx.new(|cx| Pane::new_deferred(path, cx));
+                                if let Some(mounts) = &self.volumes.mounts {
+                                    pane.update(cx, |p, cx| p.sync_mount(mounts, cx));
+                                }
+                                panel.update(cx, |panel, cx| {
+                                    panel.append_background(pane, window, cx);
+                                });
+                            }
                         }
                     }
                     Ok(None) => {}
@@ -132,7 +144,7 @@ impl Workspace {
                 }
             }
             Event::Stopped(error) => {
-                self.volumes.busy = false;
+                self.volumes.pending = None;
                 self.volumes.commands = None;
                 self.set_drives(Vec::new(), cx);
                 self.device_error(format!("Cannot monitor drives. {error}"), cx);
@@ -211,8 +223,8 @@ impl Workspace {
             .update(cx, |p, cx| p.show_action_error(message, cx));
     }
 
-    fn request_drive(&mut self, action: Action, cx: &mut Context<Self>) {
-        if self.volumes.busy
+    fn request_drive(&mut self, origin: &Entity<Panel>, action: Action, cx: &mut Context<Self>) {
+        if self.volumes.pending.is_some()
             || self.file_ops.read(cx).is_busy()
                 && matches!(action, Action::Eject(_) | Action::Unmount(_))
         {
@@ -223,19 +235,19 @@ impl Workspace {
             .as_ref()
             .is_some_and(|tx| tx.try_send(action).is_ok())
         {
-            self.volumes.busy = true;
+            self.volumes.pending = Some(origin.downgrade());
             cx.notify();
         } else {
             self.device_error("Drive service unavailable".into(), cx);
         }
     }
 
-    pub(super) fn connect(&mut self, uri: String, cx: &mut Context<Self>) {
+    pub(super) fn connect(&mut self, origin: &Entity<Panel>, uri: String, cx: &mut Context<Self>) {
         if let Err(message) = devices::validate_remote(&uri) {
             self.device_error(message, cx);
             return;
         }
-        self.request_drive(Action::Connect(uri), cx);
+        self.request_drive(origin, Action::Connect(uri), cx);
     }
 
     pub(super) fn ask_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -250,14 +262,14 @@ impl Workspace {
             cx,
             |this, answer, _, cx| {
                 if let Answer::Text(uri) = answer {
-                    this.connect(uri.trim().to_owned(), cx)
+                    this.connect(&this.active_panel().clone(), uri.trim().to_owned(), cx)
                 }
             },
         );
     }
 
     pub(super) fn manage_devices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.volumes.busy {
+        if self.volumes.pending.is_some() {
             self.sheet(
                 "Drive operation in progress",
                 Content::Choices(vec!["Keep waiting".into(), "Cancel operation".into()]),
@@ -296,7 +308,7 @@ impl Workspace {
                 Answer::Row(0) => this.ask_server(window, cx),
                 Answer::Row(i) => {
                     if let Some(action) = actions.into_iter().nth(i - 1) {
-                        this.request_drive(action, cx);
+                        this.request_drive(&this.active_panel().clone(), action, cx);
                     }
                 }
                 _ => {}
@@ -372,6 +384,54 @@ mod tests {
             assert!(!p.is_showing_previous_folder());
             assert_eq!(p.entries().len(), 2);
             assert_eq!(p.selected_paths(), [root.join("old")]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_connection_returns_to_its_original_split_without_stealing_focus(cx: &mut TestAppContext) {
+        use file_explorer_core::clipboard_formats::file_uri;
+        let temp = tempfile::tempdir().unwrap();
+        let mounted = temp.path().join("remote");
+        std::fs::create_dir(&mounted).unwrap();
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.set_global(crate::pane::LiveRefresh(false));
+        });
+        let (ws, cx) = cx.add_window_view(|w, cx| Workspace::new(temp.path().to_owned(), w, cx));
+        cx.update(|w, _| w.activate_window());
+        cx.run_until_parked();
+        let (tx, rx) = async_channel::bounded(2);
+        let origin = cx.update(|_, cx| {
+            ws.update(cx, |ws, cx| {
+                let origin = ws.active_panel().clone();
+                ws.volumes.commands = Some(tx);
+                ws.connect(&origin, "sftp://test.invalid/folder".into(), cx);
+                origin
+            })
+        });
+        assert!(matches!(rx.try_recv(), Ok(Action::Connect(_))));
+        cx.simulate_keystrokes("ctrl-alt-right");
+        cx.run_until_parked();
+        let active = cx.update(|_, cx| ws.read(cx).active_panel().clone());
+        assert_ne!(active, origin);
+        cx.update(|w, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.device_event(
+                    Event::Complete(Ok(Some(file_uri(&mounted).unwrap()))),
+                    w,
+                    cx,
+                )
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(ws.read(cx).active_panel(), &active);
+            assert_eq!(active.read(cx).tab_count(), 1);
+            assert_eq!(origin.read(cx).tab_count(), 2);
+            assert_eq!(
+                origin.read(cx).panes().last().unwrap().read(cx).dir(),
+                mounted
+            );
         });
     }
 
