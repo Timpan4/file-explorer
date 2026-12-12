@@ -18,7 +18,7 @@ Media previews need an FFmpeg build with the `fd:` input protocol, Bubblewrap wi
 
 ## Installation
 
-Run the desktop switch in a COSMIC session. If `XDG_CURRENT_DESKTOP` names several desktops, COSMIC must come first so its portal preference takes precedence. Use absolute home and XDG paths without `..` components. Migration refuses user paths that alias the package's own files. Staging and restoring backups do not require a COSMIC session.
+Run the desktop switch in a COSMIC session. `XDG_CURRENT_DESKTOP` must be set with COSMIC first so its portal preference takes precedence. Use absolute home and XDG paths without `..` components. Migration refuses user paths that alias the package's own files. Staging and restoring backups do not require a COSMIC session.
 
 ### Arch and CachyOS
 

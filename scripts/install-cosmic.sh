@@ -46,7 +46,7 @@ for path in "$home" "$bin" "$data" "$config" "$state"; do
     fi
 done
 if [[ $mode == --install || $mode == --package ]]; then
-    desktop=${XDG_CURRENT_DESKTOP:-COSMIC}
+    desktop=${XDG_CURRENT_DESKTOP:-}
     desktop=${desktop%%:*}
     if [[ ${desktop,,} != cosmic ]]; then
         echo "Install desktop defaults in a session with COSMIC first in XDG_CURRENT_DESKTOP" >&2
@@ -139,7 +139,7 @@ unchanged(){
     fi
 }
 restore_files(){
-    local file old
+    local file old failed=false
     for file in "${changed[@]}"; do
         old=$backup$file
         if [[ -f $old ]];then
@@ -156,13 +156,19 @@ restore_files(){
             return 1
         fi
         if [[ -n $pending ]]; then
-            mv -T -- "$pending" "$file"
+            if ! mv -T -- "$pending" "$file"; then
+                "$rollback" || return 1
+                failed=true
+                rm -f -- "$pending"
+            fi
             pending=''
-        else
-            rm -f -- "$file"
+        elif ! rm -f -- "$file"; then
+            "$rollback" || return 1
+            failed=true
         fi
     done
     update_entries
+    [[ $failed == false ]]
 }
 prepare_restore(){
     local file digest found candidate original current recorded

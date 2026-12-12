@@ -18,6 +18,10 @@ if XDG_CONFIG_HOME="$HOME/../${HOME##*/}/.config" bash scripts/install-cosmic.sh
 grep -Fq 'Parent components' "$fixture/error"
 if XDG_CURRENT_DESKTOP=GNOME:COSMIC bash scripts/install-cosmic.sh --install 2>"$fixture/error"; then exit 1; fi
 grep -Fq 'COSMIC first' "$fixture/error"
+if env -u XDG_CURRENT_DESKTOP bash scripts/install-cosmic.sh --install 2>"$fixture/error"; then exit 1; fi
+grep -Fq 'COSMIC first' "$fixture/error"
+if XDG_CURRENT_DESKTOP='' bash scripts/install-cosmic.sh --package 2>"$fixture/error"; then exit 1; fi
+grep -Fq 'COSMIC first' "$fixture/error"
 test ! -e "$XDG_STATE_HOME/file-explorer/installations"
 test ! -e "$CARGO_HOME/bin/file-explorer"
 echo 'Rejected ambiguous paths and higher-priority desktop defaults before installation'
@@ -191,7 +195,7 @@ cp -p "$backup$portal" "$portal"
 cat > "$fixture/fail/mv" <<'STUB'
 #!/usr/bin/env bash
 src=${@: -2:1}
-if [[ $src == */.explorer-restore.* ]]; then
+if [[ $src == */.explorer-restore.* && ${!#} == "$CARGO_HOME/bin/file-explorer" ]]; then
     test -f "$src" || exit 17
     printf '%s\n' "$src" > "$HOME/failed-rename"
     exit 18
@@ -204,6 +208,12 @@ grep -Fq 'Retry --restore' "$fixture/error2"
 test -s "$fixture/failed-rename"
 read -r restore_tmp < "$fixture/failed-rename"
 [[ $restore_tmp == "$fixture"/*/.explorer-restore.* && ! -e $restore_tmp ]]
+cmp "$EXPLORER_BIN" "$executable"
+cmp "$fixture/mime-original" "$mime"
+cmp "$specific" "$backup$specific"
+cmp "$portal" "$backup$portal"
+test ! -e "$XDG_CONFIG_HOME/autostart/dev.file-explorer.Service.desktop"
+test ! -e "$XDG_DATA_HOME/applications/dev.file-explorer.desktop"
 test -z "$(find "$fixture" -name '.explorer-restore.*' -print -quit)"
 failed=$(sed -n 's/^Backup: //p' "$fixture/attempt2")
 bash scripts/install-cosmic.sh --restore "$failed"
