@@ -12,7 +12,7 @@ pub fn list_directory(dir: &Path, cancel: &CancelFlag) -> Result<Vec<Entry>, FsE
     list_with_preview(dir, cancel, |_| {})
 }
 
-/// Publish at most one bounded prefix. Enumeration never waits for the UI.
+/// Invoke the preview callback inline for at most one bounded prefix. The pane sends it without waiting for the UI.
 pub(crate) fn list_with_preview(
     dir: &Path,
     cancel: &CancelFlag,

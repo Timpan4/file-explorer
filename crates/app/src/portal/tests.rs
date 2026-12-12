@@ -151,7 +151,7 @@ async fn saving_needs_an_explicit_replace_and_leaves_the_file_alone(cx: &mut Tes
         let p = run.picker.read(cx);
         assert_eq!(p.name.read(cx).value().as_str(), "existing");
         assert_eq!(
-            p.confirm,
+            p.confirm.as_ref().map(|o| o.path.clone()),
             Some(path.clone()),
             "pending {} loading {} status {}",
             p.validating,
@@ -159,6 +159,15 @@ async fn saving_needs_an_explicit_replace_and_leaves_the_file_alone(cx: &mut Tes
             p.message
         );
     });
+    fs::rename(&path, temp.path().join("first")).unwrap();
+    fs::write(&path, b"replacement").unwrap();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(
+        run.receiver.try_recv().unwrap().is_none(),
+        "approval cannot transfer to another file"
+    );
+    cx.update(|_, cx| assert!(run.picker.read(cx).confirm.is_some()));
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     let (status, mut result) = run.receiver.try_recv().unwrap().unwrap();
@@ -167,11 +176,12 @@ async fn saving_needs_an_explicit_replace_and_leaves_the_file_alone(cx: &mut Tes
         Vec::<String>::try_from(result.remove("uris").unwrap()).unwrap(),
         vec![file_uri(&path).unwrap()]
     );
-    assert_eq!(fs::read(&path).unwrap(), b"old");
+    assert_eq!(fs::read(&path).unwrap(), b"replacement");
+    assert_eq!(fs::read(temp.path().join("first")).unwrap(), b"old");
 }
 
 #[gpui_kit::test]
-async fn close_cancels_the_matching_request(cx: &mut TestAppContext) {
+async fn cancellation_closes_the_picker(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().unwrap();
     let (mut run, cx) = present(cx, temp.path(), Mode::Open, Dict::new());
     run.cancel.try_send(()).unwrap();
@@ -384,4 +394,35 @@ fn closing_after_creation_commits_reports_dismissal_instead_of_cancellation() {
     early.close();
     assert!(!early.begin_create());
     assert_eq!(early.finish_validation(), Some(1));
+}
+
+#[gpui_kit::test]
+async fn a_changed_name_cannot_accept_a_stale_new_file_result(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = Dict::new();
+    options.insert(
+        "current_name".into(),
+        OwnedVariant::try_from(Variant::from("old")).unwrap(),
+    );
+    let (mut run, cx) = present(cx, dir.path(), Mode::Save, options);
+    cx.update(|w, cx| {
+        run.picker.update(cx, |p, cx| {
+            p.accept(false, w, cx);
+            assert!(p.validating);
+            p.name
+                .update(cx, |name, cx| name.set_value("edited", w, cx));
+        });
+    });
+    cx.run_until_parked();
+    assert!(run.receiver.try_recv().unwrap().is_none());
+    cx.update(|_, cx| assert!(run.picker.read(cx).confirm.is_none()));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let (status, mut result) = run.receiver.try_recv().unwrap().unwrap();
+    assert_eq!(status, 0);
+    assert_eq!(
+        Vec::<String>::try_from(result.remove("uris").unwrap()).unwrap(),
+        [file_uri(&dir.path().join("edited")).unwrap()]
+    );
+    assert!(!dir.path().join("old").exists());
 }

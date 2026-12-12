@@ -266,6 +266,9 @@ impl<R: Read> Read for TarStream<'_, R> {
                 .min(buf.len());
             let n = self.inner.read(&mut buf[..max])?;
             body.set(body.get() - n as u64);
+            if body.get() == 0 {
+                self.since_seek = 0;
+            }
             self.position += n as u64;
             return Ok(n);
         }

@@ -37,6 +37,9 @@ impl Identity {
 }
 
 pub fn sha256(path: &Path, identity: Identity, cancel: &CancelFlag) -> Result<String, FsError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(FsError::Cancelled);
+    }
     let mut file = open_regular(path)?;
     identity.verify(&file.metadata()?)?;
     let mut digest = Sha256::new();

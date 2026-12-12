@@ -36,7 +36,7 @@ pub(super) struct Picker {
     pub hidden: bool,
     pub choice: usize,
     pub message: String,
-    pub confirm: Option<PathBuf>,
+    pub confirm: Option<chooser::Overwrite>,
     pub loading: bool,
     pub validating: bool,
     cancel: Arc<CancelFlag>,
@@ -465,7 +465,7 @@ impl Picker {
             }
             match mode {
                 Mode::Open => chooser::open(paths, directory),
-                Mode::Save => chooser::save(&dir, &name, confirm.as_deref()),
+                Mode::Save => chooser::save(&dir, &name, confirm.as_ref()),
                 Mode::SaveMany => chooser::save_files(&paths[0], &files),
             }
         });
@@ -499,7 +499,7 @@ impl Picker {
                     Ok(Outcome::Overwrite(path)) => {
                         this.message = format!(
                             "Replace {}? The existing file will be overwritten.",
-                            path.display()
+                            path.path.display()
                         );
                         this.confirm = Some(path);
                     }

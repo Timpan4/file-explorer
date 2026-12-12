@@ -8,8 +8,31 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, PartialEq)]
 pub enum Selection {
     Ready(Vec<PathBuf>),
-    Overwrite(PathBuf),
+    Overwrite(Overwrite),
     Navigate(PathBuf),
+}
+
+/// The user approved this version of this entry, not any future occupant.
+#[derive(Debug, PartialEq)]
+pub struct Overwrite {
+    pub path: PathBuf,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+}
+impl Overwrite {
+    fn new(path: PathBuf, meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            path,
+            #[cfg(unix)]
+            identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+            size: meta.len(),
+            modified: meta.modified().ok(),
+        }
+    }
 }
 
 pub fn initial_dir(suggested: Option<PathBuf>) -> PathBuf {
@@ -32,7 +55,7 @@ pub fn new_folder(dir: &Path, name: &OsStr) -> io::Result<Selection> {
     Ok(Selection::Navigate(path))
 }
 
-pub fn save(dir: &Path, name: &OsStr, confirmed: Option<&Path>) -> io::Result<Selection> {
+pub fn save(dir: &Path, name: &OsStr, confirmed: Option<&Overwrite>) -> io::Result<Selection> {
     check_name(name)?;
     if !dir.is_dir() {
         return Err(io::Error::other(format!(
@@ -48,8 +71,12 @@ pub fn save(dir: &Path, name: &OsStr, confirmed: Option<&Path>) -> io::Result<Se
                 "Choose a regular file. Links cannot be replaced here",
             ));
         }
-        Ok(_) if Some(path.as_path()) != confirmed => return Ok(Selection::Overwrite(path)),
-        Ok(_) => {}
+        Ok(meta) => {
+            let current = Overwrite::new(path.clone(), &meta);
+            if Some(&current) != confirmed {
+                return Ok(Selection::Overwrite(current));
+            }
+        }
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
@@ -76,14 +103,20 @@ pub fn save_files(dir: &Path, names: &[OsString]) -> io::Result<Selection> {
                 keep_both_name(name, false, *index)
             };
             *index += 1;
+            // SaveFiles must not write probes to the destination. Avoid
+            // case-only collisions within the proposed batch conservatively.
+            let key = candidate
+                .to_str()
+                .map(|s| OsString::from(s.to_lowercase()))
+                .unwrap_or_else(|| candidate.to_ascii_lowercase());
             let path = dir.join(candidate);
-            if reserved.contains(&path) {
+            if reserved.contains(&key) {
                 continue;
             }
             match path.symlink_metadata() {
                 Ok(_) => continue,
                 Err(error) if error.kind() == ErrorKind::NotFound => {
-                    reserved.insert(path.clone());
+                    reserved.insert(key);
                     result.push(path);
                     break;
                 }
@@ -94,6 +127,19 @@ pub fn save_files(dir: &Path, names: &[OsString]) -> io::Result<Selection> {
     Ok(Selection::Ready(result))
 }
 
+#[derive(Debug)]
+struct OpenError(PathBuf, io::Error);
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Cannot open {}. {}", self.0.display(), self.1)
+    }
+}
+impl std::error::Error for OpenError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.1)
+    }
+}
+
 pub fn open(paths: Vec<PathBuf>, directory: bool) -> io::Result<Selection> {
     if paths.is_empty() {
         return Err(io::Error::other("Choose an item first"));
@@ -101,7 +147,7 @@ pub fn open(paths: Vec<PathBuf>, directory: bool) -> io::Result<Selection> {
     for path in &paths {
         let meta = path
             .metadata()
-            .map_err(|e| io::Error::other(format!("Cannot open {}. {e}", path.display())))?;
+            .map_err(|e| io::Error::new(e.kind(), OpenError(path.clone(), e)))?;
         if !directory && paths.len() == 1 && meta.is_dir() {
             return Ok(Selection::Navigate(path.clone()));
         }
@@ -132,14 +178,21 @@ mod tests {
             save_files(d, &["a.pdf".into(), "a.pdf".into(), "b".into()]).unwrap(),
             Selection::Ready(vec![d.join("a (1).pdf"), d.join("a (2).pdf"), d.join("b")])
         );
+        let Selection::Overwrite(approved) = save(d, "a.pdf".as_ref(), None).unwrap() else {
+            panic!("missing overwrite prompt")
+        };
+        assert_eq!(approved.path, d.join("a.pdf"));
         assert_eq!(
-            save(d, "a.pdf".as_ref(), None).unwrap(),
-            Selection::Overwrite(d.join("a.pdf"))
-        );
-        assert_eq!(
-            save(d, "a.pdf".as_ref(), Some(&d.join("a.pdf"))).unwrap(),
+            save(d, "a.pdf".as_ref(), Some(&approved)).unwrap(),
             Selection::Ready(vec![d.join("a.pdf")])
         );
+        assert_eq!(
+            save_files(d, &["Report.pdf".into(), "report.pdf".into()]).unwrap(),
+            Selection::Ready(vec![d.join("Report.pdf"), d.join("report (1).pdf")])
+        );
+        let err = open(vec![d.join("missing")], false).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert!(err.to_string().contains("missing"));
         assert_eq!(
             std::fs::read_to_string(d.join("a.pdf")).unwrap(),
             "original"

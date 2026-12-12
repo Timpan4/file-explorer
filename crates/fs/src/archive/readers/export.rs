@@ -106,9 +106,9 @@ impl Output<'_> {
             let normalized = name.replace('\\', "/");
             let path = Path::new(&normalized);
             let size = member.size();
-            if self.prepare(path, dir, size)? {
+            if let Some(path) = self.prepare(path, dir, size)? {
                 let mut reader = member.with_reader(files.reader_mut(), Default::default())?;
-                self.write(path, size, &mut reader)?;
+                self.write(&path, size, &mut reader)?;
             }
         }
         Ok(())
@@ -145,8 +145,7 @@ impl Output<'_> {
                 return Err(invalid("unsupported TAR link or special file"));
             }
             let size = member.size();
-            if self.prepare(&path, ty.is_dir(), size)? {
-                let path = path.into_owned();
+            if let Some(path) = self.prepare(&path, ty.is_dir(), size)? {
                 body.set(size);
                 self.write(&path, size, &mut member)?;
                 if body.get() != 0 {
@@ -192,7 +191,7 @@ impl Output<'_> {
         Ok(true)
     }
 
-    fn prepare(&mut self, path: &Path, dir: bool, size: u64) -> io::Result<bool> {
+    fn prepare(&mut self, path: &Path, dir: bool, size: u64) -> io::Result<Option<PathBuf>> {
         let raw = path.as_os_str().as_bytes();
         if !safe_member_path(raw, Separators::Slash)
             || raw.len() > PATH_BYTES_LIMIT
@@ -202,7 +201,7 @@ impl Output<'_> {
         }
         if path.file_name().is_none() {
             return if dir {
-                Ok(false)
+                Ok(None)
             } else {
                 Err(invalid("invalid archive member name"))
             };
@@ -215,16 +214,16 @@ impl Output<'_> {
             .components()
             .filter(|c| matches!(c, std::path::Component::Normal(_)))
             .collect();
-        if let Some(prior_dir) = self.seen.insert(normalized, dir) {
+        if let Some(prior_dir) = self.seen.insert(normalized.clone(), dir) {
             if prior_dir && dir {
-                return Ok(false);
+                return Ok(None);
             }
             return Err(invalid("duplicate archive member"));
         }
-        let target = self.dir.join(path);
+        let target = self.dir.join(&normalized);
         if dir {
             fs::create_dir_all(target)?;
-            return Ok(false);
+            return Ok(None);
         }
         let limit = if self.only.is_some() {
             512 * 1024 * 1024
@@ -239,7 +238,7 @@ impl Output<'_> {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        Ok(true)
+        Ok(Some(normalized))
     }
 
     fn write(&self, path: &Path, size: u64, reader: &mut impl Read) -> io::Result<()> {

@@ -152,6 +152,7 @@ impl ListingSource {
         entries: &[Entry],
         cancel: &CancelFlag,
     ) -> Result<Vec<Option<Metadata>>, FsError> {
+        check_cancel(cancel)?;
         match &self.0 {
             Source::Directory(path) => read_metadata(path, entries, cancel),
             Source::Archive { index, folder, .. } => index.metadata(*folder, entries, cancel),
@@ -164,6 +165,7 @@ impl ListingSource {
         entries: &mut [Entry],
         cancel: &CancelFlag,
     ) -> Result<Option<String>, FsError> {
+        check_cancel(cancel)?;
         match &self.0 {
             Source::Directory(path) => crate::listing::populate_with_report(path, entries, cancel),
             Source::Archive { .. } => self.populate_metadata(entries, cancel).map(|()| None),
@@ -176,6 +178,7 @@ impl ListingSource {
         entries: &mut [Entry],
         cancel: &CancelFlag,
     ) -> Result<(), FsError> {
+        check_cancel(cancel)?;
         match &self.0 {
             Source::Directory(path) => crate::listing::populate_metadata(path, entries, cancel),
             Source::Archive { .. } => {

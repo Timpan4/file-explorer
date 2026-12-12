@@ -75,6 +75,10 @@ fn parse(
     worksheet: bool,
     cancel: &CancelFlag,
 ) -> Result<PreviewContent, FsError> {
+    let xml = match std::str::from_utf8(xml) {
+        Err(err) if truncated && err.error_len().is_none() => &xml[..err.valid_up_to()],
+        _ => xml,
+    };
     let mut reader = Reader::from_reader(xml);
     let mut text = String::new();
     let mut text_depth = 0usize;
@@ -95,7 +99,17 @@ fn parse(
             },
             Ok(Event::Empty(e)) if text_depth != 0 => match e.local_name().as_ref() {
                 b"tab" => text.push('\t'),
-                b"s" => text.push(' '),
+                b"s" => {
+                    let count = e
+                        .attributes()
+                        .flatten()
+                        .find(|a| a.key.local_name().as_ref() == b"c")
+                        .and_then(|a| std::str::from_utf8(&a.value).ok()?.parse::<usize>().ok())
+                        .unwrap_or(1);
+                    let remaining = limit.saturating_sub(text.len());
+                    let count = count.min(remaining.saturating_add(1)).min(PART_LIMIT);
+                    text.extend(std::iter::repeat_n(' ', count));
+                }
                 b"br" | b"line-break" => text.push('\n'),
                 _ => {}
             },
@@ -135,6 +149,18 @@ fn parse(
 mod tests {
     use super::*;
     use std::io::Write;
+    #[test]
+    fn repeated_spaces_and_a_partial_character_at_the_part_limit() {
+        let xml = b"<text:p>one<text:s text:c=\"3\"/>two\xc3";
+        let PreviewContent::Text {
+            text, truncated, ..
+        } = parse(xml, true, 32, false, &Default::default()).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(text, "one   two");
+        assert!(truncated);
+    }
     #[test]
     fn sheet_without_shared_strings_previews_inline_text_and_numbers() {
         let temp = tempfile::tempdir().unwrap();
