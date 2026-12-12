@@ -34,7 +34,9 @@ pub(super) struct Sheet {
     selected: usize,
     scroll: UniformListScrollHandle,
     input: Option<Entity<InputState>>,
+    text_input: bool,
     _subscription: Option<Subscription>,
+    _row_watch: Option<Subscription>,
 }
 impl EventEmitter<Answer> for Sheet {}
 
@@ -43,6 +45,28 @@ impl Workspace {
         self.overlay
             .as_ref()
             .is_some_and(|o| o.view.clone().downcast::<Sheet>().is_ok())
+    }
+
+    pub(super) fn watch_sheet_row<G: Global>(
+        &self,
+        row: usize,
+        label: fn(&App) -> String,
+        cx: &mut App,
+    ) {
+        if let Some(sheet) = self
+            .overlay
+            .as_ref()
+            .and_then(|o| o.view.clone().downcast::<Sheet>().ok())
+        {
+            sheet.update(cx, |this, cx| {
+                this._row_watch = Some(cx.observe_global::<G>(move |sheet, cx| {
+                    if let Some(text) = sheet.rows.get_mut(row) {
+                        *text = label(cx);
+                        cx.notify();
+                    }
+                }));
+            });
+        }
     }
 
     pub(super) fn sheet(
@@ -82,7 +106,9 @@ impl Sheet {
             selected: 0,
             scroll: UniformListScrollHandle::new(),
             input: None,
+            text_input: matches!(content, Content::Input { .. }),
             _subscription: None,
+            _row_watch: None,
         };
         let field = match content {
             Content::Choices(rows) => {
@@ -132,7 +158,7 @@ impl Sheet {
     fn submit(&mut self, cx: &mut Context<Self>) {
         if let Some(&row) = self.visible.get(self.selected) {
             cx.emit(Answer::Row(row));
-        } else if self.rows.is_empty()
+        } else if self.text_input
             && let Some(input) = &self.input
         {
             cx.emit(Answer::Text(input.read(cx).value().to_string()));
@@ -189,7 +215,7 @@ impl Render for Sheet {
             .when_some(self.input.as_ref(), |p, input| {
                 p.child(div().px_3().pb_2().child(Input::new(input).small()))
             })
-            .when(!self.rows.is_empty() && self.visible.is_empty(), |panel| {
+            .when(!self.text_input && self.visible.is_empty(), |panel| {
                 panel.child(
                     div()
                         .px_3()
@@ -244,5 +270,64 @@ impl Render for Sheet {
                     ),
             );
         overlay::frame("choice-frame", panel, cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Answer, Content, Sheet, Workspace};
+    use crate::thumbnails::DiskCache;
+    use gpui_kit::{TestAppContext, px, size};
+
+    #[gpui_kit::test]
+    fn empty_search_keeps_the_sheet_open_and_cache_changes_update_the_live_row(
+        cx: &mut TestAppContext,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.set_global(crate::pane::LiveRefresh(false));
+            cx.set_global(DiskCache::new(root.path().join("cache")));
+        });
+        let (ws, cx) = cx.add_window_view(|w, cx| Workspace::new(root.path().to_owned(), w, cx));
+        cx.simulate_resize(size(px(1000.), px(700.)));
+        cx.update(|w, cx| {
+            w.activate_window();
+            ws.update(cx, |ws, cx| {
+                ws.sheet(
+                    "No choices",
+                    Content::Searchable(vec![]),
+                    w,
+                    cx,
+                    |_, answer, _, _| {
+                        assert!(matches!(answer, Answer::Cancel));
+                    },
+                )
+            });
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(ws.read(cx).sheet_open()));
+        cx.simulate_keystrokes("escape ctrl-,");
+        cx.run_until_parked();
+        let sheet = cx.update(|_, cx| {
+            ws.read(cx)
+                .overlay
+                .as_ref()
+                .unwrap()
+                .view
+                .clone()
+                .downcast::<Sheet>()
+                .ok()
+                .unwrap()
+        });
+        cx.update(|_, cx| assert!(sheet.read(cx).rows[5].ends_with("On")));
+        let dir = root.path().join("cache");
+        std::fs::rename(&dir, root.path().join("before")).unwrap();
+        std::fs::write(&dir, "unavailable").unwrap();
+        cx.update(|_, cx| DiskCache::configure(true, cx));
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(sheet.read(cx).rows[5].ends_with("Unavailable")));
     }
 }

@@ -484,6 +484,42 @@ fn restored_scroll_survives_the_preview_and_tracks_the_real_viewport(cx: &mut Te
 }
 
 #[gpui_kit::test]
+fn toggling_restore_cancels_the_pending_save_and_quit_flushes_the_new_layout(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let locations = setup(cx, dir.path());
+    let home = folder(dir.path(), "home");
+    let saved = single_tab(&home);
+    save_session(&locations, &saved).unwrap();
+    let (_, window) = open(cx, &home, None);
+    let toggle = "ctrl-, down down down down down down down down down enter escape";
+    press(window, "ctrl-t");
+    press(window, toggle);
+    window
+        .update(|_, cx| cx.background_executor().clone())
+        .advance_clock(SESSION_SAVE_DELAY);
+    window.run_until_parked();
+    assert!(
+        !file_explorer_fs::state_store::load_preferences(&locations)
+            .value
+            .restore_session
+    );
+    assert_eq!(load_session(&locations).value, Some(saved));
+    press(window, "ctrl-i");
+    press(window, toggle);
+    cx.quit();
+    let restored = load_session(&locations).value.unwrap();
+    assert_eq!(restored.panels[0].tabs.len(), 2);
+    assert!(restored.inspector_open);
+    assert!(
+        file_explorer_fs::state_store::load_preferences(&locations)
+            .value
+            .restore_session
+    );
+}
+
+#[gpui_kit::test]
 fn disabling_restore_keeps_the_previous_session_even_on_quit(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let locations = setup(cx, dir.path());

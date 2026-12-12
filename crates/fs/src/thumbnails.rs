@@ -61,7 +61,8 @@ pub fn generate_thumbnail(
 pub struct ThumbnailStore {
     directory: PathBuf,
     permit: crate::WritePermit,
-    unavailable: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    retry_after: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    write_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ThumbnailStore {
@@ -69,12 +70,25 @@ impl ThumbnailStore {
         Self {
             directory,
             permit: Default::default(),
-            unavailable: Default::default(),
+            retry_after: Default::default(),
+            write_failed: Default::default(),
         }
     }
 
     pub fn available(&self) -> bool {
-        !self.unavailable.load(Ordering::Relaxed)
+        !self.write_failed.load(Ordering::Relaxed) && self.retry().is_none()
+    }
+
+    fn retry(&self) -> std::sync::MutexGuard<'_, Option<std::time::Instant>> {
+        self.retry_after
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn directory_status(&self, ok: bool) {
+        *self.retry() =
+            (!ok).then(|| std::time::Instant::now() + std::time::Duration::from_secs(5));
     }
 
     pub fn reset(&mut self) {
@@ -86,7 +100,7 @@ impl ThumbnailStore {
     pub fn probe(&self) {
         if self.permit.active() {
             let result = crate::cache::private_directory(&self.directory.join("thumbnails"));
-            self.unavailable.store(result.is_err(), Ordering::Relaxed);
+            self.directory_status(result.is_ok());
         }
     }
 }
@@ -121,12 +135,20 @@ pub fn generate_cached_thumbnail(
     let _ = cache;
     #[cfg(target_os = "linux")]
     let slot = cache
-        .filter(|store| store.permit.active())
+        .filter(|store| {
+            store.permit.active()
+                && store
+                    .retry()
+                    .is_none_or(|at| std::time::Instant::now() >= at)
+        })
         .and_then(
             |store| match disk::Slot::new(&store.directory, &opened, max_edge, limits) {
-                Ok(slot) => Some((slot, store)),
+                Ok(slot) => {
+                    store.directory_status(true);
+                    Some((slot, store))
+                }
                 Err(_) => {
-                    store.unavailable.store(true, Ordering::Relaxed);
+                    store.directory_status(false);
                     None
                 }
             },
@@ -138,7 +160,6 @@ pub fn generate_cached_thumbnail(
         && slot.current(&file)
     {
         check(cancel)?;
-        store.unavailable.store(false, Ordering::Relaxed);
         return Ok(Some(image));
     }
     let Some(bytes) = read_bounded(&file, limits.max_file_bytes, cancel)? else {
@@ -155,8 +176,11 @@ pub fn generate_cached_thumbnail(
     {
         check(cancel)?;
         // Cache failures must never hide a successfully decoded thumbnail.
-        let result = slot.store(image, &file, &store.permit);
-        store.unavailable.store(result.is_err(), Ordering::Relaxed);
+        match slot.store(image, &file, &store.permit) {
+            Ok(false) => {} // Skipped stores say nothing about write health.
+            Ok(true) => store.write_failed.store(false, Ordering::Relaxed),
+            Err(_) => store.write_failed.store(true, Ordering::Relaxed),
+        }
     }
     Ok(image)
 }

@@ -4,6 +4,17 @@ use super::{
 };
 use crate::preferences::{change, current};
 
+fn cache_label(cx: &gpui_kit::App) -> String {
+    let status = if !current(cx).is_some_and(|p| p.disk_thumbnails) {
+        "Off"
+    } else if crate::thumbnails::DiskCache::available(cx) {
+        "On"
+    } else {
+        "Unavailable"
+    };
+    format!("Disk thumbnail cache    {status}")
+}
+
 impl Workspace {
     pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(prefs) = current(cx) else {
@@ -16,14 +27,7 @@ impl Workspace {
             format!("Remember folder views    {}", on(prefs.remember_views)),
             format!("Git status    {}", on(prefs.git)),
             format!("PDF and media previews    {}", on(prefs.media)),
-            format!(
-                "Disk thumbnail cache    {}",
-                if prefs.disk_thumbnails && !crate::thumbnails::DiskCache::available(cx) {
-                    "Unavailable"
-                } else {
-                    on(prefs.disk_thumbnails)
-                }
-            ),
+            cache_label(cx),
             "Search indexes".into(),
             "Manage drives".into(),
             "Connect to server".into(),
@@ -69,6 +73,7 @@ impl Workspace {
                 }
             },
         );
+        self.watch_sheet_row::<crate::thumbnails::DiskCache>(5, cache_label, cx);
     }
 
     fn shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {

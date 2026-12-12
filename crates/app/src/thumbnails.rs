@@ -18,28 +18,51 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 #[derive(Clone)]
-pub struct DiskCache(ThumbnailStore);
+pub struct DiskCache {
+    store: ThumbnailStore,
+    available: bool,
+}
 impl DiskCache {
     pub fn new(directory: PathBuf) -> Self {
-        Self(ThumbnailStore::new(directory))
+        Self {
+            store: ThumbnailStore::new(directory),
+            available: true,
+        }
     }
     pub(crate) fn available(cx: &App) -> bool {
-        cx.try_global::<Self>()
-            .is_some_and(|cache| cache.0.available())
+        cx.try_global::<Self>().is_some_and(|cache| cache.available)
     }
+    fn refresh(cx: &mut App) {
+        let Some(cache) = cx.try_global::<Self>() else {
+            return;
+        };
+        // Always read the current generation. A disabled cache may still
+        // have a decoder finishing on a background worker.
+        let available = cache.store.available();
+        if available != cache.available {
+            cx.global_mut::<Self>().available = available;
+        }
+    }
+
     pub(crate) fn configure(enabled: bool, cx: &mut App) {
         if !cx.has_global::<Self>() {
             return;
         }
-        let cache = &mut cx.global_mut::<Self>().0;
+        let cache = cx.global_mut::<Self>();
         if !enabled {
-            cache.reset();
+            cache.store.reset();
+            cache.available = true;
             return;
         }
         #[cfg(target_os = "linux")]
         {
-            let store = cache.clone();
-            cx.background_spawn(async move { store.probe() }).detach();
+            let store = cache.store.clone();
+            let probe = cx.background_spawn(async move { store.probe() });
+            cx.spawn(async move |cx| {
+                probe.await;
+                cx.update(Self::refresh);
+            })
+            .detach();
         }
     }
 }
@@ -164,7 +187,7 @@ impl Thumbnails {
             .cloned();
         let work = cx.background_spawn(async move {
             let thumbnail = generate_cached_thumbnail(
-                cache.as_ref().map(|d| &d.0),
+                cache.as_ref().map(|d| &d.store),
                 &path,
                 max_edge,
                 &LIMITS,
@@ -182,6 +205,7 @@ impl Thumbnails {
             let key = key.clone();
             async move |this, cx| {
                 let result = work.await;
+                cx.update(DiskCache::refresh);
                 this.update(cx, |this, cx| this.finish(key, result, cx))
                     .ok();
             }

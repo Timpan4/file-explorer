@@ -117,22 +117,22 @@ impl Slot {
         image: &ThumbnailImage,
         source: &File,
         permit: &WritePermit,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         if image.width.max(image.height) > 1024 {
-            return Ok(());
+            return Ok(false);
         }
         let mut encoded = ZlibEncoder::new(Vec::new(), Compression::fast());
         encoded.write_all(&image.bgra_pixels)?;
         let bytes = encoded.finish()?;
         if HEADER + bytes.len() > SLOT_CAP as usize {
-            return Ok(());
+            return Ok(false);
         }
         if !permit.active() {
-            return Ok(());
+            return Ok(false);
         }
         match self.directory.try_lock() {
             Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
             Err(std::fs::TryLockError::Error(error)) => return Err(error),
         }
         let result = self.publish(image, &bytes, source, permit);
@@ -146,7 +146,7 @@ impl Slot {
         bytes: &[u8],
         source: &File,
         permit: &WritePermit,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         let dir = &self.directory;
         match unlinkat(dir, STAGING, AtFlags::empty()) {
             Ok(()) | Err(Errno::NOENT) => {}
@@ -175,7 +175,7 @@ impl Slot {
         if !matches!(result, Ok(true)) {
             let _ = unlinkat(dir, STAGING, AtFlags::empty());
         }
-        result.map(|_| ())
+        result
     }
 }
 
@@ -290,8 +290,50 @@ mod tests {
         assert_eq!(load().width, 20);
         assert!(!store.available());
         assert!(!temp.path().join("thumbnails").exists());
-        fs::remove_file(cache).unwrap();
+        fs::remove_file(&cache).unwrap();
         assert_eq!(load().width, 20);
+        assert!(!cache.exists(), "retrying every tile during backoff");
+        assert!(!store.available());
+        *store.retry() = Some(std::time::Instant::now());
+        assert_eq!(load().width, 20);
+        assert!(store.available());
+    }
+
+    #[test]
+    fn only_a_successful_write_clears_a_write_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("source.png");
+        image::RgbaImage::new(40, 40).save(&file).unwrap();
+        let store = ThumbnailStore::new(temp.path().to_owned());
+        let load = |edge| {
+            generate_cached_thumbnail(
+                Some(&store),
+                &file,
+                edge,
+                &ThumbnailLimits::new(1_000_000, 256 * 256),
+                &CancelFlag::default(),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        assert_eq!(load(20).width, 20);
+        let stage = temp.path().join("thumbnails").join(STAGING);
+        fs::create_dir(&stage).unwrap();
+        assert_eq!(load(30).width, 30);
+        assert!(!store.available());
+        fs::remove_dir(&stage).unwrap();
+        store.probe();
+        assert_eq!(load(20).width, 20);
+        assert!(
+            !store.available(),
+            "probe or cache hit hid the failed write"
+        );
+        let lock = File::open(stage.parent().unwrap()).unwrap();
+        lock.try_lock().unwrap();
+        assert_eq!(load(30).width, 30);
+        assert!(!store.available(), "skipped write hid the failure");
+        lock.unlock().unwrap();
+        assert_eq!(load(30).width, 30);
         assert!(store.available());
     }
 
