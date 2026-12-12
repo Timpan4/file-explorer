@@ -218,6 +218,7 @@ mod linux {
         kind: TransferKind,
         source: &Path,
         destination: Option<&Path>,
+        approved: Option<(&File, &File)>,
         cancel: &CancelFlag,
         copied: &mut impl FnMut(u64),
         conflict: &mut impl FnMut(&Path) -> ConflictChoice,
@@ -230,7 +231,8 @@ mod linux {
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let source_path = parent.join(name);
-        let source_folder = Destination::open(parent).map_err(|error| at_path(parent, error))?;
+        let source_folder = Destination::open(parent, approved.map(|(from, _)| from))
+            .map_err(|error| at_path(parent, error))?;
         let anchored = fd_path(&source_folder.dir).join(name);
         // Held until the item is done, so the selected inode cannot be freed and
         // reused by a replacement while a conflict prompt waits.
@@ -249,7 +251,8 @@ mod linux {
         } else {
             destination.ok_or(FsError::InvalidName("destination folder is required"))?
         };
-        let destination = Destination::open(folder).map_err(|error| at_path(folder, error))?;
+        let destination = Destination::open(folder, approved.map(|(_, to)| to))
+            .map_err(|error| at_path(folder, error))?;
         let destination_identity = identity(&destination.dir.metadata()?);
         if kind == TransferKind::Move
             && identity(&source_folder.dir.metadata()?) == destination_identity
@@ -317,7 +320,16 @@ mod linux {
                 check_cancel(cancel)?;
                 destination.sync().map_err(|error| at_path(&dest, error))?;
                 copy.revalidate()?;
-                trash::retire(&source_path, cancel)
+                if approved.is_some() {
+                    trash::retire_checked(
+                        &anchored,
+                        &source_path,
+                        crate::recovery::Stamp::from(&metadata),
+                        cancel,
+                    )
+                } else {
+                    trash::retire(&source_path, cancel)
+                }
             };
             if let Err(error) = retire() {
                 return Ok(ItemOutcome::CopiedSourceRetained {

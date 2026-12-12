@@ -51,9 +51,16 @@ pub(super) mod linux {
     }
 
     impl Destination {
-        pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        pub(crate) fn open(path: &Path, approved: Option<&File>) -> io::Result<Self> {
             let path = path.canonicalize()?;
-            let dir = open_dir(&path)?;
+            let dir = if let Some(approved) = approved {
+                if identity(&path.metadata()?) != identity(&approved.metadata()?) {
+                    return Err(io::Error::other("a folder changed during transfer"));
+                }
+                approved.try_clone()?
+            } else {
+                open_dir(&path)?
+            };
             Ok(Self { path, dir })
         }
 

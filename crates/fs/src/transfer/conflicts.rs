@@ -1,5 +1,8 @@
 //! Resolve existing names before handing publication to the no-replace engine.
 //! If a new conflict appears at publish time only Skip or Keep Both is safe.
+#[cfg(test)]
+#[path = "conflict_tests.rs"]
+mod tests;
 use super::{check_cancel, publish::rename_noreplace, transfer_item, trash};
 use crate::{
     CancelFlag, FsError,
@@ -21,7 +24,7 @@ struct PromptFolder<'a> {
 }
 
 impl<'a> PromptFolder<'a> {
-    fn open(path: &'a Path, nested: bool) -> io::Result<Self> {
+    fn open(path: &'a Path, approved: Option<&fs::File>) -> io::Result<Self> {
         use rustix::fs::{Mode, OFlags, open};
         let path = if path.as_os_str().is_empty() {
             Path::new(".")
@@ -29,18 +32,18 @@ impl<'a> PromptFolder<'a> {
             path
         };
         let entry = path.symlink_metadata()?;
-        if nested && !entry.is_dir() {
+        if approved.is_some() && !entry.is_dir() {
             return Err(io::Error::other("a merge folder is no longer a directory"));
         }
-        #[cfg(target_os = "linux")]
-        let flags = OFlags::PATH;
-        #[cfg(not(target_os = "linux"))]
-        let flags = OFlags::RDONLY;
-        let directory = fs::File::from(open(
-            path,
-            flags | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?);
+        let directory = if let Some(approved) = approved {
+            approved.try_clone()?
+        } else {
+            fs::File::from(open(
+                path,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?)
+        };
         Ok(Self {
             path,
             directory,
@@ -92,26 +95,40 @@ impl Job<'_> {
         folder: Option<&Path>,
         depth: u16,
     ) -> Result<ItemOutcome, FsError> {
+        self.run_at(source, folder, depth, None)
+    }
+
+    fn run_at(
+        &mut self,
+        source: &Path,
+        folder: Option<&Path>,
+        depth: u16,
+        parents: Option<(&fs::File, &fs::File)>,
+    ) -> Result<ItemOutcome, FsError> {
         check_cancel(self.cancel)?;
         if depth > 128 {
             return Err(FsError::InvalidName("too many nested folders to merge"));
         }
-        let source_meta = source.symlink_metadata()?;
+        let name = source
+            .file_name()
+            .ok_or(FsError::InvalidName("missing source name"))?;
+        let source_anchor = parents.map(|(from, _)| fd_path(from).join(name));
+        let selected = source_anchor.as_deref().unwrap_or(source);
+        let source_meta = selected.symlink_metadata()?;
         let source_stamp = Stamp::from(&source_meta);
         if self.kind == TransferKind::Trash {
             let result = trash::trash_item(source)?;
             self.undo.trashed(source.to_owned(), source_stamp);
             return Ok(result);
         }
-        let mut keep_both = false;
+        let mut keep_both = None;
         if self.kind != TransferKind::Duplicate
             && let Some(folder) = folder
         {
-            let name = source
-                .file_name()
-                .ok_or(FsError::InvalidName("missing source name"))?;
             let dest = folder.join(name);
-            if let Ok(existing) = dest.symlink_metadata() {
+            let dest_anchor = parents.map(|(_, to)| fd_path(to).join(name));
+            let existing_path = dest_anchor.as_deref().unwrap_or(&dest);
+            if let Ok(existing) = existing_path.symlink_metadata() {
                 let stamp = Stamp::from(&existing);
                 let same = source_stamp.id == stamp.id;
                 let is_move = self.kind == TransferKind::Move;
@@ -131,14 +148,15 @@ impl Job<'_> {
                 } else {
                     None
                 };
-                let source_dir =
-                    PromptFolder::open(source.parent().unwrap_or(Path::new(".")), depth != 0)?;
-                let dest_dir = PromptFolder::open(folder, depth != 0)?;
-                #[cfg(target_os = "linux")]
-                let _selected = pin(source, source_stamp)?;
-                #[cfg(target_os = "linux")]
-                let _existing = pin(&dest, stamp)?;
+                let source_dir = PromptFolder::open(
+                    source.parent().unwrap_or(Path::new(".")),
+                    parents.map(|(from, _)| from),
+                )?;
+                let dest_dir = PromptFolder::open(folder, parents.map(|(_, to)| to))?;
+                let source_pin = pin(selected, source_stamp)?;
+                let dest_pin = pin(existing_path, stamp)?;
                 let prompt = folder.canonicalize()?.join(name);
+                source_dir.verify()?;
                 dest_dir.verify()?;
                 let choice = (self.conflict)(source, &prompt, extra);
                 check_cancel(self.cancel)?;
@@ -148,10 +166,10 @@ impl Job<'_> {
                 source_dir.verify()?;
                 dest_dir.verify()?;
                 source_stamp
-                    .check(source)
+                    .check(selected)
                     .map_err(|_| io::Error::other("source changed while waiting"))?;
                 match choice {
-                    ConflictChoice::KeepBoth => keep_both = true,
+                    ConflictChoice::KeepBoth => keep_both = Some((source_dir, dest_dir)),
                     ConflictChoice::Replace if extra == Some(choice) => {
                         return self.replace(
                             source,
@@ -163,13 +181,19 @@ impl Job<'_> {
                         );
                     }
                     ConflictChoice::Merge if extra == Some(choice) => {
-                        stamp.check(&dest)?;
+                        stamp.check(existing_path)?;
                         return self.merge(
-                            source,
-                            &dest,
+                            PromptFolder {
+                                path: source,
+                                directory: source_pin,
+                                link: None,
+                            },
+                            PromptFolder {
+                                path: &dest,
+                                directory: dest_pin,
+                                link: None,
+                            },
                             depth,
-                            source_stamp,
-                            stamp,
                             source_meta.mode(),
                         );
                     }
@@ -177,31 +201,39 @@ impl Job<'_> {
                 }
             }
         }
+        let approved = keep_both
+            .as_ref()
+            .map(|(from, to)| (&from.directory, &to.directory))
+            .or(parents);
         let outcome = transfer_item(
             self.kind,
             source,
             folder,
+            approved,
             self.cancel,
             &mut self.copied,
             &mut |dest| {
-                if keep_both {
+                if keep_both.is_some() {
                     ConflictChoice::KeepBoth
                 } else {
                     (self.conflict)(source, dest, None)
                 }
             },
         )?;
+        let parent = approved.map(|(_, to)| to);
         match &outcome {
-            ItemOutcome::Completed { dest: Some(dest) } => self.record(source, dest, source_stamp),
+            ItemOutcome::Completed { dest: Some(dest) } => {
+                self.record(source, dest, source_stamp, parent)
+            }
             ItemOutcome::CopiedSourceRetained { dest, .. } => {
-                self.undo.transferred(dest, None, self.cancel)
+                self.undo.transferred(dest, None, parent, self.cancel)
             }
             _ => {}
         }
         Ok(outcome)
     }
 
-    fn record(&mut self, source: &Path, dest: &Path, stamp: Stamp) {
+    fn record(&mut self, source: &Path, dest: &Path, stamp: Stamp, parent: Option<&fs::File>) {
         let moving = self.kind == TransferKind::Move;
         let cross = moving && Stamp::read(dest).is_ok_and(|new| new.id != stamp.id);
         if cross {
@@ -210,6 +242,7 @@ impl Job<'_> {
         self.undo.transferred(
             dest,
             (moving && !cross).then(|| source.to_owned()),
+            parent,
             self.cancel,
         );
     }
@@ -243,10 +276,12 @@ impl Job<'_> {
                 .prefix(".file-explorer-replace-")
                 .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
                 .tempdir_in(&folder)?;
+            let staging = fs::File::open(temp.path())?;
             let result = transfer_item(
                 TransferKind::Copy,
-                &selected,
+                source,
                 Some(temp.path()),
+                Some((&from.directory, &staging)),
                 self.cancel,
                 &mut self.copied,
                 &mut |_| ConflictChoice::Skip,
@@ -292,23 +327,7 @@ impl Job<'_> {
             })
         };
         if let Err(error) = publish() {
-            let mut restore = Undo::default();
-            restore.trashed(original.clone(), old);
-            if let Err(reason) = restore.execute(&CancelFlag::default()) {
-                self.changed.insert(guard.path.to_owned());
-                let prior = if restore.available() {
-                    self.undo.trashed(original.clone(), old);
-                    "Prior version in Trash"
-                } else {
-                    "Prior version restored"
-                };
-                return Err(io::Error::other(format!(
-                    "Cannot publish {}. {error}. {prior}. {reason}",
-                    dest.display()
-                ))
-                .into());
-            }
-            return Err(error);
+            return Err(self.rollback_replacement(&original, guard.path, old, error));
         }
         if self.kind == TransferKind::Move && !direct {
             let retire = || -> Result<(), FsError> {
@@ -339,15 +358,41 @@ impl Job<'_> {
         })
     }
 
+    fn rollback_replacement(
+        &mut self,
+        original: &Path,
+        folder: &Path,
+        old: Stamp,
+        error: FsError,
+    ) -> FsError {
+        let mut restore = Undo::default();
+        restore.trashed(original.to_owned(), old);
+        if let Err(reason) = restore.execute(&CancelFlag::default()) {
+            self.changed.insert(folder.to_owned());
+            let prior = if restore.available() {
+                self.undo.trashed(original.to_owned(), old);
+                "Prior version in Trash"
+            } else {
+                "Prior version restored"
+            };
+            return io::Error::other(format!(
+                "Cannot publish {}. {error}. {prior}. {reason}",
+                original.display()
+            ))
+            .into();
+        }
+
+        error
+    }
+
     fn merge(
         &mut self,
-        source: &Path,
-        dest: &Path,
+        from: PromptFolder<'_>,
+        to: PromptFolder<'_>,
         depth: u16,
-        from: Stamp,
-        to: Stamp,
         mode: u32,
     ) -> Result<ItemOutcome, FsError> {
+        let (source, dest) = (from.path, to.path);
         let src = source.canonicalize()?;
         let dst = dest.canonicalize()?;
         if dst.starts_with(&src) || src.starts_with(&dst) {
@@ -356,18 +401,21 @@ impl Job<'_> {
             ));
         }
         let check_dirs = || -> io::Result<()> {
-            if Stamp::read(source)?.id != from.id || Stamp::read(dest)?.id != to.id {
-                return Err(io::Error::other("a folder changed during the merge"));
-            }
-            Ok(())
+            from.verify()?;
+            to.verify()
         };
         let mut partial = false;
         check_dirs()?;
-        for child in fs::read_dir(source)? {
+        for child in fs::read_dir(fd_path(&from.directory))? {
             check_cancel(self.cancel)?;
             check_dirs()?;
-            let path = child?.path();
-            let outcome = self.run(&path, Some(dest), depth + 1)?;
+            let path = source.join(child?.file_name());
+            let outcome = self.run_at(
+                &path,
+                Some(dest),
+                depth + 1,
+                Some((&from.directory, &to.directory)),
+            )?;
             if matches!(
                 outcome,
                 ItemOutcome::Completed { .. } | ItemOutcome::CopiedSourceRetained { .. }
@@ -391,7 +439,13 @@ impl Job<'_> {
                     reason: "Some entries were skipped or retained".into(),
                 });
             }
-            fs::remove_dir(source)?;
+            let stamp = Stamp::from(&from.directory.metadata()?);
+            guarded::take(source, stamp, |slot| {
+                check_cancel(self.cancel)?;
+                to.verify()?;
+                fs::remove_dir(slot)?;
+                Ok(())
+            })?;
             self.undo.removed_dir(source.into(), mode);
         } else if partial {
             return Ok(ItemOutcome::Skipped);

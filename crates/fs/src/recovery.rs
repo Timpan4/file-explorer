@@ -395,16 +395,27 @@ impl Undo {
         &mut self,
         destination: &Path,
         source: Option<PathBuf>,
+        parent: Option<&fs::File>,
         cancel: &CancelFlag,
     ) {
         if self.incomplete {
             return;
         }
-        let Ok(stamps) = snapshot(destination, MAX_STAMPS.saturating_sub(self.entries), cancel)
-        else {
+        let anchored = parent
+            .zip(destination.file_name())
+            .map(|(dir, name)| fd_path(dir).join(name));
+        let path = anchored.as_deref().unwrap_or(destination);
+        let Ok(stamps) = snapshot(path, MAX_STAMPS.saturating_sub(self.entries), cancel) else {
             self.invalidate();
             return;
         };
+        if !stamps
+            .get(Path::new(""))
+            .is_some_and(|stamp| stamp.check(destination).is_ok())
+        {
+            self.invalidate();
+            return;
+        }
         self.entries += stamps.len();
         self.steps.push(Step::Transfer {
             destination: destination.to_owned(),
