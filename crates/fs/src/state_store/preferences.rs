@@ -38,7 +38,7 @@ struct Stored {
     #[serde(default)]
     shortcuts: BTreeMap<String, String>,
     #[serde(default)]
-    layouts: BTreeMap<String, StoredSession>,
+    layouts: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     folders: Vec<StoredFolder>,
 }
@@ -55,7 +55,10 @@ fn decode(data: Stored) -> io::Result<(Preferences, usize)> {
         ..Preferences::default()
     };
     for (name, layout) in data.layouts {
-        match decode_session(layout) {
+        match serde_json::from_value(layout)
+            .map_err(io::Error::from)
+            .and_then(decode_session)
+        {
             Ok((Some(snapshot), dropped)) => {
                 skipped += dropped;
                 settings.layouts.insert(name, snapshot);
@@ -88,7 +91,12 @@ pub fn save_preferences(locations: &Locations, preferences: &Preferences) -> Res
     let layouts = preferences
         .layouts
         .iter()
-        .map(|(name, layout)| Ok((name.clone(), StoredSession::encode(layout)?)))
+        .map(|(name, layout)| {
+            Ok((
+                name.clone(),
+                serde_json::to_value(StoredSession::encode(layout)?)?,
+            ))
+        })
         .collect::<io::Result<_>>()?;
     let folders = preferences
         .folders
@@ -128,6 +136,7 @@ mod tests {
         let loc = super::super::test_locations(dir.path());
         let mut prefs = Preferences {
             git: false,
+            restore_session: false,
             ..Preferences::default()
         };
         prefs.shortcuts.insert("NewTab".into(), "ctrl-j".into());
@@ -169,5 +178,13 @@ mod tests {
         );
         save_preferences(&loc, &prefs).unwrap();
         assert_eq!(load_preferences(&loc).value, prefs);
+        let file = loc.config_dir.join("settings.json");
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        data["layouts"]["broken"] = serde_json::Value::Null;
+        std::fs::write(&file, serde_json::to_vec(&data).unwrap()).unwrap();
+        let recovered = load_preferences(&loc);
+        assert!(recovered.warning.is_some());
+        assert_eq!(recovered.value, prefs);
     }
 }

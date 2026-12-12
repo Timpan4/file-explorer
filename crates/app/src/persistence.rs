@@ -1,11 +1,11 @@
 //! App startup and the background writers for ADR 0005.
 
 use file_explorer_core::state::{Bookmark, Preferences, SessionSnapshot};
-use file_explorer_fs::FsError;
 use file_explorer_fs::state_store::{
     Locations, load_bookmarks, load_preferences, load_windows, save_bookmarks, save_preferences,
-    save_windows,
+    save_windows_if_enabled,
 };
+use file_explorer_fs::{FsError, WritePermit};
 use futures::FutureExt as _;
 use futures::future::Shared;
 use gpui_kit::{App, AppContext as _, Context, Entity, Global, Task};
@@ -117,7 +117,8 @@ pub(crate) struct Persistence {
     locations: Locations,
     preferences: Writer<Preferences>,
     bookmarks: Writer<Vec<Bookmark>>,
-    session: Writer<Vec<SessionSnapshot>>,
+    session: Writer<(Vec<SessionSnapshot>, WritePermit)>,
+    session_permit: WritePermit,
     pending_session: Option<PendingSession>,
     debounce: Option<Task<()>>,
 }
@@ -132,6 +133,7 @@ impl Persistence {
             preferences: Writer::default(),
             bookmarks: Writer::default(),
             session: Writer::default(),
+            session_permit: WritePermit::default(),
             pending_session: None,
             debounce: None,
         });
@@ -167,6 +169,7 @@ impl Persistence {
     }
 
     pub(crate) fn pause_session(&mut self) {
+        std::mem::take(&mut self.session_permit).revoke();
         self.debounce = None;
         self.pending_session = None;
         self.session.discard_pending();
@@ -216,8 +219,8 @@ impl Persistence {
                 .collect();
             let locations = self.locations.clone();
             if let Some(task) = self.session.enqueue(
-                snapshot,
-                move |session| save_windows(&locations, session),
+                (snapshot, self.session_permit.clone()),
+                move |(session, permit)| save_windows_if_enabled(&locations, session, permit),
                 cx,
             ) {
                 Self::observe_write(task, cx);

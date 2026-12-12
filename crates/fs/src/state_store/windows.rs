@@ -1,6 +1,6 @@
 //! Backwards-compatible multi-window session envelope. Named layouts remain
 //! single-window snapshots and cannot recursively contain other windows.
-use super::atomic::{load, save, save_error};
+use super::atomic::{load, save_error, save_if_enabled};
 use super::session::{StoredSession, decode_session};
 use super::{LoadOutcome, Locations};
 use crate::FsError;
@@ -11,15 +11,16 @@ use std::io;
 #[derive(Deserialize, Serialize)]
 struct StoredWindows {
     #[serde(flatten)]
-    first: StoredSession,
+    first: serde_json::Value,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     windows: Vec<serde_json::Value>,
 }
 
 fn decode(data: StoredWindows) -> io::Result<(Vec<SessionSnapshot>, usize)> {
-    let (primary, mut skipped) = decode_session(data.first)?;
-    let mut windows: Vec<_> = primary.into_iter().collect();
-    for extra in data.windows {
+    let mut skipped = 0;
+    let mut windows = Vec::new();
+    let mut first_error = None;
+    for extra in std::iter::once(data.first).chain(data.windows) {
         match serde_json::from_value(extra)
             .map_err(io::Error::from)
             .and_then(decode_session)
@@ -29,8 +30,16 @@ fn decode(data: StoredWindows) -> io::Result<(Vec<SessionSnapshot>, usize)> {
                 skipped += invalid;
             }
             Ok((None, invalid)) => skipped += invalid.max(1),
-            Err(_) => skipped += 1,
+            Err(error) => {
+                skipped += 1;
+                first_error.get_or_insert(error);
+            }
         }
+    }
+    if windows.is_empty()
+        && let Some(error) = first_error
+    {
+        return Err(error);
     }
     Ok((windows, skipped))
 }
@@ -40,6 +49,14 @@ pub fn load_windows(locations: &Locations) -> LoadOutcome<Vec<SessionSnapshot>> 
 }
 
 pub fn save_windows(locations: &Locations, snapshots: &[SessionSnapshot]) -> Result<(), FsError> {
+    save_windows_if_enabled(locations, snapshots, &crate::WritePermit::default())
+}
+
+pub fn save_windows_if_enabled(
+    locations: &Locations,
+    snapshots: &[SessionSnapshot],
+    permit: &crate::WritePermit,
+) -> Result<(), FsError> {
     let path = locations.state_dir.join("session.json");
     let encode = || -> io::Result<StoredWindows> {
         let (first, rest) = snapshots
@@ -50,12 +67,12 @@ pub fn save_windows(locations: &Locations, snapshots: &[SessionSnapshot]) -> Res
             .map(|s| serde_json::to_value(StoredSession::encode(s)?).map_err(io::Error::from))
             .collect::<io::Result<_>>()?;
         Ok(StoredWindows {
-            first: StoredSession::encode(first)?,
+            first: serde_json::to_value(StoredSession::encode(first)?)?,
             windows,
         })
     };
     encode()
-        .and_then(|data| save(&path, data, decode))
+        .and_then(|data| save_if_enabled(&path, data, decode, permit))
         .map_err(|error| save_error(&path, error))
 }
 
@@ -84,6 +101,35 @@ mod tests {
             column_widths: Default::default(),
             folder_sizes: false,
             pinned_menu_actions: Default::default(),
+        }
+    }
+
+    #[test]
+    fn malformed_mount_and_viewport_are_confined_to_the_affected_tabs() {
+        let root = tempfile::tempdir().unwrap();
+        let loc = test_locations(root.path());
+        let mut primary = window("/safe");
+        primary.panels[0]
+            .tabs
+            .push(window("/drive").panels[0].tabs[0].clone());
+        save_windows(&loc, &[primary, window("/extra")]).unwrap();
+        let path = loc.state_dir.join("session.json");
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        data["panels"][0]["tabs"][0]["first_visible"] = serde_json::json!("invalid");
+        data["panels"][0]["tabs"][1]["mount"] = serde_json::json!({"root":null});
+        fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+        let result = load_windows(&loc);
+        let mut expected = window("/safe");
+        expected.panels[0].tabs[0].first_visible = 0;
+        assert!(result.warning.is_some());
+        assert_eq!(result.value, [expected, window("/extra")]);
+        for invalid in [serde_json::json!(17), serde_json::json!(null)] {
+            data["active_panel"] = invalid;
+            fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+            let recovered = load_windows(&loc);
+            assert!(recovered.warning.is_some());
+            assert_eq!(recovered.value, [window("/extra")]);
         }
     }
 

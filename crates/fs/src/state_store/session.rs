@@ -108,7 +108,7 @@ impl From<ColumnWidths> for StoredColumnWidths {
 
 #[derive(Deserialize, Serialize)]
 struct StoredPanel {
-    tabs: Vec<StoredTab>,
+    tabs: Vec<serde_json::Value>,
     active_tab: usize,
     view_mode: StoredViewMode,
 }
@@ -123,11 +123,27 @@ struct StoredMount {
     uuid: Option<String>,
 }
 
+fn present_mount<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<StoredMount>, D::Error> {
+    StoredMount::deserialize(d).map(Some)
+}
+
+fn viewport<'de, D: serde::Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+    Ok(lenient(d)?.unwrap_or_default())
+}
+
 #[derive(Deserialize, Serialize)]
 struct StoredTab {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present_mount",
+        skip_serializing_if = "Option::is_none"
+    )]
     mount: Option<StoredMount>,
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(
+        default,
+        deserialize_with = "viewport",
+        skip_serializing_if = "is_zero"
+    )]
     first_visible: usize,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     locked: bool,
@@ -154,7 +170,7 @@ impl StoredSession {
                     .tabs
                     .iter()
                     .map(|tab| {
-                        Ok(StoredTab {
+                        Ok(serde_json::to_value(StoredTab {
                             mount: tab
                                 .mount
                                 .as_ref()
@@ -168,7 +184,7 @@ impl StoredSession {
                             first_visible: tab.first_visible,
                             locked: tab.locked,
                             dir: Some(StoredPath::encode(&tab.dir)?),
-                        })
+                        })?)
                     })
                     .collect::<io::Result<_>>()?;
                 let view_mode = match panel.view_mode {
@@ -209,6 +225,7 @@ pub(super) fn decode_session(
     let (panels, active_panel) = retain_selection(stored.panels, stored.active_panel, |panel| {
         let count = panel.tabs.len();
         let (tabs, active_tab) = retain_selection(panel.tabs, panel.active_tab, |tab| {
+            let tab: StoredTab = serde_json::from_value(tab).ok()?;
             let dir = tab.dir.and_then(StoredPath::decode)?;
             let mount = if let Some(mount) = tab.mount {
                 let root = mount.root.decode()?;

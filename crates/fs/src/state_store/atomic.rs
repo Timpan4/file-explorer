@@ -100,6 +100,18 @@ pub(super) fn save<D: DeserializeOwned + Serialize, T>(
     data: D,
     decode: fn(D) -> io::Result<(T, usize)>,
 ) -> io::Result<()> {
+    save_if_enabled(path, data, decode, &crate::WritePermit::default())
+}
+
+pub(super) fn save_if_enabled<D: DeserializeOwned + Serialize, T>(
+    path: &Path,
+    data: D,
+    decode: fn(D) -> io::Result<(T, usize)>,
+    permit: &crate::WritePermit,
+) -> io::Result<()> {
+    if !permit.active() {
+        return Ok(());
+    }
     let json = serde_json::to_vec_pretty(&Versioned {
         schema_version: SCHEMA_VERSION,
         data,
@@ -119,17 +131,21 @@ pub(super) fn save<D: DeserializeOwned + Serialize, T>(
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
         file.write_all(&json)?;
         file.sync_all()?;
-        if read_state(path, decode).is_err() {
-            preserve_corrupt(path)?;
-            parent.sync_all()?;
-        }
-        fs::rename(&temporary, path)
+        let corrupt = read_state(path, decode).is_err();
+        permit.publish(|| {
+            if corrupt {
+                preserve_corrupt(path)?;
+            }
+            fs::rename(&temporary, path)
+        })
     })();
-    if publish.is_err() {
+    if !matches!(publish, Ok(true)) {
         let _ = fs::remove_file(temporary);
     }
-    publish?;
-    parent.sync_all()
+    if publish? {
+        parent.sync_all()?;
+    }
+    Ok(())
 }
 
 fn open_temporary(dir: &Path) -> io::Result<(PathBuf, File)> {
@@ -178,4 +194,42 @@ pub(super) fn save_error(path: &Path, error: io::Error) -> FsError {
         format!("Could not save {}: {error}", path.display()),
     )
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::WritePermit;
+
+    #[test]
+    fn revocation_after_serialization_starts_prevents_publication() {
+        #[derive(Deserialize)]
+        struct Snapshot {
+            #[serde(skip)]
+            permit: WritePermit,
+        }
+        impl Serialize for Snapshot {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                self.permit.revoke();
+                serde_json::json!({"open":true}).serialize(serializer)
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("session.json");
+        fs::write(&path, br#"{"schema_version":1,"open":false}"#).unwrap();
+        let permit = WritePermit::default();
+        let original = fs::read(&path).unwrap();
+        save_if_enabled(
+            &path,
+            Snapshot {
+                permit: permit.clone(),
+            },
+            |_| Ok(((), 0)),
+            &permit,
+        )
+        .unwrap();
+        assert!(!permit.active());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
 }

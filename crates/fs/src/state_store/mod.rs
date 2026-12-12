@@ -6,7 +6,7 @@ mod preferences;
 mod session;
 mod windows;
 pub use preferences::{load_preferences, save_preferences};
-pub use windows::{load_windows, save_windows};
+pub use windows::{load_windows, save_windows, save_windows_if_enabled};
 mod stored_path;
 
 pub use bookmarks::{load_bookmarks, save_bookmarks};
