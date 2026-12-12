@@ -9,6 +9,7 @@ impl Workspace {
     pub(super) fn edit_mode(
         &mut self,
         executable: bool,
+        displayed: Option<&crate::inspector::EditDisplayedMode>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -20,8 +21,12 @@ impl Workspace {
         let Some(path) = state.active_target_path() else {
             return;
         };
+        if displayed.is_some_and(|entry| entry.path != path) {
+            return;
+        }
         let source = path.clone();
-        let read = cx.background_spawn(async move { Permissions::read(source) });
+        let expected = displayed.map(|entry| entry.identity);
+        let read = cx.background_spawn(async move { Permissions::read_expected(source, expected) });
         cx.spawn_in(window, async move |this, cx| {
             let result = read.await;
             this.update_in(cx, |this, window, cx| {

@@ -1,5 +1,16 @@
 use super::*;
-use crate::actions::{ChangePermissions, Checksum, ToggleExecutable};
+use crate::actions::Checksum;
+use file_explorer_fs::properties::Identity;
+use gpui_kit as gpui;
+
+/// An inspector button acts on what the user saw, including its identity.
+#[derive(Clone, Debug, PartialEq, gpui::Action)]
+#[action(namespace = file_list, no_register, no_json)]
+pub(crate) struct EditDisplayedMode {
+    pub path: PathBuf,
+    pub identity: Identity,
+    pub executable: bool,
+}
 use file_explorer_fs::properties::sha256;
 use gpui_kit::ClipboardItem;
 
@@ -55,7 +66,22 @@ impl Inspector {
         cx.notify();
     }
 
-    pub(super) fn property_actions(&self, details: &Details, cx: &Context<Self>) -> Div {
+    pub(super) fn property_actions(
+        &self,
+        path: &Path,
+        identity: Identity,
+        details: &Details,
+        cx: &Context<Self>,
+    ) -> Div {
+        let edit = EditDisplayedMode {
+            path: path.to_owned(),
+            identity,
+            executable: false,
+        };
+        let toggle = EditDisplayedMode {
+            executable: true,
+            ..edit.clone()
+        };
         let hash_label = if self.checksum.task.is_some() {
             "Hashing…"
         } else if self.checksum().is_some() {
@@ -72,24 +98,26 @@ impl Inspector {
                     .xsmall()
                     .ghost()
                     .label("Permissions")
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(ChangePermissions.boxed_clone(), cx)
-                    }),
+                    .on_click(move |_, window, cx| window.dispatch_action(edit.boxed_clone(), cx)),
             )
             .when(details.kind == InspectKind::File, |row| {
                 row.child(
-                    Button::new("toggle-owner-execute")
-                        .xsmall()
-                        .ghost()
-                        .label(if details.mode.is_some_and(|m| m & 0o100 != 0) {
-                            "Remove +x"
-                        } else {
-                            "Add +x"
-                        })
-                        .tooltip("Toggle execute permission for the owner")
-                        .on_click(|_, window, cx| {
-                            window.dispatch_action(ToggleExecutable.boxed_clone(), cx)
-                        }),
+                    div()
+                        .debug_selector(|| "toggle-owner-execute".into())
+                        .child(
+                            Button::new("toggle-owner-execute")
+                                .xsmall()
+                                .ghost()
+                                .label(if details.mode.is_some_and(|m| m & 0o100 != 0) {
+                                    "Remove +x"
+                                } else {
+                                    "Add +x"
+                                })
+                                .tooltip("Toggle execute permission for the owner")
+                                .on_click(move |_, window, cx| {
+                                    window.dispatch_action(toggle.boxed_clone(), cx)
+                                }),
+                        ),
                 )
                 .child(
                     Button::new("checksum")

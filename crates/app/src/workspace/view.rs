@@ -83,11 +83,16 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_inspector))
             .on_action(cx.listener(Self::show_inspector))
             .on_action(cx.listener(|this, _: &ChangePermissions, window, cx| {
-                this.edit_mode(false, window, cx)
+                this.edit_mode(false, None, window, cx)
             }))
             .on_action(cx.listener(|this, _: &ToggleExecutable, window, cx| {
-                this.edit_mode(true, window, cx)
+                this.edit_mode(true, None, window, cx)
             }))
+            .on_action(cx.listener(
+                |this, entry: &crate::inspector::EditDisplayedMode, window, cx| {
+                    this.edit_mode(entry.executable, Some(entry), window, cx)
+                },
+            ))
             .on_action(cx.listener(|this, _: &Checksum, window, cx| {
                 this.show_inspector(&ShowInspector, window, cx);
                 if let Some(view) = &this.inspector {

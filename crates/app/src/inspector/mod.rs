@@ -4,6 +4,7 @@
 
 pub(crate) mod image;
 mod properties;
+pub(crate) use properties::EditDisplayedMode;
 mod text_preview;
 
 use crate::actions::ToggleInspector;
@@ -57,6 +58,7 @@ struct Request {
     pane: EntityId,
     path: PathBuf,
     revision: u64,
+    media: bool,
 }
 
 /// What the dock currently shows, for tests and tooling.
@@ -295,6 +297,7 @@ impl Inspector {
                     pane: pane.entity_id(),
                     path,
                     revision: state.revision(),
+                    media: crate::preferences::current(cx).is_none_or(|p| p.media),
                 }),
                 None => Target::Empty,
             }
@@ -308,13 +311,20 @@ impl Inspector {
                 .map(|entry| Snapshot::from_archive_entry(request.path.clone(), entry)),
             _ => None,
         };
+        let same_target = matches!((&self.target, &target), (Target::One(old),Target::One(new))
+            if old.pane == new.pane && old.path == new.path);
+        let pending_hash = same_target && self.checksum.requested && archive_snapshot.is_none();
+        let same_media = matches!((&self.target, &target), (Target::One(old),Target::One(new)) if old.media == new.media);
         self.cancel_load();
         self.checksum = properties::ChecksumState::default();
+        self.checksum.requested = pending_hash;
         // A reload of the same path keeps its snapshot visible until the new one lands.
-        let keep = matches!(
-            (&target, &self.snapshot),
-            (Target::One(request), Some(snapshot)) if request.path == snapshot.path
-        );
+        let keep = same_target
+            && same_media
+            && matches!(
+                (&target, &self.snapshot),
+                (Target::One(request), Some(snapshot)) if request.path == snapshot.path
+            );
         if !keep {
             self.image_zoom = image::Zoom::Fit;
             self.replace_snapshot(None, cx);
@@ -339,7 +349,7 @@ impl Inspector {
         self.cancel = cancel.clone();
         self.loading = true;
         let path = request.path.clone();
-        let media = crate::preferences::current(cx).is_none_or(|p| p.media);
+        let media = request.media;
         let work = cx.background_spawn(async move {
             inspect_with_media(&path, &LIMITS, &cancel, media).map(Snapshot::from_inspection)
         });
@@ -368,7 +378,7 @@ impl Inspector {
         self.loading = false;
         self._load = None;
         self.replace_snapshot(Some(snapshot), cx);
-        if self.checksum.requested {
+        if std::mem::take(&mut self.checksum.requested) {
             self.request_hash(cx);
         }
         cx.notify();
@@ -559,10 +569,11 @@ impl Inspector {
                                 .text_color(theme.foreground),
                         )
                 }))
-                .when(
-                    details.identity.is_some()
-                        && matches!(details.kind, InspectKind::Directory | InspectKind::File),
-                    |div| div.child(self.property_actions(details, cx)),
+                .when_some(
+                    details.identity.filter(|_| {
+                        matches!(details.kind, InspectKind::Directory | InspectKind::File)
+                    }),
+                    |div, identity| div.child(self.property_actions(path, identity, details, cx)),
                 ),
         )
     }
@@ -741,6 +752,44 @@ mod tests {
         assert_eq!(rwx(0o4755), "rwsr-xr-x");
         assert_eq!(rwx(0o2644), "rw-r-Sr--");
         assert_eq!(rwx(0o1777), "rwxrwxrwt");
+    }
+
+    #[gpui_kit::test]
+    fn pending_hash_survives_a_restart_of_the_same_entry_once(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.set_global(crate::pane::LiveRefresh(false));
+        });
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), b"abc").unwrap();
+        std::fs::write(dir.path().join("b"), b"other").unwrap();
+        let pane = cx.new(|cx| Pane::new(dir.path().into(), cx));
+        cx.run_until_parked();
+        let inspector = cx.new(|cx| Inspector::new(&pane, cx));
+        pane.update(cx, |p, cx| p.move_cursor_to(0, false, cx));
+        inspector.update(cx, |view, cx| {
+            assert!(view.loading);
+            view.request_hash(cx);
+            assert!(view.checksum.requested);
+        });
+        pane.update(cx, |pane, cx| pane.toggle_lock(cx));
+        inspector.read_with(cx, |view, _| assert!(view.checksum.requested));
+        cx.run_until_parked();
+        inspector.read_with(cx, |view, _| {
+            assert!(!view.checksum.requested);
+            assert_eq!(
+                view.checksum(),
+                Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+            );
+        });
+        pane.update(cx, |pane, cx| pane.toggle_lock(cx));
+        inspector.update(cx, |view, cx| view.request_hash(cx));
+        pane.update(cx, |p, cx| p.move_cursor_to(1, false, cx));
+        cx.run_until_parked();
+        inspector.read_with(cx, |view, _| {
+            assert!(!view.checksum.requested);
+            assert!(view.checksum().is_none());
+        });
     }
 
     #[gpui_kit::test]

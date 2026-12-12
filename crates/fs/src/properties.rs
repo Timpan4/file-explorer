@@ -81,7 +81,14 @@ pub struct Permissions {
 
 impl Permissions {
     pub fn read(path: PathBuf) -> io::Result<Self> {
+        Self::read_expected(path, None)
+    }
+
+    pub fn read_expected(path: PathBuf, expected: Option<Identity>) -> io::Result<Self> {
         let meta = fs::symlink_metadata(&path)?;
+        if let Some(expected) = expected {
+            expected.verify(&meta)?;
+        }
         if !meta.is_file() && !meta.is_dir() {
             return Err(io::Error::other("select an ordinary file or folder"));
         }

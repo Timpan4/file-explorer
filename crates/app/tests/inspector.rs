@@ -463,6 +463,32 @@ fn follows_the_active_panel_and_tab(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn inspector_execute_toggle_does_not_change_a_replacement(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = sample_folder();
+    let file = dir.path().join("notes.txt");
+    let (ws, cx) = open(cx, dir.path());
+    cx.simulate_resize(size(px(1150.), px(880.)));
+    cx.simulate_keystrokes("down down ctrl-i");
+    cx.run_until_parked();
+    assert_eq!(shown_path(&ws, cx), Some(file.clone()));
+    let toggle = cx.debug_bounds("toggle-owner-execute").unwrap();
+    fs::rename(&file, dir.path().join("moved")).unwrap();
+    fs::write(&file, b"new").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    cx.simulate_click(toggle.center(), Modifiers::none());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert!(ws.read(cx).overlay_open());
+        assert!(!ws.read(cx).file_operations().read(cx).is_busy());
+    });
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[gpui_kit::test]
 async fn checksum_follows_one_entry_and_drops_on_navigation(cx: &mut TestAppContext) {
     let dir = sample_folder();
     fs::write(dir.path().join("notes.txt"), "abc").unwrap();
@@ -497,8 +523,31 @@ async fn checksum_follows_one_entry_and_drops_on_navigation(cx: &mut TestAppCont
                 .is_none()
         );
     });
+    cx.simulate_keystrokes("f5");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-alt-h");
+    cx.run_until_parked();
+    assert_eq!(
+        shown_path(&workspace, cx),
+        Some(dir.path().join("notes.txt"))
+    );
+    cx.update(|_, cx| {
+        assert!(
+            workspace
+                .read(cx)
+                .inspector()
+                .unwrap()
+                .read(cx)
+                .checksum()
+                .is_some()
+        )
+    });
     cx.simulate_keystrokes("down");
     cx.run_until_parked();
+    assert_eq!(
+        shown_path(&workspace, cx),
+        Some(dir.path().join("other.txt"))
+    );
     cx.update(|_, cx| {
         let inspector = workspace.read(cx).inspector().unwrap().read(cx);
         assert_eq!(inspector.checksum(), None);

@@ -89,7 +89,7 @@ fn committed_batch_refresh_survives_the_origin_window(cx: &mut TestAppContext) {
         )
     };
     let (first, mut origin) = make(cx);
-    let (second, mut survivor) = make(cx);
+    let (second, survivor) = make(cx);
     origin.run_until_parked();
     let plan = Plan::from_preview(&[Row {
         old: "before".into(),
