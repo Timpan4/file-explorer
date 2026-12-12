@@ -31,7 +31,7 @@ mkdir "$out" || { echo "Use a new --pkgrel or clean output directory. Keeping $o
 {
     git ls-files --cached --others --exclude-standard -z -- \
         crates/app crates/core crates/fs crates/drag-icon vendor/gpui-pre-linux \
-        | grep -zE '(^crates/(app|core|fs|drag-icon)/(Cargo.toml|(src|examples|tests)/.+\.rs)$|^vendor/gpui-pre-linux/(Cargo.toml|LICENSE-APACHE|PATCH.md|src/.+\.rs)$)'
+        ':(exclude,glob)**/target/**' ':(exclude,glob)**/.git/**'
     printf '%s\0' Cargo.toml Cargo.lock README.md docs/{cosmic,release,performance,backlog}.md \
         packaging/arch/LICENSE-MIT scripts/install-cosmic.sh scripts/bench-wayland.sh \
         packaging/linux/{file-explorer.desktop,dev.file-explorer.desktop,dev.file-explorer.Service.desktop,dev.file-explorer.svg,cosmic-portals.conf.example,fileexplorer.portal,org.freedesktop.impl.portal.desktop.fileexplorer.service.in}

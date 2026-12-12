@@ -28,6 +28,20 @@ if [[ ${1:-} == --inside ]]; then
     test "$(command -v file-explorer)" = "$CARGO_HOME/bin/file-explorer"
     if bash "$installer" --package 2>"$HOME/refusal";then exit 1;fi
     grep -Fq 'Existing user file' "$HOME/refusal"
+    # A launcher cannot authorize removing an executable the user replaced.
+    cp /usr/bin/true "$CARGO_HOME/bin/file-explorer"
+    if bash "$installer" --package --migrate 2>"$HOME/refusal"; then exit 1; fi
+    grep -Fq 'Unrecognized user binary' "$HOME/refusal"
+    cmp /usr/bin/true "$CARGO_HOME/bin/file-explorer"
+    cp /usr/bin/file-explorer "$CARGO_HOME/bin/file-explorer"
+    mkdir "$HOME/fail"
+    printf '#!/bin/sh\nexit 20\n' > "$HOME/fail/update-desktop-database"
+    chmod +x "$HOME/fail/update-desktop-database"
+    if PATH="$HOME/fail:$PATH" bash "$installer" --package --migrate > "$HOME/failed" 2>&1; then exit 1; fi
+    grep -Fq "Restoring desktop files" "$HOME/failed"
+    cmp /usr/bin/file-explorer "$CARGO_HOME/bin/file-explorer"
+    test -e "$XDG_DATA_HOME/applications/dev.file-explorer.desktop"
+    bash "$installer" --restore "$(sed -n 's/^Backup: //p' "$HOME/failed")"
     bash "$installer" --package --migrate > "$HOME/migration"
     backup=$(sed -n 's/^Backup: //p' "$HOME/migration")
     [[ -d $backup && -s $backup/after ]]

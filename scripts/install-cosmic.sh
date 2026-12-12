@@ -53,11 +53,37 @@ local_files=(
     "$data/xdg-desktop-portal/portals/fileexplorer.portal"
     "$data/dbus-1/services/$service"
 )
-allowed=("${local_files[@]}" "$autostart" "$portal" "$config/mimeapps.list")
+allowed=("${local_files[@]}" "$autostart" "$portal" "$config/mimeapps.list" "$config/cosmic-mimeapps.list")
 installs=$state/file-explorer/installations
+if [[ $mode != --stage ]]; then
+    mkdir -p -- "$installs"
+    exec 9< "$installs"
+    flock -n 9 || { echo "Another Explorer install or restore is running" >&2; exit 1; }
+fi
 pending=''
 scratch=$(mktemp -d)
-trap 'rm -rf -- "$scratch"; if [[ -n $pending ]];then rm -f -- "$pending";fi' EXIT
+rollback=false
+cleanup(){
+    local status=$?
+    trap - EXIT
+    if "$rollback"; then
+        echo "Install failed. Restoring desktop files." >&2
+        # Run in a fresh errexit context. Even if the database helper is
+        # broken, all files are restored before the cache refresh is retried.
+        set +e
+        (set -e; prepare_restore; restore_files)
+        if (( $? != 0 )); then
+            echo "Rollback or database refresh failed. Retry --restore $backup." >&2
+        fi
+    fi
+    if [[ -n $pending ]]; then rm -f -- "$pending"; fi
+    rm -rf -- "$scratch"
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 update_entries(){
     if [[ -d $apps ]] && command -v update-desktop-database >/dev/null;then
@@ -93,8 +119,9 @@ restore_files(){
     done
     update_entries
 }
-if [[ $mode == --restore ]];then
-    backup=$(realpath -e -- "$2")
+prepare_restore(){
+    local file digest found candidate original current
+
     [[ $(dirname "$backup") == "$(realpath -e -- "$installs")" && -O $backup && -s $backup/after ]] || {
         echo 'Expected a completed backup from this installer and user' >&2; exit 1;
     }
@@ -104,18 +131,51 @@ if [[ $mode == --restore ]];then
         for candidate in "${allowed[@]}"; do
             if [[ $file == "$candidate" ]];then found=true;break;fi
         done
-        if ! "$found" || [[ $(fingerprint "$file") != "$digest" ]];then
-            echo "Changed since install, refusing to overwrite $file" >&2; exit 1
+        "$found" || { echo "Unknown desktop path: $file" >&2; exit 1; }
+        if [[ -f $backup$file && ! -L $backup$file ]];then
+            original=$(fingerprint "$backup$file")
+        elif grep -Fxq -- "$file" "$backup/created"; then
+            original=absent
+        else
+            echo "Missing original $file" >&2; exit 1
         fi
-        if [[ ! -f $backup$file || -L $backup$file ]];then
-            grep -Fxq -- "$file" "$backup/created" || { echo "Missing original $file" >&2; exit 1; }
+        if [[ -f $backup/before ]] && ! grep -Fxq -- "$original"$'\t'"$file" "$backup/before"; then
+            echo "Changed backup for $file" >&2; exit 1
+        fi
+        current=$(fingerprint "$file")
+        if [[ $current == "$original" ]]; then continue; fi
+        if [[ $current != "$digest" ]];then
+            echo "Changed since install, refusing to overwrite $file" >&2; exit 1
         fi
         changed+=("$file")
     done < "$backup/after"
+}
+if [[ $mode == --restore ]];then
+    backup=$(realpath -e -- "$2")
+    prepare_restore
     restore_files
     echo 'Restored desktop integration. Session data, settings and bookmarks were left in place.'
     exit 0
 fi
+recognized_executable(){
+    local hash record legacy="$apps/file-explorer.desktop"
+    [[ -x $local_exe && -f $local_exe && ! -L $local_exe ]] || return 1
+    cmp -s -- "$exe" "$local_exe" && return 0
+    hash=$(fingerprint "$local_exe") || return 1
+    for record in "$installs"/before.*/after; do
+        if [[ -f $record ]] && grep -Fxq -- "$hash"$'\t'"$local_exe" "$record"; then return 0; fi
+    done
+    # The original README installed through Cargo without a digest record.
+    # Check its manifest, legacy desktop entry and application identifiers
+    # without running an unknown executable.
+    local cargo="$bin/../.crates.toml"
+    [[ -f $cargo && -f $legacy ]] &&
+        grep -Eq '^"file-explorer [^"]+"[[:space:]]*=[[:space:]]*\["file-explorer"\]' "$cargo" &&
+        grep -Fxq 'Exec=file-explorer %F' "$legacy" &&
+        grep -Fxq 'StartupWMClass=dev.file-explorer' "$legacy" &&
+        LC_ALL=C grep -aFq 'dev.file-explorer' "$local_exe" &&
+        LC_ALL=C grep -aFq 'File Explorer' "$local_exe"
+}
 retire=()
 if [[ $mode == --package ]];then
     exe=/usr/bin/file-explorer
@@ -132,7 +192,7 @@ if [[ $mode == --package ]];then
             retire+=("$file")
         fi
     done
-    if [[ -e $local_exe ]] && ! grep -Fxq "Exec=$local_exe -- %F" "$apps/dev.file-explorer.desktop"; then
+    if [[ -e $local_exe ]] && ! recognized_executable; then
         echo "Unrecognized user binary $local_exe. Leaving it in place." >&2
         exit 1
     fi
@@ -176,8 +236,17 @@ fi
 
 # A per-user portals.conf replaces the system file. Preserve every unrelated choice.
 base="$template/cosmic-portals.conf.example"
-for candidate in "$portal" "$config/xdg-desktop-portal/portals.conf" /etc/xdg/xdg-desktop-portal/cosmic-portals.conf /usr/share/xdg-desktop-portal/cosmic-portals.conf; do
-    if [[ -f $candidate ]];then base=$candidate;break;fi
+IFS=: read -r -a config_dirs <<< "${XDG_CONFIG_DIRS:-/etc/xdg}"
+IFS=: read -r -a data_dirs <<< "${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+IFS=: read -r -a desktops <<< "${XDG_CURRENT_DESKTOP:-COSMIC}"
+for dir in "$config" "${config_dirs[@]}" /etc "$data" "${data_dirs[@]}" /usr/share; do
+    [[ $dir == /* ]] || continue
+    for desktop in "${desktops[@]}" ""; do
+        [[ $desktop != */* ]] || continue
+        name=${desktop,,}
+        candidate="$dir/xdg-desktop-portal/${name:+$name-}portals.conf"
+        if [[ -f $candidate ]];then base=$candidate;break 2;fi
+    done
 done
 awk '
   /^[[:space:]]*\[preferred\][[:space:]]*$/ {
@@ -193,10 +262,34 @@ awk '
 add_file "$scratch/portals.conf" "$portal" 600
 
 if [[ $mode != --stage ]];then
-    mkdir -p "$state/file-explorer/installations"
+    # Change only the directory default. A desktop-specific file in the
+    # same config directory can take precedence over the generic one.
+    for name in mimeapps.list cosmic-mimeapps.list; do
+        file=$config/$name
+        if [[ $name == cosmic-* && ! -e $file && ! -L $file ]]; then continue; fi
+        input=/dev/null
+        if [[ -e $file || -L $file ]]; then
+            [[ -f $file && ! -L $file ]] || { echo "Not a regular file: $file" >&2; exit 1; }
+            input=$file
+        fi
+        awk '
+            /^[[:space:]]*\[/ { defaults = 0 }
+            /^[[:space:]]*\[Default Applications\][[:space:]]*$/ {
+                defaults = 1
+                found = 1
+                print
+                print "inode/directory=dev.file-explorer.desktop"
+                next
+            }
+            defaults && /^[[:space:]]*inode\/directory[[:space:]]*=/ { next }
+            { print }
+            END { if (!found) print "[Default Applications]\ninode/directory=dev.file-explorer.desktop" }
+        ' "$input" > "$scratch/$name"
+        add_file "$scratch/$name" "$file" 600
+    done
     backup=$(mktemp -d "$state/file-explorer/installations/before.XXXXXXXX")
     echo "Backup: $backup"
-    changed=("${destinations[@]}" "${retire[@]}" "$config/mimeapps.list")
+    changed=("${destinations[@]}" "${retire[@]}")
     : > "$backup/created"
     for file in "${changed[@]}"; do
         if [[ -L $file || -e $file && ! -f $file ]];then
@@ -209,6 +302,8 @@ if [[ $mode != --stage ]];then
         else
             printf '%s\n' "$file" >> "$backup/created"
         fi
+        digest=$(fingerprint "$backup$file")
+        printf '%s\t%s\n' "$digest" "$file" >> "$backup/before"
     done
     # Older builds need to be able to read their pre-upgrade session again.
     # Keep a copy without changing any Explorer state during installation.
@@ -219,7 +314,15 @@ if [[ $mode != --stage ]];then
         fi
     done
     xdg-mime query default inode/directory > "$backup/previous-handler" || true
-    trap 'trap - ERR; echo "Install failed. Restoring desktop files." >&2; restore_files; exit 1' ERR
+    for i in "${!sources[@]}"; do
+        digest=$(fingerprint "${sources[i]}")
+        printf '%s\t%s\n' "$digest" "${destinations[i]}" >> "$backup/after.tmp"
+    done
+    for file in "${retire[@]}"; do
+        printf 'absent\t%s\n' "$file" >> "$backup/after.tmp"
+    done
+    mv -T "$backup/after.tmp" "$backup/after"
+    rollback=true
     for file in "${retire[@]}"; do
         cmp -- "$file" "$backup$file"
         rm -- "$file"
@@ -239,13 +342,13 @@ if [[ $mode == --stage ]];then
     printf '[Default Applications]\ninode/directory=dev.file-explorer.desktop\n' > "$config/mimeapps.list"
     printf 'Staged in %s\n' "$home"
 else
-    xdg-mime default dev.file-explorer.desktop inode/directory
-    test "$(xdg-mime query default inode/directory)" = dev.file-explorer.desktop
-    for file in "${changed[@]}"; do
-        digest=$(fingerprint "$file")
-        printf '%s\t%s\n' "$digest" "$file" >> "$backup/after.tmp"
-    done
-    mv -T "$backup/after.tmp" "$backup/after"
-    trap - ERR
+    test "$(XDG_CURRENT_DESKTOP=COSMIC xdg-mime query default inode/directory)" = dev.file-explorer.desktop
+    LC_ALL=C XDG_CURRENT_DESKTOP=COSMIC gio mime inode/directory |
+        awk 'NR==1 && $NF=="dev.file-explorer.desktop" { ok=1 } END { exit !ok }'
+    while IFS=$'\t' read -r digest file; do
+        current=$(fingerprint "$file")
+        [[ $current == "$digest" ]] || { echo "Could not verify $file" >&2; exit 1; }
+    done < "$backup/after"
+    rollback=false
     echo 'Installed for the next desktop login. No running applications or services were stopped.'
 fi

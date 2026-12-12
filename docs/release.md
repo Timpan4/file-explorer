@@ -45,4 +45,4 @@ To return to an earlier package, pass its archive to `sudo pacman -U`. To undo t
 bash /usr/share/file-explorer/install-cosmic.sh --restore /absolute/path/to/before.XXXXXXXX
 ```
 
-Restoring checks the current files against their post-install hashes first. A mismatch stops the restore before any replacement. Review later edits and merge them manually if needed. Session, bookmark and preference backups are kept separately from that restore. Remove the system package with `sudo pacman -R file-explorer` when no user depends on it. Keep COSMIC Files for the desktop applet.
+Install and restore share one per-user lock. The installer records original and planned hashes before the first change. If a restore is interrupted, rerun it with the same backup. It skips files that already match the original and refuses later edits before any replacement. Review later edits and merge them manually if needed. Session, bookmark and preference backups are kept separately from that restore. Remove the system package with `sudo pacman -R file-explorer` when no user depends on it. Keep COSMIC Files for the desktop applet.

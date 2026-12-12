@@ -20,12 +20,17 @@ printf 'original session\n' > "$XDG_STATE_HOME/file-explorer/session.json"
 printf '[preferred]\ndefault=cosmic;gtk;\norg.freedesktop.impl.portal.FileChooser=cosmic;\norg.freedesktop.impl.portal.Secret=custom;\n' > "$portal"
 printf '[Desktop Entry]\nType=Application\nName=Old\nExec=%s %%F\nMimeType=inode/directory;\n' "$executable" > "$previous"
 printf '[Default Applications]\ninode/directory=file-explorer.desktop\ntext/plain=untouched.desktop\n' > "$XDG_CONFIG_HOME/mimeapps.list"
+specific=$XDG_CONFIG_HOME/cosmic-mimeapps.list
+printf '[Default Applications]\ninode/directory=file-explorer.desktop\ntext/plain=cosmic.desktop\n' > "$specific"
 test "$(xdg-mime query default inode/directory)" = file-explorer.desktop
 bash scripts/install-cosmic.sh --install
 backups=("$XDG_STATE_HOME"/file-explorer/installations/before.*)
 test "${#backups[@]}" = 1
 backup=${backups[0]}
 cmp /usr/bin/true "$backup$executable"
+grep -Fxq 'inode/directory=dev.file-explorer.desktop' "$specific"
+grep -Fxq 'text/plain=cosmic.desktop' "$specific"
+grep -Fxq 'inode/directory=file-explorer.desktop' "$backup$specific"
 cmp "$EXPLORER_BIN" "$executable"
 cmp "$XDG_STATE_HOME/file-explorer/session.json" "$backup$XDG_STATE_HOME/file-explorer/session.json"
 grep -qx 'Name=Old' "$backup$previous"
@@ -55,10 +60,53 @@ grep -Fq 'Changed since install' "$fixture/refused"
 cmp "$EXPLORER_BIN" "$executable"
 cp "$fixture/configured" "$portal"
 printf 'current session\n' > "$XDG_STATE_HOME/file-explorer/session.json"
+# Another installer must be refused even before restore validation.
+if flock -x "$(dirname "$backup")" bash scripts/install-cosmic.sh --restore "$backup" 2>"$fixture/locked"; then exit 1;fi
+grep -Fq 'Another Explorer install' "$fixture/locked"
+mkdir "$fixture/fail"
+cat > "$fixture/fail/mv" <<'STUB'
+#!/usr/bin/env bash
+if [[ ${!#} == "$XDG_DATA_HOME/applications/file-explorer.desktop" ]]; then exit 18; fi
+exec /usr/bin/mv "$@"
+STUB
+chmod +x "$fixture/fail/mv"
+if PATH="$fixture/fail:$PATH" bash scripts/install-cosmic.sh --restore "$backup"; then exit 1;fi
+cmp /usr/bin/true "$executable"
+grep -Fxq 'inode/directory=dev.file-explorer.desktop' "$specific"
+rm "$fixture/fail/mv"
 bash scripts/install-cosmic.sh --restore "$backup"
 cmp /usr/bin/true "$executable"
+cmp "$specific" "$backup$specific"
 grep -Fxq 'current session' "$XDG_STATE_HOME/file-explorer/session.json"
 grep -Fxq 'org.freedesktop.impl.portal.FileChooser=cosmic;' "$portal"
 test ! -e "$XDG_CONFIG_HOME/autostart/dev.file-explorer.Service.desktop"
 test "$(xdg-mime query default inode/directory)" = file-explorer.desktop
 echo 'Rollback restored the original files and preserved later user changes'
+
+# Enforce rollback after a helper fails inside a shell function.
+printf '#!/bin/sh\nexit 19\n' > "$fixture/fail/update-desktop-database"
+chmod +x "$fixture/fail/update-desktop-database"
+if PATH="$fixture/fail:$PATH" bash scripts/install-cosmic.sh --install > "$fixture/attempt" 2>"$fixture/error"; then exit 1; fi
+grep -q 'Install failed. Restoring' "$fixture/error"
+failed=$(sed -n 's/^Backup: //p' "$fixture/attempt")
+test -s "$failed/after"
+cmp /usr/bin/true "$executable"
+cmp "$specific" "$backup$specific"
+cmp "$portal" "$backup$portal"
+test ! -e "$XDG_DATA_HOME/applications/dev.file-explorer.desktop"
+bash scripts/install-cosmic.sh --restore "$failed"
+echo 'Exclusive lock, resumable restore and rollback after database failure passed'
+
+# Prefer a generic file in an earlier directory over a desktop-specific one later.
+export XDG_CONFIG_DIRS="$fixture/system1:$fixture/system2"
+export XDG_DATA_DIRS="$fixture/data1:/usr/share"
+for dir in system1 system2 data1; do mkdir -p "$fixture/$dir/xdg-desktop-portal"; done
+for pair in system1/portals.conf system2/cosmic-portals.conf data1/cosmic-portals.conf; do
+    printf '[preferred]\ndefault=%s;\n' "${pair%/*}" > "$fixture/${pair%/*}/xdg-desktop-portal/${pair#*/}"
+done
+for expected in system1 system2 data1; do
+    bash scripts/install-cosmic.sh --stage "$fixture/stage-$expected"
+    grep -Fxq "default=$expected;" "$fixture/stage-$expected/.config/xdg-desktop-portal/cosmic-portals.conf"
+    rm -f -- "$fixture/$expected/xdg-desktop-portal/"*portals.conf
+done
+echo 'Desktop portal preference search in custom XDG directories passed'
