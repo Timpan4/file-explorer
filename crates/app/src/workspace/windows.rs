@@ -448,7 +448,7 @@ fn open_window(
         window_background: WindowBackgroundAppearance::Blurred,
         ..crate::window_options()
     };
-    cx.open_window(options, move |window, cx| {
+    let opening = cx.open_window(options, move |window, cx| {
         // Wayland reads the title from here, not from `TitlebarOptions`.
         window.set_window_title(APP_TITLE);
         // Wayland reports appearance per window, so sync from the window and
@@ -460,17 +460,35 @@ fn open_window(
         let workspace = cx.new(|cx| Workspace::with_startup(startup, window, cx));
         workspace.update(cx, |workspace, cx| {
             workspace.show_targets(initial, window, cx);
-            if let Some(drag) = detached {
-                let target = workspace.active_panel().clone();
-                target.update(cx, |target, cx| {
-                    target.receive_tab(&drag, None, true, window, cx)
-                });
-            }
         });
         // The component layer fills the root with the theme's opaque background,
         // which would cover the backdrop the sheet and the content well let
         // through. `gpui_kit::open_window` offers no way to clear that fill.
         cx.new(|cx| Root::new(workspace, window, cx).bg(transparent_black()))
+    });
+    let Some(drag) = detached else {
+        return opening;
+    };
+    cx.spawn(async move |cx| {
+        let handle = opening.await?;
+        let moved = handle.update(cx, |root, window, cx| {
+            let moved = root
+                .view()
+                .clone()
+                .downcast::<Workspace>()
+                .is_ok_and(|workspace| {
+                    let target = workspace.read(cx).active_panel().clone();
+                    target.update(cx, |target, cx| {
+                        target.receive_tab(&drag, None, true, window, cx)
+                    })
+                });
+            if !moved {
+                window.remove_window();
+            }
+            moved
+        })?;
+        anyhow::ensure!(moved, "The source tab is no longer available to move");
+        Ok(handle)
     })
 }
 
@@ -554,6 +572,46 @@ mod tests {
         });
         cx.run_until_parked();
         cx.update(|_, cx| assert_eq!(cx.global::<Windows>().members.len(), 1));
+    }
+
+    #[gpui_kit::test]
+    async fn a_closed_source_does_not_leave_a_placeholder_window(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.set_global(crate::pane::LiveRefresh(false));
+        });
+        let mut ws = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Workspace::new(dir.path().to_owned(), window, cx));
+            ws = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let ws = ws.unwrap();
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-t");
+        let ticket =
+            cx.update(|window, cx| TabDrag::active(ws.read(cx).active_panel(), window, cx));
+        cx.simulate_keystrokes("ctrl-w");
+        cx.run_until_parked();
+        let opening = cx.update(|_, cx| {
+            assert!(ticket.source(cx).is_none());
+            open_window(
+                StartupState::at(dir.path().into()),
+                Targets::default(),
+                Some(ticket),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert!(opening.await.is_err());
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let group = cx.global::<Windows>();
+            assert_eq!(group.members.len(), 1);
+            assert_eq!(group.members[0].view.entity_id(), ws.entity_id());
+        });
     }
 
     #[gpui_kit::test]

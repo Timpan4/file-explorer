@@ -156,28 +156,28 @@ impl Panel {
         replace: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let dest = before
             .and_then(|id| self.tab_index(id))
             .unwrap_or(self.tabs.len());
         if drag.panel.entity_id() == cx.entity_id() {
             let Some(from) = self.tab_index(drag.pane) else {
-                return;
+                return false;
             };
             if before == Some(drag.pane) {
-                return;
+                return false;
             }
             let tab = self.tabs.remove(from);
             let dest = dest - usize::from(from < dest);
             self.tabs.insert(dest, tab);
             self.activate(dest, w, cx);
-            return;
+            return true;
         }
         let Some(pane) = drag.source(cx) else {
-            return;
+            return false;
         };
         let Some(source) = drag.panel.upgrade() else {
-            return;
+            return false;
         };
         if drag.window == w.window_handle() {
             source.update(cx, |p, cx| p.transfer_out(drag.pane, w, cx));
@@ -188,7 +188,7 @@ impl Panel {
             })
             .is_err()
         {
-            return;
+            return false;
         }
         if replace {
             self.tabs.clear();
@@ -197,6 +197,7 @@ impl Panel {
         self.insert_pane(dest, pane, w, cx);
         self.activate(dest, w, cx);
         w.activate_window();
+        true
     }
 
     fn transfer_out(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
