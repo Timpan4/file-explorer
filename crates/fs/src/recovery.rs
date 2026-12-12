@@ -276,6 +276,48 @@ fn snapshot_pinned(
     Ok(stamps)
 }
 
+/// Evidence for the exact entry about to be published. Capture descendants
+/// while the output is private. A rename may change only the root ctime.
+#[derive(Debug)]
+pub(crate) struct OutputProof {
+    file: fs::File,
+    root: Stamp,
+    tree: Option<BTreeMap<PathBuf, Stamp>>,
+}
+
+impl OutputProof {
+    pub(crate) fn prepare(file: fs::File, cancel: &CancelFlag) -> Result<Self, FsError> {
+        let root = Stamp::from(&file.metadata()?);
+        let tree = snapshot_pinned(&file, MAX_STAMPS, cancel).ok();
+        if cancel.load(Ordering::Relaxed) {
+            return Err(FsError::Cancelled);
+        }
+        Ok(Self { file, root, tree })
+    }
+
+    pub(crate) fn published(mut self, dest: &Path) -> Result<Self, FsError> {
+        let changed = || FsError::PublishedElsewhere(dest.to_owned());
+        let current = Stamp::from(&self.file.metadata().map_err(|_| changed())?);
+        if !current.same_after_move(self.root) || current.check(dest).is_err() {
+            return Err(changed());
+        }
+        if let Some(tree) = self.tree.as_mut() {
+            if tree.get(Path::new("")) != Some(&self.root) {
+                return Err(changed());
+            }
+            tree.insert(PathBuf::new(), current);
+        }
+        self.root = current;
+        Ok(self)
+    }
+
+    pub(crate) fn verify(&self, dest: &Path) -> Result<(), FsError> {
+        self.root
+            .check(dest)
+            .map_err(|_| FsError::PublishedElsewhere(dest.to_owned()))
+    }
+}
+
 fn verify_tree(
     root: &Path,
     expected: &BTreeMap<PathBuf, Stamp>,
@@ -343,27 +385,37 @@ impl Undo {
         }
     }
 
-    pub fn archive_output(
-        output: &crate::archive::Published,
-        cancel: &CancelFlag,
-    ) -> Result<Self, FsError> {
-        let stamps = snapshot_pinned(&output.file, MAX_STAMPS, cancel);
-        output.verify()?;
+    pub fn archive_output(output: crate::archive::Published) -> Result<Self, FsError> {
         let mut undo = Self::default();
-        if let Ok(stamps) = stamps {
-            if stamps.get(Path::new("")) != Some(&output.stamp) {
-                return Err(FsError::PublishedElsewhere(output.path().to_owned()));
-            }
-            undo.entries = stamps.len();
-            undo.steps.push(Step::Transfer {
-                destination: output.path().to_owned(),
-                source: None,
+        undo.published(output.path().to_owned(), None, output.proof)?;
+        Ok(undo)
+    }
+
+    pub(crate) fn published(
+        &mut self,
+        destination: PathBuf,
+        source: Option<PathBuf>,
+        proof: OutputProof,
+    ) -> Result<(), FsError> {
+        if let Err(error) = proof.verify(&destination) {
+            self.invalidate();
+            return Err(error);
+        }
+        let Some(stamps) = proof.tree else {
+            self.invalidate();
+            return Ok(());
+        };
+        if stamps.len() > MAX_STAMPS.saturating_sub(self.entries) {
+            self.invalidate();
+        } else if !self.incomplete {
+            self.entries += stamps.len();
+            self.steps.push(Step::Transfer {
+                destination,
+                source,
                 stamps,
             });
-        } else {
-            undo.invalidate();
         }
-        Ok(undo)
+        Ok(())
     }
 
     pub fn permission_change(current: crate::properties::Permissions, previous: u32) -> Self {

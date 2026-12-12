@@ -16,20 +16,12 @@ use zip::{ZipWriter, write::SimpleFileOptions};
 /// directory is renamed and the old path is reused.
 pub struct Published {
     path: PathBuf,
-    pub(crate) file: fs::File,
-    pub(crate) stamp: crate::recovery::Stamp,
+    pub(crate) proof: crate::recovery::OutputProof,
 }
 
 impl Published {
     pub fn path(&self) -> &Path {
         &self.path
-    }
-
-    pub(crate) fn verify(&self) -> Result<(), FsError> {
-        if self.stamp.check(&self.path).is_err() {
-            return Err(FsError::PublishedElsewhere(self.path.clone()));
-        }
-        Ok(())
     }
 }
 
@@ -41,7 +33,7 @@ fn publish(
     is_dir: bool,
     cancel: &CancelFlag,
 ) -> Result<Published, FsError> {
-    let file = fs::File::open(staged)?;
+    let proof = crate::recovery::OutputProof::prepare(fs::File::open(staged)?, cancel)?;
     for i in 1..=10_000 {
         check_cancel(cancel)?;
         let output = if i == 1 {
@@ -61,16 +53,10 @@ fn publish(
         );
         match rename_noreplace(staged, &target) {
             Ok(()) => {
-                let stat = file
-                    .metadata()
-                    .map_err(|_| FsError::PublishedElsewhere(output.clone()))?;
-                let published = Published {
+                return Ok(Published {
+                    proof: proof.published(&output)?,
                     path: output,
-                    file,
-                    stamp: crate::recovery::Stamp::from(&stat),
-                };
-                published.verify()?;
-                return Ok(published);
+                });
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error.into()),
@@ -254,7 +240,7 @@ impl Inputs {
                 Mode::empty(),
                 ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
             )
-            .map_err(io::Error::from)?,
+            .map_err(crate::openat2_error)?,
         );
         let stat = file.metadata()?;
         if Stamp::of(&stat) != stamp || !(stat.is_dir() || stat.is_file()) {

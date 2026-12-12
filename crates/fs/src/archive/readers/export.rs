@@ -1,6 +1,6 @@
 use super::*;
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -20,7 +20,7 @@ pub(in crate::archive) fn unpack(
     let mut output = Output {
         dir,
         only,
-        seen: HashSet::new(),
+        seen: HashMap::new(),
         name_bytes: 0,
         total: 0,
         cancel,
@@ -54,7 +54,7 @@ pub(in crate::archive) fn unpack(
 struct Output<'a> {
     dir: &'a Path,
     only: Option<&'a Path>,
-    seen: HashSet<PathBuf>,
+    seen: HashMap<PathBuf, bool>,
     name_bytes: usize,
     total: u64,
     cancel: &'a CancelFlag,
@@ -215,7 +215,10 @@ impl Output<'_> {
             .components()
             .filter(|c| matches!(c, std::path::Component::Normal(_)))
             .collect();
-        if !self.seen.insert(normalized) {
+        if let Some(prior_dir) = self.seen.insert(normalized, dir) {
+            if prior_dir && dir {
+                return Ok(false);
+            }
             return Err(invalid("duplicate archive member"));
         }
         let target = self.dir.join(path);

@@ -164,17 +164,70 @@ fn undo_is_bound_to_the_published_archive_and_extracted_tree() {
     let cancel = CancelFlag::default();
     let archive = compress_tracked(&[source], &cancel).unwrap();
     let tree = extract_tracked(archive.path(), &cancel).unwrap();
-    for output in [&archive, &tree] {
-        assert!(Undo::archive_output(output, &cancel).unwrap().available());
-    }
     fs::rename(&folder, &moved).unwrap();
     fs::create_dir(&folder).unwrap();
     fs::create_dir(tree.path()).unwrap();
     fs::write(archive.path(), "other").unwrap();
-    for output in [&archive, &tree] {
+    assert_eq!(fs::read(archive.path()).unwrap(), b"other");
+    for output in [archive, tree] {
+        let expected = output.path().to_owned();
         assert!(
-            matches!(Undo::archive_output(output, &cancel), Err(FsError::PublishedElsewhere(path)) if path == output.path())
+            matches!(Undo::archive_output(output), Err(FsError::PublishedElsewhere(path)) if path == expected)
         );
     }
-    assert_eq!(fs::read(archive.path()).unwrap(), b"other");
+}
+
+#[test]
+fn archive_undo_preserves_changes_made_before_registration() {
+    use file_explorer_fs::{
+        archive::{compress_tracked, extract_tracked},
+        recovery::Undo,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("note");
+    fs::write(&source, "selected").unwrap();
+    let cancel = CancelFlag::default();
+    let archive = compress_tracked(&[source], &cancel).unwrap();
+    let tree = extract_tracked(archive.path(), &cancel).unwrap();
+    let changed = tree.path().join("note");
+    fs::write(&changed, "edited after extraction").unwrap();
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(Undo::archive_output(archive).unwrap().available());
+    let mut undo = Undo::archive_output(tree).unwrap();
+    assert!(undo.available());
+    assert!(undo.execute(&CancelFlag::default()).is_err());
+    assert_eq!(fs::read(&changed).unwrap(), b"edited after extraction");
+}
+
+#[test]
+fn repeated_tar_directory_headers_do_not_conflict_with_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    for conflict in [false, true] {
+        let path = dir.path().join(format!("tree-{conflict}.tar"));
+        let mut tar = tar::Builder::new(fs::File::create(&path).unwrap());
+        for name in ["tree", "./tree/"] {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Directory);
+            h.set_size(0);
+            tar.append_data(&mut h, name, std::io::empty()).unwrap();
+        }
+        let mut h = tar::Header::new_gnu();
+        h.set_size(4);
+        tar.append_data(
+            &mut h,
+            if conflict { "tree" } else { "tree/leaf" },
+            &b"data"[..],
+        )
+        .unwrap();
+        tar.finish().unwrap();
+        let result = file_explorer_fs::archive::extract(&path, &CancelFlag::default());
+        if conflict {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(
+                fs::read(result.unwrap().join("tree/leaf")).unwrap(),
+                b"data"
+            );
+        }
+    }
 }

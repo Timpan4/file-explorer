@@ -56,8 +56,8 @@ impl Work {
             Self::Extract(path) => {
                 let out = file_explorer_fs::archive::extract_tracked(path, cancel)
                     .map_err(|error| archive_error("extract archive", path, error))?;
-                *log = Some(Undo::archive_output(&out, cancel)?);
                 affected.extend(out.path().parent().map(Path::to_owned));
+                *log = Some(Undo::archive_output(out)?);
                 Ok(())
             }
             Self::Compress(paths) => {
@@ -70,8 +70,8 @@ impl Work {
                         )
                     },
                 )?;
-                *log = Some(Undo::archive_output(&out, cancel)?);
                 affected.extend(out.path().parent().map(Path::to_owned));
+                *log = Some(Undo::archive_output(out)?);
                 Ok(())
             }
             Self::Undo(undo) => {

@@ -14,6 +14,8 @@ Use GIO on Linux for mounts and volume operations. Refresh visible drives as the
 
 GVolumeMonitor needs a main thread and the default GLib context. Run it in the same binary's private volume mode with a bounded command stream on inherited pipes. The worker exits on EOF. It accepts typed mount actions only. Authentication challenges are answered in a masked input and forwarded to the pending GIO operation only, with password saving disabled. Never log the responses. Unsupported trust challenges must fail closed.
 
+Prepare Undo information from the private archive output before publication. A later cancellation or edit must never turn newly visible files into an approved removal snapshot.
+
 ## Consequences
 
 Network support depends on installed GVfs backends. Remote protocols are not part of the listing model. Mutations use the same safeguards as local copies and can be refused by a backend lacking those operations.

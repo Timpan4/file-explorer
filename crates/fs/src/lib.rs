@@ -53,6 +53,18 @@ pub use watch::{DirWatcher, watch_directory};
 /// Set by the owner when a newer request supersedes this one.
 pub type CancelFlag = std::sync::atomic::AtomicBool;
 
+#[cfg(target_os = "linux")]
+fn openat2_error(err: rustix::io::Errno) -> std::io::Error {
+    use rustix::io::Errno;
+    match err {
+        Errno::NOSYS | Errno::PERM => std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "This operation needs Linux 5.6 or newer with openat2 allowed. Check the kernel and sandbox settings.",
+        ),
+        _ => err.into(),
+    }
+}
+
 #[derive(Debug)]
 pub enum FsError {
     Cancelled,
