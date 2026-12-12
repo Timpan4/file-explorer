@@ -56,7 +56,7 @@ pub(super) struct Options {
     pub directory: bool,
     pub multiple: bool,
     pub folder: Option<PathBuf>,
-    pub name: String,
+    pub name: OsString,
     pub files: Vec<OsString>,
     pub filters: Vec<Filter>,
     pub selected_filter: usize,
@@ -102,7 +102,8 @@ impl Options {
                 .transpose()?
                 .map(PathBuf::from));
         let name = take::<String>(&mut options, "current_name")?
-            .or_else(|| file.as_ref()?.file_name()?.to_str().map(str::to_owned))
+            .map(OsString::from)
+            .or_else(|| Some(file.as_ref()?.file_name()?.to_owned()))
             .unwrap_or_default();
         let files = take::<Vec<Vec<u8>>>(&mut options, "files")?
             .unwrap_or_default()

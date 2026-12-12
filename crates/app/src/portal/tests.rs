@@ -302,3 +302,83 @@ async fn closing_a_queued_create_waits_for_the_worker_and_skips_the_folder(
     assert_eq!(run.receiver.try_recv().unwrap().unwrap().0, 1);
     assert!(!dir.path().join("cancel-me").exists());
 }
+
+#[gpui_kit::test]
+async fn saving_an_unchanged_native_name_preserves_its_bytes(cx: &mut TestAppContext) {
+    use std::os::unix::ffi::OsStrExt;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"part-\xff.txt"));
+    let mut name = path.as_os_str().as_bytes().to_vec();
+    name.push(0);
+    let mut options = Dict::new();
+    options.insert(
+        "current_file".into(),
+        OwnedVariant::try_from(Variant::from(name)).unwrap(),
+    );
+    let (mut run, cx) = present(cx, temp.path(), Mode::Save, options);
+    cx.update(|_, cx| {
+        assert_eq!(
+            run.picker.read(cx).name.read(cx).value().as_str(),
+            "part-�.txt"
+        )
+    });
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let (status, mut result) = run.receiver.try_recv().unwrap().unwrap();
+    assert_eq!(status, 0);
+    assert_eq!(
+        Vec::<String>::try_from(result.remove("uris").unwrap()).unwrap(),
+        [file_uri(&path).unwrap()]
+    );
+    assert!(!path.exists());
+}
+
+#[gpui_kit::test]
+async fn a_changed_name_cannot_accept_a_stale_replace_check(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("old"), b"keep").unwrap();
+    let mut options = Dict::new();
+    options.insert(
+        "current_name".into(),
+        OwnedVariant::try_from(Variant::from("old")).unwrap(),
+    );
+    let (mut run, cx) = present(cx, dir.path(), Mode::Save, options);
+    cx.update(|w, cx| {
+        run.picker.update(cx, |p, cx| {
+            p.accept(false, w, cx);
+            assert!(p.validating);
+            p.name
+                .update(cx, |name, cx| name.set_value("edited", w, cx));
+        });
+    });
+    cx.run_until_parked();
+    assert!(run.receiver.try_recv().unwrap().is_none());
+    cx.update(|_, cx| assert!(run.picker.read(cx).confirm.is_none()));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let (status, mut result) = run.receiver.try_recv().unwrap().unwrap();
+    assert_eq!(status, 0);
+    assert_eq!(
+        Vec::<String>::try_from(result.remove("uris").unwrap()).unwrap(),
+        [file_uri(&dir.path().join("edited")).unwrap()]
+    );
+    assert_eq!(fs::read(dir.path().join("old")).unwrap(), b"keep");
+}
+
+#[test]
+fn closing_after_creation_commits_reports_dismissal_instead_of_cancellation() {
+    let lifetime = super::bus::Lifetime::default();
+    let dir = tempfile::tempdir().unwrap();
+    assert!(lifetime.begin_create());
+    lifetime.close();
+    assert!(file_explorer_fs::chooser::new_folder(dir.path(), "committed".as_ref()).is_ok());
+    assert_eq!(lifetime.finish_validation(), Some(2));
+    assert!(dir.path().join("committed").is_dir());
+    assert!(!lifetime.begin_create());
+    let early = super::bus::Lifetime::default();
+    early.close();
+    assert!(!early.begin_create());
+    assert_eq!(early.finish_validation(), Some(1));
+}

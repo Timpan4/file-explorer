@@ -23,7 +23,8 @@ pub(super) struct Picker {
     #[cfg(target_os = "linux")]
     pub parent: Option<super::parent::Parent>,
     pub ready: Option<oneshot::Sender<()>>,
-    closed: Arc<CancelFlag>,
+    closed: Arc<super::bus::Lifetime>,
+    native_name: Option<OsString>,
     pub selection: Selection,
     pub focus: FocusHandle,
     pub scroll: UniformListScrollHandle,
@@ -50,10 +51,13 @@ pub(super) struct Picker {
 
 impl Drop for Picker {
     fn drop(&mut self) {
-        self.closed.store(true, Ordering::Release);
+        self.closed.close();
         self.cancel.store(true, Ordering::Relaxed);
         if let Some(reply) = self.reply.take() {
-            let _ = reply.send((1, Default::default()));
+            let _ = reply.send((
+                self.closed.finish_validation().unwrap_or(1),
+                Default::default(),
+            ));
         }
     }
 }
@@ -77,9 +81,10 @@ impl Picker {
         let folder = field("New folder name");
         if options.mode == Mode::Save {
             name.update(cx, |field, cx| {
-                field.set_value(options.name.clone(), window, cx);
+                let display = options.name.to_string_lossy().into_owned();
+                field.set_value(display.clone(), window, cx);
                 field.focus(window, cx);
-                let name = std::path::Path::new(&options.name)
+                let name = std::path::Path::new(&display)
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or_default();
@@ -92,6 +97,7 @@ impl Picker {
             cx.observe_window_activation(window, |_, _, cx| cx.notify()),
             cx.subscribe(&name, |this, _, event, cx| {
                 if matches!(event, InputEvent::Change) {
+                    this.native_name = None;
                     this.clear_message();
                     cx.notify();
                 }
@@ -123,6 +129,11 @@ impl Picker {
                 .and_then(|handle| super::parent::discover(window, handle, cx)),
             ready: Some(ready),
             closed,
+            native_name: options
+                .name
+                .to_str()
+                .is_none()
+                .then(|| options.name.clone()),
             options,
             bookmarks: Vec::new(),
             reply: Some(reply),
@@ -313,11 +324,15 @@ impl Picker {
             && let Some(i) = self.selection.cursor()
         {
             let entry = &self.entries[i as usize];
-            if !entry.kind.is_navigable()
-                && let Some(name) = entry.raw_name.to_str()
-            {
+            if !entry.kind.is_navigable() {
+                self.native_name = entry
+                    .raw_name
+                    .to_str()
+                    .is_none()
+                    .then(|| entry.raw_name.clone());
+                let name = entry.raw_name.to_string_lossy().into_owned();
                 self.name
-                    .update(cx, |field, cx| field.set_value(name.to_owned(), window, cx));
+                    .update(cx, |field, cx| field.set_value(name, window, cx));
             }
         }
         cx.notify();
@@ -363,7 +378,7 @@ impl Picker {
 
     fn defer_close(&self) -> bool {
         if self.creating && self.validating {
-            self.closed.store(true, Ordering::Release);
+            self.closed.close();
             return true;
         }
         false
@@ -405,7 +420,13 @@ impl Picker {
         } else {
             &self.name
         };
-        let name = OsString::from(input.read(cx).value().as_str());
+        let display = input.read(cx).value();
+        let name = self
+            .native_name
+            .as_ref()
+            .filter(|raw| !self.creating && raw.to_string_lossy() == display.as_str())
+            .cloned()
+            .unwrap_or_else(|| OsString::from(display.as_str()));
         let creating = self.creating;
         let mode = self.options.mode;
         let files = self.options.files.clone();
@@ -413,7 +434,7 @@ impl Picker {
         let closed = self.closed.clone();
         let check = cx.background_spawn(async move {
             if creating {
-                if closed.load(Ordering::Acquire) {
+                if !closed.begin_create() {
                     return Err(std::io::ErrorKind::Interrupted.into());
                 }
                 return chooser::new_folder(&dir, &name);
@@ -433,13 +454,20 @@ impl Picker {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let captured =
+            (self.options.mode == Mode::Save && !self.creating).then(|| self.name.read(cx).value());
         self.validating = true;
         self._validation = Some(cx.spawn_in(window, async move |this, cx| {
             let result = check.await;
             this.update_in(cx, |this, window, cx| {
                 this.validating = false;
-                if this.closed.load(Ordering::Acquire) {
-                    this.close((1, Default::default()), window);
+                if let Some(status) = this.closed.finish_validation() {
+                    this.close((status, Default::default()), window);
+                    return;
+                }
+                if captured.is_some_and(|name| this.name.read(cx).value() != name) {
+                    this.clear_message();
+                    cx.notify();
                     return;
                 }
                 match result {

@@ -6,6 +6,10 @@ use futures::{
     future::{Either, select},
 };
 use std::collections::HashMap;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, AtomicUsize, Ordering},
+};
 use zbus::{
     Connection, OwnedObjectPath, OwnedVariant, connection::Builder, message::Header,
     names::OwnedUniqueName, object_server::SignalEmitter,
@@ -16,25 +20,72 @@ const FRONTEND: &str = "org.freedesktop.portal.Desktop";
 const DESKTOP: &str = "/org/freedesktop/portal/desktop";
 pub(super) type Reply = (u32, Dict);
 
+// The close handler and folder worker race on the same state transition.
+// Once creation commits, dismissal must not claim that it was cancelled.
+#[derive(Default)]
+pub(super) struct Lifetime(AtomicU8);
+
+impl Lifetime {
+    const CLOSED: u8 = 1;
+    const CREATING: u8 = 2;
+
+    pub fn close(&self) {
+        self.0.fetch_or(Self::CLOSED, Ordering::AcqRel);
+    }
+
+    pub fn begin_create(&self) -> bool {
+        self.0
+            .compare_exchange(0, Self::CREATING, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// The chooser protocol distinguishes user cancellation (1) from an
+    /// interaction ended another way (2). Never return a selected URI here.
+    pub fn finish_validation(&self) -> Option<u32> {
+        let state = self.0.fetch_and(Self::CLOSED, Ordering::AcqRel);
+        (state & Self::CLOSED != 0).then_some(if state & Self::CREATING != 0 { 2 } else { 1 })
+    }
+}
+
+const CAPACITY: usize = 16;
+#[derive(Default)]
+struct Active(AtomicUsize);
+struct Permit<'a>(&'a Active);
+
+impl Active {
+    fn admit(&self) -> Option<Permit<'_>> {
+        self.0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < CAPACITY).then_some(n + 1)
+            })
+            .ok()?;
+        Some(Permit(self))
+    }
+}
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        self.0.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 pub(super) struct Request {
     pub options: Options,
     pub ready: oneshot::Sender<()>,
     pub reply: oneshot::Sender<Reply>,
-    pub closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub closed: Arc<Lifetime>,
     pub cancel: Receiver<()>,
 }
 
 #[derive(Clone)]
 struct Handle {
     owner: OwnedUniqueName,
-    closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    closed: Arc<Lifetime>,
     cancel: Sender<()>,
 }
 
 impl Handle {
     fn request_close(&self) {
-        self.closed
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.closed.close();
         let _ = self.cancel.try_send(());
     }
 }
@@ -61,7 +112,10 @@ impl Handle {
     }
 }
 
-struct Backend(Sender<Request>);
+struct Backend {
+    requests: Sender<Request>,
+    active: Active,
+}
 
 async fn portal_owner(
     bus: &zbus::fdo::DBusProxy<'_>,
@@ -81,6 +135,9 @@ impl Backend {
         parse: impl FnOnce() -> Result<Options, ()>,
     ) -> Reply {
         let failure = || (2, Dict::new());
+        let Some(_permit) = self.active.admit() else {
+            return failure();
+        };
         let Ok(bus) = zbus::fdo::DBusProxy::new(connection).await else {
             return failure();
         };
@@ -109,7 +166,7 @@ impl Backend {
             return failure();
         }
         let (sender, cancel) = async_channel::bounded(1);
-        let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let closed = Arc::new(Lifetime::default());
         let request = Handle {
             owner,
             closed: closed.clone(),
@@ -124,7 +181,7 @@ impl Backend {
         let (ready, painted) = oneshot::channel();
         let (reply, receiver) = oneshot::channel();
         let result = if self
-            .0
+            .requests
             .try_send(Request {
                 options,
                 ready,
@@ -220,13 +277,31 @@ impl Backend {
 }
 
 pub(super) fn listen() -> zbus::Result<(Connection, Receiver<Request>)> {
-    let (sender, requests) = async_channel::bounded(16);
+    let (sender, requests) = async_channel::bounded(CAPACITY);
     zbus::block_on(async {
         let connection = Builder::session()
-            .serve_at(DESKTOP, Backend(sender))
+            .serve_at(
+                DESKTOP,
+                Backend {
+                    requests: sender,
+                    active: Active::default(),
+                },
+            )
             .name(NAME)
             .build()
             .await?;
         Ok((connection, requests))
     })
+}
+
+#[test]
+fn active_picker_admission_is_held_until_cleanup() {
+    let active = Active::default();
+    let mut requests = (0..CAPACITY)
+        .map(|_| active.admit().unwrap())
+        .collect::<Vec<_>>();
+    assert!(active.admit().is_none());
+    requests.pop();
+    let _next = active.admit().unwrap();
+    assert!(active.admit().is_none());
 }

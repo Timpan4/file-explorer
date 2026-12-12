@@ -358,6 +358,7 @@ impl Render for Picker {
                     } else {
                         &self.name
                     })
+                    .readonly(self.validating)
                     .small(),
                 )
             })

@@ -91,10 +91,28 @@ impl Drop for Parent {
     }
 }
 
-pub(super) fn discover(window: &Window, identifier: &str, cx: &mut App) -> Option<Parent> {
-    let handle = identifier
+fn usable_handle(identifier: &str) -> Option<&str> {
+    identifier
         .strip_prefix("wayland:")
-        .filter(|h| !h.is_empty() && h.len() <= 4096)?;
+        .filter(|h| !h.is_empty() && h.len() <= 4096 && !h.contains('\0'))
+}
+
+// GPUI owns the display and will flush outstanding requests on its event
+// loop. A full nonblocking socket leaves the queued requests intact.
+fn queued(result: Result<(), wayland_client::backend::WaylandError>) -> Option<()> {
+    match result {
+        Ok(()) => Some(()),
+        Err(wayland_client::backend::WaylandError::Io(e))
+            if e.kind() == std::io::ErrorKind::WouldBlock =>
+        {
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn discover(window: &Window, identifier: &str, cx: &mut App) -> Option<Parent> {
+    let handle = usable_handle(identifier)?;
     let RawDisplayHandle::Wayland(display) = window.display_handle().ok()?.as_raw() else {
         return None;
     };
@@ -113,7 +131,7 @@ pub(super) fn discover(window: &Window, identifier: &str, cx: &mut App) -> Optio
         let display = connection.display();
         display.get_registry(&queue.handle(), ());
         display.sync(&queue.handle(), ());
-        connection.flush().ok()?;
+        queued(connection.flush())?;
         let shared = Rc::new(RefCell::new(Registry {
             queue,
             events: Events::default(),
@@ -163,7 +181,16 @@ impl Parent {
         let imported = importer.import_toplevel(self.handle.clone(), &queue.handle(), ());
         imported.set_parent_of(&surface);
         self.imported = Some(imported);
-        connection.flush().ok()?;
+        queued(connection.flush())?;
         Some(true)
     }
+}
+
+#[test]
+fn malformed_handles_and_transient_flush_errors_are_distinct() {
+    use wayland_client::backend::WaylandError;
+    assert!(usable_handle("wayland:a\0b").is_none());
+    assert_eq!(usable_handle("wayland:abc"), Some("abc"));
+    assert!(queued(Err(WaylandError::Io(std::io::ErrorKind::WouldBlock.into()))).is_some());
+    assert!(queued(Err(WaylandError::Io(std::io::ErrorKind::BrokenPipe.into()))).is_none());
 }
