@@ -1,11 +1,11 @@
 //! Attach to the exported requesting window when the compositor supports
 //! xdg-foreign v2. An unsupported parent leaves an independent picker window.
-use gpui_kit::{App, Global, Window};
-use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+use gpui_kit::{App, Global, Task, Window};
+use raw_window_handle::HasWindowHandle;
 use std::{cell::RefCell, rc::Rc};
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle,
-    backend::{Backend, ObjectId},
+    backend::ObjectId,
     delegate_noop,
     protocol::{wl_callback, wl_registry, wl_surface::WlSurface},
 };
@@ -60,7 +60,21 @@ impl Dispatch<wl_callback::WlCallback, ()> for Events {
 }
 
 delegate_noop!(Events:ignore ZxdgImporterV2);
-delegate_noop!(Events:ignore ZxdgImportedV2);
+impl Dispatch<ZxdgImportedV2, ()> for Events {
+    fn event(
+        _: &mut Self,
+        imported: &ZxdgImportedV2,
+        _: <ZxdgImportedV2 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        // The only event is destroyed. Its server-side export was revoked.
+        if imported.is_alive() {
+            imported.destroy();
+        }
+    }
+}
 
 // wl_display.get_registry allocates resources until the display disconnects.
 // All picker windows on this GPUI display share one registry and importer.
@@ -70,13 +84,15 @@ struct Registry {
     connection: Connection,
 }
 struct DisplayRegistry {
-    display: usize,
+    display: ObjectId,
+    _events: Task<()>,
     shared: Rc<RefCell<Registry>>,
 }
 impl Global for DisplayRegistry {}
 
 pub(super) struct Parent {
     imported: Option<ZxdgImportedV2>,
+    surface: WlSurface,
     registry: Rc<RefCell<Registry>>,
     handle: String,
     started: std::time::Instant,
@@ -84,7 +100,9 @@ pub(super) struct Parent {
 
 impl Drop for Parent {
     fn drop(&mut self) {
-        if let Some(imported) = &self.imported {
+        if let Some(imported) = &self.imported
+            && imported.is_alive()
+        {
             imported.destroy();
         }
         let _ = self.registry.borrow().connection.flush();
@@ -113,20 +131,17 @@ fn queued(result: Result<(), wayland_client::backend::WaylandError>) -> Option<(
 
 pub(super) fn discover(window: &Window, identifier: &str, cx: &mut App) -> Option<Parent> {
     let handle = usable_handle(identifier)?;
-    let RawDisplayHandle::Wayland(display) = window.display_handle().ok()?.as_raw() else {
-        return None;
-    };
-    let key = display.display.as_ptr() as usize;
+    let surface = file_explorer_drag_icon::capture_surface(|| {
+        let _ = HasWindowHandle::window_handle(window);
+    })?;
+    let connection = Connection::from_backend(surface.backend().upgrade()?);
+    let key = connection.display().id();
     let registry = if let Some(previous) = cx
         .try_global::<DisplayRegistry>()
         .filter(|v| v.display == key)
     {
         previous.shared.clone()
     } else {
-        // SAFETY: the display is owned by GPUI for this application. The
-        // shared guest queue is accessed only on its foreground thread.
-        let backend = unsafe { Backend::from_foreign_display(display.display.as_ptr().cast()) };
-        let connection = Connection::from_backend(backend);
         let queue = connection.new_event_queue();
         let display = connection.display();
         display.get_registry(&queue.handle(), ());
@@ -137,14 +152,25 @@ pub(super) fn discover(window: &Window, identifier: &str, cx: &mut App) -> Optio
             events: Events::default(),
             connection,
         }));
+        let dispatch = shared.clone();
+        let events = cx.spawn(async move |_| {
+            let _ = futures::future::poll_fn(|cx| {
+                let mut registry = dispatch.borrow_mut();
+                let Registry { queue, events, .. } = &mut *registry;
+                queue.poll_dispatch_pending(cx, events)
+            })
+            .await;
+        });
         cx.set_global(DisplayRegistry {
             display: key,
+            _events: events,
             shared: shared.clone(),
         });
         shared
     };
     Some(Parent {
         imported: None,
+        surface,
         registry,
         handle: handle.to_owned(),
         started: std::time::Instant::now(),
@@ -152,10 +178,9 @@ pub(super) fn discover(window: &Window, identifier: &str, cx: &mut App) -> Optio
 }
 
 impl Parent {
-    /// GPUI reads the socket. Drain only events already queued on this frame.
-    pub(super) fn advance(&mut self, window: &Window) -> Option<bool> {
-        if self.imported.is_some() {
-            return Some(true);
+    pub(super) fn advance(&mut self) -> Option<bool> {
+        if self.started.elapsed() >= std::time::Duration::from_secs(1) {
+            return None;
         }
         let mut registry = self.registry.borrow_mut();
         let Registry {
@@ -163,23 +188,12 @@ impl Parent {
             events,
             connection,
         } = &mut *registry;
-        queue.dispatch_pending(events).ok()?;
         if !events.done {
-            return (self.started.elapsed() < std::time::Duration::from_secs(1)).then_some(false);
+            return Some(false);
         }
         let (_, importer) = events.importer.as_ref()?;
-        let RawWindowHandle::Wayland(child) = HasWindowHandle::window_handle(window).ok()?.as_raw()
-        else {
-            return None;
-        };
-        // SAFETY: the display and surface belong to this same live GPUI window.
-        // Neither the surface proxy nor its object ID escapes the call.
-        let id =
-            unsafe { ObjectId::from_ptr(WlSurface::interface(), child.surface.as_ptr().cast()) }
-                .ok()?;
-        let surface = WlSurface::from_id(connection, id).ok()?;
         let imported = importer.import_toplevel(self.handle.clone(), &queue.handle(), ());
-        imported.set_parent_of(&surface);
+        imported.set_parent_of(&self.surface);
         self.imported = Some(imported);
         queued(connection.flush())?;
         Some(true)

@@ -6,4 +6,6 @@ The normalized Cargo manifest enables the workspace drag icon library on Linux W
 
 The Wayland window reports the renderer's draw result to the benchmark through the Linux bridge in `src/linux/wayland/window.rs`. This compiles to a no-op without the development feature. Check failed presentations as well as successful draws when updating the patch.
 
+The Wayland window handle implementation also exposes its surface to a scoped lookup by Explorer’s parent-window adapter. This keeps the owning connection alive while picker requests share a registry and avoids constructing a backend from a borrowed pointer. See [ADR 0008](../../docs/decisions/0008-cosmic-desktop.md).
+
 See [ADR 0012](../../docs/decisions/0012-wayland-drag-icon.md). When upgrading GPUI Kit, compare against the matching published crate, check if it supports native icons, and retire the patch if possible. Test a real drag outside the window before shipping.

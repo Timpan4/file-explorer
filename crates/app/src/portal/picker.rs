@@ -21,7 +21,7 @@ pub(super) struct Picker {
     pub places: Vec<Place>,
     pub bookmarks: Vec<file_explorer_core::Bookmark>,
     #[cfg(target_os = "linux")]
-    pub parent: Option<super::parent::Parent>,
+    parent: Option<super::parent::Parent>,
     pub ready: Option<oneshot::Sender<()>>,
     closed: Arc<super::bus::Lifetime>,
     native_name: Option<OsString>,
@@ -45,7 +45,7 @@ pub(super) struct Picker {
     _cancel: Task<()>,
     _load: Option<Task<()>>,
     projection: Option<Task<()>>,
-    revision: u64,
+    pub(super) revision: u64,
     _validation: Option<Task<()>>,
 }
 
@@ -163,6 +163,30 @@ impl Picker {
             revision: 0,
             _validation: None,
         };
+        #[cfg(target_os = "linux")]
+        if picker.parent.is_some() {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    let pending = this.update(cx, |picker, _| {
+                        match picker.parent.as_mut().and_then(|parent| parent.advance()) {
+                            Some(false) => true,
+                            Some(true) => false,
+                            None => {
+                                picker.parent = None;
+                                false
+                            }
+                        }
+                    });
+                    if !matches!(pending, Ok(true)) {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(16))
+                        .await;
+                }
+            })
+            .detach();
+        }
         let suggested = picker.options.folder.take();
         cx.spawn_in(window, async move |this, cx| {
             let (dir, places, bookmarks) = cx

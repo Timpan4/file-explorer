@@ -16,6 +16,7 @@ use gpui_kit::{prelude::FluentBuilder as _, *};
 
 impl Picker {
     fn item(&self, pos: usize, cx: &Context<Self>) -> AnyElement {
+        let revision = self.revision;
         let i = self.rows[pos];
         let entry = &self.entries[i as usize];
         let selected = self.selection.is_selected(i);
@@ -29,7 +30,11 @@ impl Picker {
                     .child(entry.name.clone()),
             )
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                if this.rows.get(pos) != Some(&i) || this.validating || this.updating() {
+                if this.revision != revision
+                    || this.rows.get(pos) != Some(&i)
+                    || this.validating
+                    || this.updating()
+                {
                     return;
                 }
                 let modifiers = event.modifiers();
@@ -83,14 +88,14 @@ impl Picker {
     }
 
     fn access(&mut self, cx: &mut Context<Self>) {
-        if self.options.mode == Mode::Open {
+        if !self.validating && self.options.mode == Mode::Open {
             self.options.writable = !self.options.writable;
             cx.notify();
         }
     }
 
     fn apply_choice(&mut self, next: bool, cx: &mut Context<Self>) {
-        if self.options.choices.is_empty() {
+        if self.validating || self.options.choices.is_empty() {
             return;
         }
         if next {
@@ -113,6 +118,7 @@ impl Picker {
                 |row, filter| {
                     row.child(
                         Button::new("pick-filter")
+                            .disabled(self.validating)
                             .small()
                             .ghost()
                             .label(filter.0.clone())
@@ -124,6 +130,7 @@ impl Picker {
             .when_some(options.choices.get(self.choice), |row, choice| {
                 row.child(
                     Button::new("pick-choice")
+                        .disabled(self.validating)
                         .small()
                         .ghost()
                         .label(format!("{}   {}", choice.label, choice.value()))
@@ -133,6 +140,7 @@ impl Picker {
                 .when(options.choices.len() > 1, |row| {
                     row.child(
                         Button::new("next-choice")
+                            .disabled(self.validating)
                             .xsmall()
                             .ghost()
                             .label(format!("{}/{}", self.choice + 1, options.choices.len()))
@@ -145,6 +153,7 @@ impl Picker {
             .when(options.mode == Mode::Open, |row| {
                 row.child(
                     Button::new("pick-write")
+                        .disabled(self.validating)
                         .small()
                         .ghost()
                         .label(if options.writable {
@@ -161,14 +170,6 @@ impl Picker {
 
 impl Render for Picker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        #[cfg(target_os = "linux")]
-        if let Some(parent) = self.parent.as_mut() {
-            match parent.advance(window) {
-                Some(true) => {}
-                Some(false) => cx.on_next_frame(window, |_, _, cx| cx.notify()),
-                None => self.parent = None,
-            }
-        }
         if window.is_window_active()
             && !self.updating()
             && let Some(ready) = self.ready.take()
@@ -445,7 +446,7 @@ impl Render for Picker {
                 this.search.update(cx, |input, cx| input.focus(w, cx))
             }))
             .on_action(cx.listener(|this, _: &PickName, w, cx| {
-                if this.options.mode == Mode::Save {
+                if !this.creating && !this.validating && this.options.mode == Mode::Save {
                     this.name.update(cx, |input, cx| input.focus(w, cx));
                 }
             }))

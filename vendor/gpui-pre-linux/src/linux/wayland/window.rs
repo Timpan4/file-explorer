@@ -1720,7 +1720,9 @@ where
 
 impl rwh::HasWindowHandle for WaylandWindow {
     fn window_handle(&self) -> Result<rwh::WindowHandle<'_>, rwh::HandleError> {
-        let surface = self.0.surface().id().as_ptr() as *mut libc::c_void;
+        let proxy = self.0.surface();
+        file_explorer_drag_icon::report_surface(&proxy);
+        let surface = proxy.id().as_ptr() as *mut libc::c_void;
         let c_ptr = NonNull::new(surface).ok_or(rwh::HandleError::Unavailable)?;
         let handle = rwh::WaylandWindowHandle::new(c_ptr);
         let raw_handle = rwh::RawWindowHandle::Wayland(handle);

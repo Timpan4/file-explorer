@@ -135,9 +135,6 @@ impl Backend {
         parse: impl FnOnce() -> Result<Options, ()>,
     ) -> Reply {
         let failure = || (2, Dict::new());
-        let Some(_permit) = self.active.admit() else {
-            return failure();
-        };
         let Ok(bus) = zbus::fdo::DBusProxy::new(connection).await else {
             return failure();
         };
@@ -153,6 +150,9 @@ impl Backend {
             return failure();
         };
         let Some(owner) = portal_owner(&bus, &header).await else {
+            return failure();
+        };
+        let Some(_permit) = self.active.admit() else {
             return failure();
         };
         let server = connection.object_server();

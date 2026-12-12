@@ -101,9 +101,12 @@ async fn open_multiple_exact_filter_choices_and_access(cx: &mut TestAppContext) 
     let (mut run, cx) = present(cx, dir, Mode::Open, options);
     cx.update(|_, cx| assert_eq!(run.picker.read(cx).rows.len(), 3));
     cx.update(|_, cx| run.picker.update(cx, |p, _| p.validating = true));
-    cx.simulate_keystrokes("alt-f");
+    let previous = cx.update(|_, cx| run.picker.read(cx).options.writable);
+    cx.simulate_keystrokes("alt-f alt-w alt-c down ctrl-a");
     cx.update(|_, cx| {
         run.picker.update(cx, |p, _| {
+            assert_eq!(p.options.writable, previous);
+            assert!(p.selection.is_empty());
             assert_eq!(p.options.selected_filter, 1);
             p.validating = false;
         })

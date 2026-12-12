@@ -3,6 +3,24 @@
 
 mod paint;
 
+// Ask the Linux window adapter for the typed proxy during a synchronous
+// handle lookup. No window is retained between lookups.
+thread_local! {
+    static LOOKUP: Cell<Option<Option<wl_surface::WlSurface>>> = const { Cell::new(None) };
+}
+
+pub fn capture_surface(request: impl FnOnce()) -> Option<wl_surface::WlSurface> {
+    LOOKUP.set(Some(None));
+    request();
+    LOOKUP.take().flatten()
+}
+
+pub fn report_surface(surface: &wl_surface::WlSurface) {
+    if LOOKUP.take().is_some() {
+        LOOKUP.set(Some(Some(surface.clone())));
+    }
+}
+
 #[cfg(feature = "benchmark")]
 pub mod submission;
 
