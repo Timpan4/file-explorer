@@ -296,6 +296,10 @@ fn grid_resize_and_tab_switch_preserve_a_viewport_scrolled_away_from_the_cursor(
     assert!(anchor > 10);
     let tile: &'static str = format!("grid-tile-entry-{anchor:04}").leak();
     assert!(cx.debug_bounds(tile).is_some());
+    cx.simulate_keystrokes("ctrl-=");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds(tile).is_some());
+    assert!(cx.debug_bounds("grid-tile-entry-0000").is_none());
     cx.simulate_resize(size(px(750.), px(640.)));
     cx.run_until_parked();
     assert!(cx.debug_bounds(tile).is_some());

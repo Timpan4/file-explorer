@@ -58,7 +58,14 @@ impl Pane {
         let available = same_root.is_some_and(|mount| {
             expected.uuid == mount.uuid && (!self.offline || expected.uuid.is_some())
         });
-        let reconnect = if !available && expected.uuid.is_none() {
+        let nested = current.filter(|mount| {
+            mount.root != expected.root
+                && mount.root.starts_with(&expected.root)
+                && mounts.contains(expected)
+        });
+        let reconnect = if nested.is_some() {
+            nested.cloned()
+        } else if !available && expected.uuid.is_none() {
             same_root.cloned()
         } else {
             None
@@ -97,7 +104,7 @@ impl Pane {
         cx.emit(PaneEvent::Navigated);
     }
 
-    /// Only the explicit Refresh action can accept a mount without a saved UUID.
+    /// Explicit Refresh can accept an unidentified drive or a nested overlay.
     pub(crate) fn retry(&mut self, cx: &mut Context<Self>) {
         if let Some(current) = self.reconnect.take() {
             self.offline = false;
@@ -116,7 +123,14 @@ impl Pane {
         self.abandon_rename(cx);
         let reason = io::Error::new(
             io::ErrorKind::NotConnected,
-            if self.reconnect.is_some() {
+            if self
+                .reconnect
+                .as_ref()
+                .zip(self.mount.as_ref())
+                .is_some_and(|(new, old)| new.root != old.root)
+            {
+                "a nested drive covers this folder. Verify the drive before switching with F5"
+            } else if self.reconnect.is_some() {
                 "drive identity unknown. Verify the current drive before opening it with F5"
             } else {
                 "reconnect the original drive or server"
@@ -130,7 +144,6 @@ impl Pane {
 // number of those calls, and let unrelated panes keep the shared workers.
 static MOUNT_READS: AtomicUsize = AtomicUsize::new(0);
 const MAX_MOUNT_READS: usize = 6;
-static GIT_READS: AtomicUsize = AtomicUsize::new(0);
 struct Slot(&'static AtomicUsize);
 impl Drop for Slot {
     fn drop(&mut self) {
@@ -142,38 +155,69 @@ pub(crate) async fn read_location<T: Send + 'static>(
     isolate: bool,
     read: impl FnOnce() -> Result<T, FsError> + Send + 'static,
 ) -> Result<T, FsError> {
-    run_read(isolate, &MOUNT_READS, MAX_MOUNT_READS, read).await
+    if !isolate {
+        return read();
+    }
+    MOUNT_READS
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            (count < MAX_MOUNT_READS).then_some(count + 1)
+        })
+        .map_err(|_| io::Error::other("too many pending drive reads"))?;
+    let slot = Slot(&MOUNT_READS);
+    isolated(move || {
+        let _slot = slot;
+        read()
+    })
+    .await
+}
+
+// Only two libgit2 scans can be in blocking calls at a time. Waiting for
+// capacity is asynchronous, so a dropped pane also drops its queued scan.
+struct GitSlots(async_channel::Sender<()>, async_channel::Receiver<()>);
+impl GitSlots {
+    fn new() -> Self {
+        let (send, receive) = async_channel::bounded(2);
+        Self(send, receive)
+    }
+
+    async fn acquire(&self) -> GitSlot {
+        self.0.send(()).await.expect("slot receiver stays open");
+        GitSlot(self.1.clone())
+    }
+}
+struct GitSlot(async_channel::Receiver<()>);
+impl Drop for GitSlot {
+    fn drop(&mut self) {
+        let _ = self.0.try_recv();
+    }
 }
 
 pub(super) async fn read_git<T: Send + 'static>(
     isolate: bool,
     read: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, FsError> {
-    run_read(isolate, &GIT_READS, 2, move || Ok(read())).await
+    static GIT: std::sync::LazyLock<GitSlots> = std::sync::LazyLock::new(GitSlots::new);
+    let permit = GIT.acquire().await;
+    if !isolate {
+        return Ok(read());
+    }
+    // The blocking syscall may outlive its caller. Hold the permit on the
+    // worker itself and keep these slots separate from directory listings.
+    isolated(move || {
+        let _permit = permit;
+        Ok(read())
+    })
+    .await
 }
 
-async fn run_read<T: Send + 'static>(
-    isolate: bool,
-    slots: &'static AtomicUsize,
-    limit: usize,
+async fn isolated<T: Send + 'static>(
     read: impl FnOnce() -> Result<T, FsError> + Send + 'static,
 ) -> Result<T, FsError> {
-    if !isolate {
-        return read();
-    }
-    slots
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-            (count < limit).then_some(count + 1)
-        })
-        .map_err(|_| io::Error::other("too many pending drive reads"))?;
-    let slot = Slot(slots);
     let (send, receive) = futures::channel::oneshot::channel();
     std::thread::Builder::new()
         .name("mount-read".into())
         .spawn(move || {
-            let result = read();
-            drop(slot);
-            let _ = send.send(result);
+            let _ = send.send(read());
         })?;
     receive
         .await
@@ -243,6 +287,63 @@ mod tests {
                 assert!(p.selected_paths().is_empty());
             });
         }
+    }
+
+    #[test]
+    fn git_scans_wait_for_a_slot_without_losing_a_request() {
+        use futures::{FutureExt as _, executor::block_on};
+        let slots = GitSlots::new();
+        let first = block_on(slots.acquire());
+        let _second = block_on(slots.acquire());
+        let mut queued = Box::pin(slots.acquire());
+        assert!(queued.as_mut().now_or_never().is_none());
+        drop(first);
+        let _third = queued.now_or_never().expect("next scan admitted");
+        assert_eq!(slots.1.len(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn nested_mount_requires_an_explicit_switch_and_drops_the_old_selection(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::AppContext as _;
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("item"), b"a").unwrap();
+        let base = MountHint {
+            root: root.path().to_owned(),
+            uuid: Some("parent".into()),
+        };
+        let child = MountHint {
+            root: nested.clone(),
+            uuid: Some("child".into()),
+        };
+        let pane = cx.update(|cx| {
+            cx.set_global(super::super::LiveRefresh(false));
+            cx.new(|cx| Pane::new(nested, cx))
+        });
+        cx.run_until_parked();
+        pane.update(cx, |p, cx| p.sync_mount(std::slice::from_ref(&base), cx));
+        cx.run_until_parked();
+        pane.update(cx, |p, cx| {
+            p.select_all(cx);
+            assert_eq!(p.selected_paths().len(), 1);
+            p.sync_mount(std::slice::from_ref(&child), cx);
+            assert!(p.reconnect.is_none(), "missing original mount");
+            p.sync_mount(&[base, child.clone()], cx);
+            assert!(p.offline);
+            assert_eq!(p.reconnect.as_ref(), Some(&child));
+            assert!(p.selected_paths().is_empty());
+            p.retry(cx);
+            assert!(p.rows().is_empty());
+            assert_eq!(p.mount(), Some(&child));
+        });
+        cx.run_until_parked();
+        pane.update(cx, |p, _| {
+            assert!(p.has_complete_listing());
+            assert!(p.selected_paths().is_empty());
+        });
     }
 
     #[test]

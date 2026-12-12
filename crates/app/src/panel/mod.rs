@@ -256,7 +256,8 @@ impl Panel {
                         .scroll_to_item_strict(pane.first_visible(), gpui_kit::ScrollStrategy::Top);
                 }
             }
-            ViewMode::Grid(_) => self.grid.reset(),
+            ViewMode::Grid(_) if matches!(self.view_mode, ViewMode::Details) => self.grid.reset(),
+            ViewMode::Grid(_) => {}
         }
         self.marquee = None;
         self.view_mode = mode;

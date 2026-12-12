@@ -1,6 +1,7 @@
 //! Selection starts in a list gutter, below the last row, or between tiles.
 //! Entry drags keep their normal GPUI route.
 use super::Panel;
+use crate::file_grid::HitRange;
 use crate::{file_list::ROW_HEIGHT, glass::Glass, pane::Pane};
 use file_explorer_core::{Selection, ViewMode};
 use gpui_kit::{prelude::FluentBuilder as _, *};
@@ -10,6 +11,7 @@ pub(super) struct Marquee {
     scope: (u64, u64),
     layout: Option<crate::file_grid::GridLayout>,
     base: Selection,
+    hits: Option<HitRange>,
     toggle: bool,
     start: Point<Pixels>,
     end: Point<Pixels>,
@@ -37,19 +39,22 @@ impl Panel {
         }
     }
 
-    fn intersect(&self, area: Bounds<Pixels>, width: Pixels, len: usize) -> Vec<usize> {
+    fn intersect(&self, area: Bounds<Pixels>, width: Pixels, len: usize) -> Option<HitRange> {
         match self.view_mode {
-            ViewMode::Grid(_) => self
-                .grid
-                .layout()
-                .map_or_else(Vec::new, |l| l.intersect(area, len)),
+            ViewMode::Grid(_) => self.grid.layout().and_then(|l| l.intersect(area, len)),
             ViewMode::Details => {
                 if area.right() < px(4.) || area.left() > width - px(4.) || area.bottom() < px(0.) {
-                    return Vec::new();
+                    return None;
                 }
                 let first = (f32::from(area.top()) / ROW_HEIGHT).floor() as usize;
                 let last = (f32::from(area.bottom()) / ROW_HEIGHT).floor() as usize;
-                (first..len.min(last.saturating_add(1))).collect()
+                (first < len).then(|| HitRange {
+                    first,
+                    last: last.min(len - 1),
+                    columns: 1,
+                    left: 0,
+                    right: 0,
+                })
             }
         }
     }
@@ -68,7 +73,7 @@ impl Panel {
             scroll.bounds().size.width,
             state.rows().len(),
         );
-        if !hits.is_empty() {
+        if hits.is_some() {
             return;
         }
         let base = if event.modifiers.control || event.modifiers.shift {
@@ -81,6 +86,7 @@ impl Panel {
             scope: state.selection_scope(),
             layout: self.grid.layout(),
             base: base.clone(),
+            hits,
             toggle: event.modifiers.control,
             start,
             end: start,
@@ -109,10 +115,16 @@ impl Panel {
         drag.end = event.position - scroll.bounds().origin - scroll.offset();
         let rect = rectangle(drag.start, drag.end);
         let hits = self.intersect(rect, scroll.bounds().size.width, state.rows().len());
-        if let Some(drag) = &self.marquee {
+        if let Some(drag) = &mut self.marquee
+            && hits != drag.hits
+        {
+            drag.hits = hits;
+            let positions = hits
+                .into_iter()
+                .flat_map(|range| range.positions(state.rows().len()));
             let next = drag
                 .base
-                .rectangle(hits.into_iter().map(|pos| state.rows()[pos]), drag.toggle);
+                .rectangle(positions.map(|pos| state.rows()[pos]), drag.toggle);
             pane.update(cx, |pane, cx| pane.set_rectangle(next, cx));
         }
         cx.notify();

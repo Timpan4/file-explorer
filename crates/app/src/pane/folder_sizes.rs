@@ -155,7 +155,10 @@ impl Pane {
         // not stack walks. Once it exits, restart on the latest finished load.
         if generation != self.generation || pass.cancel.load(Ordering::Relaxed) {
             self.start_folder_sizes(cx);
-        } else if let Some(error) = failure {
+            return;
+        }
+        let failed = failure.is_some();
+        if let Some(error) = failure {
             for entry in Arc::make_mut(&mut self.listing.entries) {
                 if entry.kind == EntryKind::Directory && entry.dir_size.is_none() {
                     entry.dir_size = Some(DirSize {
@@ -168,9 +171,12 @@ impl Pane {
                 "Cannot calculate folder sizes for {}. {error}",
                 self.dir().display()
             ));
-            self.changed(cx);
-        } else if self.sort().field == SortField::Size {
+        }
+        let sorted = self.sort().field == SortField::Size;
+        if sorted {
             self.request_reprojection(false, cx);
+        }
+        if failed || sorted {
             self.changed(cx);
         }
     }
@@ -259,6 +265,33 @@ mod tests {
         });
         cx.run_until_parked();
         cx.update(|cx| assert_eq!(pane.read(cx).entries()[0].dir_size.unwrap().bytes, 5));
+    }
+
+    #[gpui_kit::test]
+    fn size_sort_reprojects_after_a_failed_walk(cx: &mut TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join("folder")).unwrap();
+        let pane = cx.update(|cx| {
+            cx.set_global(LiveRefresh(false));
+            cx.new(|cx| Pane::new(home.path().to_owned(), cx))
+        });
+        cx.run_until_parked();
+        pane.update(cx, |pane, cx| {
+            pane.view.show_folder_sizes = true;
+            pane.view.sort.field = SortField::Size;
+            let before = pane.reproject_generation;
+            pane.size_pass = Some(SizePass {
+                cancel: Arc::default(),
+                _task: cx.spawn(async |_, _| futures::future::pending().await),
+            });
+            pane.finish_folder_sizes(
+                pane.generation,
+                Some(FsError::InvalidName("read failed")),
+                cx,
+            );
+            assert!(pane.entries()[0].dir_size.unwrap().partial);
+            assert!(pane.reproject_generation > before);
+        });
     }
 
     #[gpui_kit::test]

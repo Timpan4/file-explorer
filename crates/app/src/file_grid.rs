@@ -63,6 +63,25 @@ pub struct GridLayout {
     inset: f32,
 }
 
+/// Compact hit ranges for drag selection. Equality is constant time even
+/// when the rectangle covers the entire listing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct HitRange {
+    pub first: usize,
+    pub last: usize,
+    pub columns: usize,
+    pub left: usize,
+    pub right: usize,
+}
+
+impl HitRange {
+    pub fn positions(self, len: usize) -> impl Iterator<Item = usize> {
+        (self.first..=self.last)
+            .flat_map(move |row| (self.left..=self.right).map(move |col| row * self.columns + col))
+            .take_while(move |&i| i < len)
+    }
+}
+
 impl GridLayout {
     pub fn fit(width: Pixels, density: GridDensity) -> Self {
         let tile = f32::from(density.tile_px());
@@ -88,7 +107,7 @@ impl GridLayout {
         left + self.tile - GAP
     }
 
-    pub(crate) fn intersect(self, rect: gpui_kit::Bounds<Pixels>, len: usize) -> Vec<usize> {
+    pub(crate) fn intersect(self, rect: gpui_kit::Bounds<Pixels>, len: usize) -> Option<HitRange> {
         let left = f32::from(rect.left()) - PADDING - self.inset;
         let right = f32::from(rect.right()) - PADDING - self.inset;
         let top = f32::from(rect.top()) - PADDING;
@@ -97,25 +116,21 @@ impl GridLayout {
         let stride = self.tile + GAP;
         let first_col = ((left - self.tile) / stride).ceil() as usize;
         let last_col = ((right / stride).floor() as usize).min(self.cols - 1);
-        if len == 0 || right < 0. || first_col > last_col {
-            return Vec::new();
+        if len == 0 || bottom < 0. || right < 0. || first_col > last_col {
+            return None;
         }
-        let first = (top / height).floor() as usize;
-        let end = (bottom / height).floor() as usize;
-        let mut hits = Vec::new();
-        for row in first..=end.min((len - 1) / self.cols) {
-            let y = row as f32 * height;
-            if top > y + height - GAP || bottom < y {
-                continue;
-            }
-            for col in first_col..=last_col {
-                let index = row * self.cols + col;
-                if index < len {
-                    hits.push(index);
-                }
-            }
+        let first = ((top - (height - GAP)) / height).ceil() as usize;
+        let last = ((bottom / height).floor() as usize).min((len - 1) / self.cols);
+        if first > last || first * self.cols + first_col >= len {
+            return None;
         }
-        hits
+        Some(HitRange {
+            first,
+            last,
+            columns: self.cols,
+            left: first_col,
+            right: last_col,
+        })
     }
 
     /// Edge of the square picture area inside a tile.
@@ -444,7 +459,11 @@ mod tests {
         };
         let sweep = |left, width| {
             let at = point(px(left + PADDING + layout.inset), px(PADDING));
-            layout.intersect(Bounds::new(at, size(px(width), px(1000.))), 12)
+            layout
+                .intersect(Bounds::new(at, size(px(width), px(1000.))), 12)
+                .into_iter()
+                .flat_map(|hits| hits.positions(12))
+                .collect::<Vec<_>>()
         };
         assert_eq!(sweep(-12., 10.), Vec::<usize>::new());
         assert!(sweep(100. + GAP / 2., 0.).is_empty());
