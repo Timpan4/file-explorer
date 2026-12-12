@@ -44,9 +44,13 @@ pub fn change(cx: &mut App, edit: impl FnOnce(&mut Preferences)) {
     let shortcuts = global.value.shortcuts.clone();
     edit(&mut global.value);
     let rebind = global.value.shortcuts != shortcuts;
+    let caching = global.value.disk_thumbnails;
     if let Some(writer) = global.writer.clone() {
         let value = global.value.clone();
         writer.update(cx, |p, cx| p.write_preferences(value, cx));
+    }
+    if !caching {
+        crate::thumbnails::DiskCache::revoke(cx);
     }
     if rebind {
         crate::actions::rebind(cx);

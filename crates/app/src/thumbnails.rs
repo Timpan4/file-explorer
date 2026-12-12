@@ -15,7 +15,24 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-pub struct DiskCache(pub PathBuf);
+#[derive(Clone)]
+pub struct DiskCache {
+    directory: PathBuf,
+    permit: file_explorer_fs::WritePermit,
+}
+impl DiskCache {
+    pub fn new(directory: PathBuf) -> Self {
+        Self {
+            directory,
+            permit: Default::default(),
+        }
+    }
+    pub(crate) fn revoke(cx: &mut App) {
+        if cx.has_global::<Self>() {
+            std::mem::take(&mut cx.global_mut::<Self>().permit).revoke();
+        }
+    }
+}
 impl gpui_kit::Global for DiskCache {}
 
 /// The inspector's image bounds (16 MiB files, 25 million source pixels), so a file
@@ -134,10 +151,15 @@ impl Thumbnails {
         let cache = cx
             .try_global::<DiskCache>()
             .filter(|_| crate::preferences::current(cx).is_some_and(|p| p.disk_thumbnails))
-            .map(|d| d.0.clone());
+            .cloned();
         let work = cx.background_spawn(async move {
-            let thumbnail =
-                generate_cached_thumbnail(cache.as_deref(), &path, max_edge, &LIMITS, &cancel)?;
+            let thumbnail = generate_cached_thumbnail(
+                cache.as_ref().map(|d| (d.directory.as_path(), &d.permit)),
+                &path,
+                max_edge,
+                &LIMITS,
+                &cancel,
+            )?;
             Ok::<_, FsError>(thumbnail.and_then(|thumbnail| {
                 inspector::image::render_image(
                     thumbnail.width,

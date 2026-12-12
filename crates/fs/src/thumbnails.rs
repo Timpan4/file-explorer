@@ -57,7 +57,7 @@ pub fn generate_thumbnail(
 }
 
 pub fn generate_cached_thumbnail(
-    cache: Option<&Path>,
+    cache: Option<(&Path, &crate::WritePermit)>,
     path: &Path,
     max_edge: u32,
     limits: &ThumbnailLimits,
@@ -85,15 +85,23 @@ pub fn generate_cached_thumbnail(
     #[cfg(not(target_os = "linux"))]
     let _ = cache;
     #[cfg(target_os = "linux")]
-    let slot = cache.map(|cache| disk::Slot::new(cache, &opened, max_edge, limits));
+    let slot = cache
+        .filter(|(_, permit)| permit.active())
+        .and_then(|(cache, permit)| {
+            disk::Slot::new(cache, &opened, max_edge, limits)
+                .ok()
+                .map(|slot| (slot, permit))
+        });
     #[cfg(target_os = "linux")]
-    if let Some(slot) = &slot
+    if let Some((slot, permit)) = &slot
+        && permit.active()
         && let Ok(image) = slot.load()
+        && slot.current(&file)
     {
         check(cancel)?;
         return Ok(Some(image));
     }
-    let Some(bytes) = read_bounded(file, limits.max_file_bytes, cancel)? else {
+    let Some(bytes) = read_bounded(&file, limits.max_file_bytes, cancel)? else {
         return Ok(None);
     };
     let Some(format) = image::guess_format(&bytes).ok().filter(supported_format) else {
@@ -101,10 +109,13 @@ pub fn generate_cached_thumbnail(
     };
     let image = decode(bytes, format, max_edge, limits.max_source_pixels, cancel)?;
     #[cfg(target_os = "linux")]
-    if let (Some(slot), Some(image)) = (slot, &image) {
+    if let (Some((slot, permit)), Some(image)) = (slot, &image)
+        && permit.active()
+        && slot.current(&file)
+    {
         check(cancel)?;
         // Cache failures must never hide a successfully decoded thumbnail.
-        let _ = slot.store(image);
+        let _ = slot.store(image, &file, permit);
     }
     Ok(image)
 }

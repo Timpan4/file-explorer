@@ -43,7 +43,7 @@ fn main() -> ExitCode {
             file_explorer::init(cx);
             if let Some(cache) = file_explorer_fs::cache::location() {
                 file_explorer::search::install_index(&cache, cx);
-                cx.set_global(file_explorer::thumbnails::DiskCache(cache));
+                cx.set_global(file_explorer::thumbnails::DiskCache::new(cache));
             }
             file_explorer::motion::enable(cx);
             // Must come with `WindowDecorations::Client` in `open_window`.

@@ -21,14 +21,12 @@ mod ops;
 mod places;
 #[cfg(target_os = "linux")]
 pub mod properties;
-#[cfg(unix)]
 mod publication;
 #[cfg(target_os = "linux")]
 pub mod recovery;
 pub mod search;
 #[cfg(unix)]
 pub mod state_store;
-#[cfg(unix)]
 pub use publication::WritePermit;
 pub mod thumbnails;
 pub mod transfer;

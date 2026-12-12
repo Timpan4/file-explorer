@@ -1,4 +1,5 @@
 //! Coordinate a setting change with the final publication of background work.
+#[cfg(unix)]
 use std::io;
 use std::sync::{Arc, Mutex};
 
@@ -19,6 +20,7 @@ impl WritePermit {
     }
 
     /// Keep encoding, staging and fsync outside this critical section.
+    #[cfg(unix)]
     pub(crate) fn publish(&self, commit: impl FnOnce() -> io::Result<()>) -> io::Result<bool> {
         let revoked = self.revoked.lock().unwrap_or_else(|e| e.into_inner());
         if *revoked {

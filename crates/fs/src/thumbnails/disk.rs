@@ -1,7 +1,10 @@
 //! Direct-mapped slots avoid a cache-wide scan and bound the whole cache to
 //! 128 MiB. A collision, a short write or a changed source just forces a decode.
 use super::*;
+use crate::WritePermit;
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
+use rustix::fs::{AtFlags, Mode, OFlags, linkat, openat, unlinkat};
+use rustix::io::Errno;
 use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
@@ -12,8 +15,22 @@ const HEADER: usize = 32 + 32 + 8;
 
 pub(super) struct Slot {
     key: [u8; 32],
-    path: PathBuf,
+    directory: File,
+    name: String,
+    revision: [u64; 7],
     max_edge: u32,
+}
+
+fn revision(source: &fs::Metadata) -> [u64; 7] {
+    [
+        source.dev(),
+        source.ino(),
+        source.len(),
+        source.ctime() as u64,
+        source.ctime_nsec() as u64,
+        source.mtime() as u64,
+        source.mtime_nsec() as u64,
+    ]
 }
 
 impl Slot {
@@ -22,35 +39,48 @@ impl Slot {
         source: &fs::Metadata,
         max_edge: u32,
         limits: &ThumbnailLimits,
-    ) -> Self {
+    ) -> io::Result<Self> {
         let mut digest = Sha256::new();
         digest.update(b"thumbnail-v1");
-        for value in [
-            source.dev(),
-            source.ino(),
-            source.len(),
-            source.ctime() as u64,
-            source.ctime_nsec() as u64,
-            source.mtime() as u64,
-            source.mtime_nsec() as u64,
-            u64::from(max_edge),
-            limits.max_source_pixels,
-        ] {
+        let revision = revision(source);
+        for value in revision
+            .into_iter()
+            .chain([u64::from(max_edge), limits.max_source_pixels])
+        {
             digest.update(value.to_le_bytes());
         }
         let key: [u8; 32] = digest.finalize().into();
         let id = u16::from_le_bytes([key[0], key[1]]) % SLOTS;
-        Self {
+        let directory = crate::cache::private_directory(&cache.join("thumbnails"))?;
+        Ok(Self {
             key,
-            path: cache.join("thumbnails").join(format!("{id:03x}.tile")),
+            directory,
+            revision,
+            name: format!("{id:03x}.tile"),
             max_edge,
-        }
+        })
+    }
+
+    pub fn current(&self, source: &File) -> bool {
+        source
+            .metadata()
+            .is_ok_and(|meta| revision(&meta) == self.revision)
     }
 
     pub fn load(&self) -> io::Result<ThumbnailImage> {
         let invalid = || io::Error::other("stale thumbnail");
-        let file = crate::inspector::open_regular(&self.path)?;
-        if file.metadata()?.len() > SLOT_CAP {
+        let file = File::from(openat(
+            &self.directory,
+            self.name.as_str(),
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        let meta = file.metadata()?;
+        if !meta.is_file()
+            || meta.uid() != rustix::process::geteuid().as_raw()
+            || meta.nlink() != 1
+            || meta.len() > SLOT_CAP
+        {
             return Err(invalid());
         }
         let mut reader = BufReader::new(file.take(SLOT_CAP));
@@ -79,7 +109,12 @@ impl Slot {
         })
     }
 
-    pub fn store(&self, image: &ThumbnailImage) -> io::Result<()> {
+    pub fn store(
+        &self,
+        image: &ThumbnailImage,
+        source: &File,
+        permit: &WritePermit,
+    ) -> io::Result<()> {
         if image.width.max(image.height) > 1024 {
             return Ok(());
         }
@@ -89,18 +124,34 @@ impl Slot {
         if HEADER + bytes.len() > SLOT_CAP as usize {
             return Ok(());
         }
-        let parent = self
-            .path
-            .parent()
-            .ok_or_else(|| io::Error::other("missing cache parent"))?;
-        crate::cache::prepare(parent)?;
-        let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+        if !permit.active() {
+            return Ok(());
+        }
+        // Unnamed staging cannot leave debris after a crash. If the filesystem
+        // lacks O_TMPFILE the caller still gets the in-memory thumbnail.
+        let mut staged = File::from(openat(
+            &self.directory,
+            ".",
+            OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?);
         staged.write_all(&self.key)?;
         staged.write_all(&Sha256::digest(&image.bgra_pixels))?;
         staged.write_all(&image.width.to_le_bytes())?;
         staged.write_all(&image.height.to_le_bytes())?;
         staged.write_all(&bytes)?;
-        staged.persist(&self.path).map_err(|e| e.error)?;
+        if !self.current(source) {
+            return Ok(());
+        }
+        permit.publish(|| {
+            let name = self.name.as_str();
+            match unlinkat(&self.directory, name, AtFlags::empty()) {
+                Ok(()) | Err(Errno::NOENT) => {}
+                Err(error) => return Err(error.into()),
+            }
+            linkat(&staged, "", &self.directory, name, AtFlags::EMPTY_PATH)?;
+            Ok(())
+        })?;
         Ok(())
     }
 }
@@ -109,27 +160,80 @@ impl Slot {
 mod tests {
     use super::*;
     #[test]
+    fn revoked_or_changed_sources_do_not_publish_and_replaced_parents_are_not_followed() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path();
+        let file = cache.join("source");
+        fs::write(&file, b"old").unwrap();
+        let source = File::open(&file).unwrap();
+        let limits = ThumbnailLimits::new(1_000_000, 256 * 256);
+        let fresh = || Slot::new(cache, &source.metadata().unwrap(), 200, &limits);
+        let tile = ThumbnailImage {
+            width: 1,
+            height: 1,
+            bgra_pixels: vec![0, 0, 0, 255],
+        };
+        let permit = WritePermit::default();
+        let slot = fresh().unwrap();
+        let pending = permit.clone();
+        permit.revoke();
+        slot.store(&tile, &source, &pending).unwrap();
+        assert!(slot.load().is_err());
+        let next = WritePermit::default();
+        fs::write(&file, b"rewritten").unwrap();
+        assert!(!slot.current(&source));
+        slot.store(&tile, &source, &next).unwrap();
+        assert!(slot.load().is_err());
+
+        let slot = fresh().unwrap();
+        let directory = cache.join("thumbnails");
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+        let moved = cache.join("moved");
+        let target = cache.join("other");
+        fs::create_dir(&target).unwrap();
+        fs::rename(&directory, &moved).unwrap();
+        symlink(&target, &directory).unwrap();
+        assert!(fresh().is_err());
+        slot.store(&tile, &source, &next).unwrap();
+        assert_eq!(slot.load().unwrap(), tile);
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&moved).unwrap().count(), 1);
+        fs::remove_file(&directory).unwrap();
+        fs::create_dir(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(fresh().is_err());
+    }
+
+    #[test]
     fn validates_pixels_and_source_before_reusing_a_slot() {
         let temp = tempfile::tempdir().unwrap();
         let cache = temp.path();
         let file = cache.join("source.png");
         let write = |edge| image::RgbaImage::new(edge, edge).save(&file).unwrap();
         let limits = ThumbnailLimits::new(1_000_000, 256 * 256);
+        let permit = WritePermit::default();
         let load = || {
-            generate_cached_thumbnail(Some(cache), &file, 200, &limits, &CancelFlag::default())
-                .unwrap()
-                .unwrap()
+            generate_cached_thumbnail(
+                Some((cache, &permit)),
+                &file,
+                200,
+                &limits,
+                &CancelFlag::default(),
+            )
+            .unwrap()
+            .unwrap()
         };
         write(60);
         let image = load();
-        let slot = Slot::new(cache, &file.metadata().unwrap(), 200, &limits);
+        let slot = Slot::new(cache, &file.metadata().unwrap(), 200, &limits).unwrap();
         assert_eq!(image, slot.load().unwrap());
-        fs::write(&slot.path, b"incomplete").unwrap();
+        fs::write(cache.join("thumbnails").join(&slot.name), b"incomplete").unwrap();
         assert_eq!(load(), image);
         assert_eq!(slot.load().unwrap(), image);
         write(81);
         assert_eq!(load().width, 81);
-        let mut wrong = Slot::new(cache, &file.metadata().unwrap(), 200, &limits);
+        let mut wrong = Slot::new(cache, &file.metadata().unwrap(), 200, &limits).unwrap();
         wrong.key[2] ^= 1;
         assert!(wrong.load().is_err());
     }

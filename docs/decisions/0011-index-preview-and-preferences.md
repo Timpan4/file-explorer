@@ -16,6 +16,8 @@ For optional PDF, video and audio previews use fixed local tools with typed argu
 
 A session records the split tree, divider positions and tab locks. Old sessions default to side-by-side panels. A separate preferences store owns named layouts, user shortcuts and a bounded list of folder display choices. Global shortcuts are validated before registration. A tab transfer retains the pane, including history, and binds its subscriptions to the new window. One application writer owns session publication. Secondary windows cannot overwrite the primary layout while it is open.
 
+Only use disk tiles in a verified private directory. Pin its directory descriptor for reads and publication. Recheck the open source revision after reading. Keep staging bounded across interruptions and coordinate final publication with revocation when caching is disabled.
+
 ## Consequences
 
 An index has a visible refresh boundary. Native thumbnail and text previews still work without media packages. The user can opt out of extra repository and indexing work.
