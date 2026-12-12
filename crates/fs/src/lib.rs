@@ -58,6 +58,7 @@ pub enum FsError {
     Cancelled,
     Io(std::io::Error),
     Archive {
+        action: &'static str,
         path: std::path::PathBuf,
         reason: Box<dyn std::error::Error + Send + Sync>,
     },
@@ -73,12 +74,12 @@ impl std::fmt::Display for FsError {
         match self {
             Self::Cancelled => formatter.write_str("cancelled"),
             Self::Io(error) => write!(formatter, "{error}"),
-            Self::Archive { path, reason } => {
-                write!(
-                    formatter,
-                    "Could not open archive {}: {reason}",
-                    path.display()
-                )
+            Self::Archive {
+                action,
+                path,
+                reason,
+            } => {
+                write!(formatter, "Could not {action} {}: {reason}", path.display())
             }
             Self::InvalidName(reason) => formatter.write_str(reason),
             Self::AlreadyExists(name) => write!(formatter, "\"{name}\" already exists"),

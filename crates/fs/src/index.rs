@@ -95,7 +95,8 @@ impl Index {
         Ok(dir)
     }
 
-    fn databases(&self) -> Result<Vec<PathBuf>, FsError> {
+    fn databases(&self, cancel: &CancelFlag) -> Result<Vec<PathBuf>, FsError> {
+        check(cancel)?;
         let dir = match fs::read_dir(&self.directory) {
             Ok(dir) => dir,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -103,13 +104,14 @@ impl Index {
         };
         let mut files = Vec::new();
         for entry in dir {
+            check(cancel)?;
             let item = entry?;
             let path = item.path();
             if path.extension().is_some_and(|ext| ext == "sqlite") && item.file_type()?.is_file() {
                 files.push(path);
             }
         }
-        files.sort();
+        // Root summaries and hits are ranked after the scan.
         Ok(files)
     }
 
@@ -131,17 +133,20 @@ impl Index {
         let needle = text.trim().to_lowercase();
         let limit = options.max_results.unwrap_or(500).clamp(1, 5000);
         let mut ranked = TopHits::new(&needle, limit);
-        for path in self.databases()? {
+        for path in self.databases(&cancel)? {
             check(&cancel)?;
             let result = (|| {
                 let mut db = reader(&path)?;
-                let info = summary(&db)?;
-                if !info.root.is_absolute() || self.path(&info.root) != path {
-                    return Err(io::Error::other("invalid index root").into());
-                }
+                check(&cancel)?;
                 let stop = cancel.clone();
                 db.progress_handler(2000, Some(move || stop.load(Ordering::Relaxed)))
                     .map_err(sql)?;
+                let info = summary(&db)?;
+                check(&cancel)?;
+                if !info.root.is_absolute() || self.path(&info.root) != path {
+                    return Err(io::Error::other("invalid index root").into());
+                }
+
                 let rows = lookup(&db, &info.root, &needle, options, limit, &cancel)?;
                 Ok::<_, FsError>((info, rows))
             })();
@@ -161,6 +166,19 @@ impl Index {
     }
 }
 
+// SQLite BINARY compares UTF-8 bytes in scalar order. Carry across a
+// trailing maximum scalar and skip the surrogate range.
+fn prefix_end(needle: &str) -> Option<String> {
+    let mut end = needle.to_owned();
+    while let Some(last) = end.pop() {
+        if last != char::MAX {
+            end.push(char::from_u32(last as u32 + 1).unwrap_or('\u{e000}'));
+            return Some(end);
+        }
+    }
+    None
+}
+
 fn lookup(
     db: &Connection,
     root: &Path,
@@ -173,15 +191,21 @@ fn lookup(
     if needle.is_empty() {
         return Ok(found);
     }
-    let prefix = "SELECT raw, directory FROM entries WHERE name>=?1 AND name<?2
-        AND (?3 OR NOT hidden) AND (?4 OR NOT ignored)";
+    let upper = prefix_end(needle);
+    // Keep the ordinary range fully indexable, even for one-letter queries.
+    let prefix = if upper.is_some() {
+        "SELECT raw, directory FROM entries WHERE name>=?1 AND name<?2
+         AND (?3 OR NOT hidden) AND (?4 OR NOT ignored)"
+    } else {
+        "SELECT raw, directory FROM entries WHERE name>=?1 AND ?2 IS NULL
+         AND (?3 OR NOT hidden) AND (?4 OR NOT ignored)"
+    };
     let substring = "SELECT raw, directory FROM paths JOIN entries ON entries.id=paths.rowid
         WHERE paths MATCH ?1 AND instr(name,?2)!=1 AND (?3 OR NOT hidden) AND (?4 OR NOT ignored)";
-    let upper = format!("{needle}\u{10ffff}");
     let phrase = format!("\"{}\"", needle.replace('"', "\"\""));
     for (statement, a, b) in [
-        (prefix, needle, upper.as_str()),
-        (substring, phrase.as_str(), needle),
+        (prefix, needle, upper.as_deref()),
+        (substring, phrase.as_str(), Some(needle)),
     ] {
         if statement == substring && needle.chars().count() < 3 {
             break;

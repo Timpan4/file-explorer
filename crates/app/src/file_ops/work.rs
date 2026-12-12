@@ -2,10 +2,11 @@
 use super::*;
 use file_explorer_fs::{FsError, batch_rename::Undo as BatchUndo, recovery::TrashEntry};
 
-fn archive_error(path: &Path, error: FsError) -> FsError {
+fn archive_error(action: &'static str, path: &Path, error: FsError) -> FsError {
     match error {
         FsError::Cancelled => error,
         _ => FsError::Archive {
+            action,
             path: path.to_owned(),
             reason: error.into(),
         },
@@ -53,14 +54,18 @@ impl Work {
             }
             Self::Extract(path) => {
                 let out = file_explorer_fs::archive::extract(path, cancel)
-                    .map_err(|error| archive_error(path, error))?;
+                    .map_err(|error| archive_error("extract archive", path, error))?;
                 *log = Some(Undo::archive_output(&out, cancel));
                 affected.extend(out.parent().map(Path::to_owned));
                 Ok(())
             }
             Self::Compress(paths) => {
                 let out = file_explorer_fs::archive::compress(paths, cancel).map_err(|error| {
-                    archive_error(paths.first().map_or(Path::new(""), PathBuf::as_path), error)
+                    archive_error(
+                        "create ZIP from",
+                        paths.first().map_or(Path::new(""), PathBuf::as_path),
+                        error,
+                    )
                 })?;
                 *log = Some(Undo::archive_output(&out, cancel));
                 affected.extend(out.parent().map(Path::to_owned));
@@ -294,8 +299,23 @@ mod tests {
     use super::*;
     #[test]
     fn adding_archive_context_preserves_cancellation() {
+        for action in ["extract archive", "create ZIP from"] {
+            let error = archive_error(
+                action,
+                Path::new("source"),
+                std::io::Error::other("disk").into(),
+            );
+            assert_eq!(
+                error.to_string(),
+                format!("Could not {action} source: disk")
+            );
+        }
         assert!(matches!(
-            archive_error(Path::new("input.zip"), FsError::Cancelled),
+            archive_error(
+                "extract archive",
+                Path::new("input.zip"),
+                FsError::Cancelled
+            ),
             FsError::Cancelled
         ));
     }

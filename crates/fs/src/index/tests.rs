@@ -133,3 +133,31 @@ fn the_limit_follows_ranking_even_when_the_best_prefix_sorts_last() {
         Err(FsError::Cancelled)
     ));
 }
+
+#[test]
+fn prefix_covers_the_last_unicode_scalar_and_unbounded_ranges() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("tree");
+    fs::create_dir(&dir).unwrap();
+    let queries = ["ab", "xyz", "x\u{10ffff}", "\u{d7ff}", "\u{10ffff}"];
+    for needle in queries {
+        fs::write(dir.join(format!("{needle}\u{10ffff}rest")), "").unwrap();
+    }
+    let db = Index::new(&temp.path().join("cache"));
+    db.rebuild(&dir, Arc::default(), |_| {}).unwrap();
+    for needle in queries {
+        let result = db
+            .query(needle, Default::default(), Arc::default())
+            .unwrap();
+        assert_eq!(result.failed, 0);
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(
+            result.hits[0].candidate.file_name,
+            format!("{needle}\u{10ffff}rest")
+        );
+    }
+    assert!(matches!(
+        db.databases(&CancelFlag::new(true)),
+        Err(FsError::Cancelled)
+    ));
+}

@@ -3,7 +3,7 @@ use crate::search::IGNORED_DIRS;
 use std::os::fd::AsRawFd;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const CREATE:&str="
+const CREATE: &str = "
     PRAGMA journal_mode=OFF;
     PRAGMA synchronous=OFF;
     PRAGMA cache_size=-16384;

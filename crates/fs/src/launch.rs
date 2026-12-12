@@ -24,21 +24,37 @@ pub fn resolve(intent: Intent, paths: Vec<PathBuf>) -> Targets {
     };
     let mut by_parent = HashMap::new();
     for path in paths {
-        let show = intent != Intent::Open || !path.is_dir();
-        let (dir, name) =
-            if show && let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-                (parent, Some(name.to_owned()))
+        let metadata = match intent {
+            Intent::Open => path.metadata(),
+            Intent::Reveal | Intent::Properties => path.symlink_metadata(),
+        };
+        let resolved = metadata.and_then(|metadata| {
+            if intent == Intent::Open && metadata.is_dir() {
+                return Ok((path.clone(), None));
+            }
+            // Let the filesystem interpret ".." across symlinks before
+            // choosing the entry to select. A root has no parent.
+            let target = if path.file_name().is_none() {
+                path.canonicalize()?
             } else {
-                (path.as_path(), None)
+                path.clone()
             };
-        if let Err(error) = path.symlink_metadata() {
-            result
-                .errors
-                .push(format!("Cannot open {}. {error}", path.display()));
-            continue;
-        }
-        let index = *by_parent.entry(dir.to_owned()).or_insert_with(|| {
-            result.folders.push((dir.to_owned(), Vec::new()));
+            Ok(match (target.parent(), target.file_name()) {
+                (Some(parent), Some(name)) => (parent.to_owned(), Some(name.to_owned())),
+                _ => (target, None),
+            })
+        });
+        let (dir, name) = match resolved {
+            Ok(target) => target,
+            Err(error) => {
+                result
+                    .errors
+                    .push(format!("Cannot open {}. {error}", path.display()));
+                continue;
+            }
+        };
+        let index = *by_parent.entry(dir.clone()).or_insert_with(|| {
+            result.folders.push((dir, Vec::new()));
             result.folders.len() - 1
         });
         if let Some(name) = name {
@@ -51,6 +67,33 @@ pub fn resolve(intent: Intent, paths: Vec<PathBuf>) -> Targets {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    #[test]
+    fn open_needs_a_target_and_reveal_resolves_trailing_parent_components() {
+        use std::{fs, os::unix::fs::symlink};
+        let root = tempfile::tempdir().unwrap();
+        let link = root.path().join("link");
+        let target = root.path().join("project/sub");
+        symlink(&target, &link).unwrap();
+        let result = resolve(Intent::Open, vec![link.clone()]);
+        assert_eq!(result.errors.len(), 1);
+        assert!(result.folders.is_empty());
+        fs::create_dir_all(&target).unwrap();
+        assert_eq!(
+            resolve(Intent::Open, vec![link.clone()]).folders,
+            [(link.clone(), vec![])]
+        );
+        for intent in [Intent::Reveal, Intent::Properties] {
+            let result = resolve(intent, vec![link.join(".."), "/".into()]);
+            assert!(result.errors.is_empty());
+            assert_eq!(
+                result.folders,
+                [
+                    (root.path().canonicalize().unwrap(), vec!["project".into()]),
+                    ("/".into(), vec![]),
+                ]
+            );
+        }
+    }
     #[test]
     fn reveal_groups_items_and_preserves_links() {
         let dir = tempfile::tempdir().unwrap();

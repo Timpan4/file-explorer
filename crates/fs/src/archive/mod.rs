@@ -236,6 +236,7 @@ impl Stamp {
 impl Key {
     fn error(&self, reason: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> FsError {
         FsError::Archive {
+            action: "open archive",
             path: self.path.clone(),
             reason: reason.into(),
         }

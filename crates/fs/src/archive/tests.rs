@@ -232,7 +232,7 @@ fn fifo_replacing_resolved_archive_is_refused_without_blocking() {
     worker.join().unwrap();
     assert!(matches!(
         result,
-        Some(FsError::Archive { path: rejected, reason })
+        Some(FsError::Archive { path: rejected, reason, .. })
             if rejected == path && reason.to_string().contains("regular file")
     ));
 }
