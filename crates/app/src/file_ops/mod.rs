@@ -206,8 +206,14 @@ impl FileOpsQueue {
         let progress = Arc::new(Mutex::new(None::<TransferProgress>));
         let worker_progress = progress.clone();
         let worker_request = request.clone();
+        let guard = cut.map(|cut| self.cut_guard(cut, cx));
         let worker = cx.background_spawn(async move {
             let execute = move || {
+                // Publication can be revoked while the background executor
+                // hands a dequeued Cut to this transfer thread.
+                if guard.is_some_and(|owned| !owned()) {
+                    cancel.store(true, Ordering::Relaxed);
+                }
                 execute_recoverable(
                     &worker_request,
                     &cancel,

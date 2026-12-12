@@ -2,7 +2,10 @@ pub(crate) use file_explorer_core::clipboard_formats::ClipboardMode;
 use file_explorer_core::{ItemOutcome, ItemReport, TransferKind};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct CutGeneration(u64);
@@ -30,13 +33,13 @@ enum Contents {
 #[derive(Default)]
 pub(crate) struct FileClipboard {
     contents: Option<Contents>,
-    generation: u64,
+    generation: Arc<AtomicU64>,
     pending_cut: Option<CutGeneration>,
 }
 
 impl FileClipboard {
     pub(super) fn capture(&mut self, mode: ClipboardMode, paths: Arc<Vec<PathBuf>>) -> u64 {
-        self.generation += 1;
+        self.generation.fetch_add(1, Ordering::Release);
         self.contents = Some(match mode {
             ClipboardMode::Copy => Contents::Copy(paths),
             ClipboardMode::Cut => Contents::Cut {
@@ -45,15 +48,20 @@ impl FileClipboard {
             },
         });
         self.pending_cut = None;
-        self.generation
+        self.generation()
+    }
+
+    pub(super) fn guard(&self, cut: CutGeneration) -> impl FnOnce() -> bool + Send + use<> {
+        let generation = self.generation.clone();
+        move || generation.load(Ordering::Acquire) == cut.get()
     }
 
     pub(super) fn generation(&self) -> u64 {
-        self.generation
+        self.generation.load(Ordering::Acquire)
     }
 
     pub(super) fn lose_selection(&mut self, generation: u64) -> bool {
-        if self.generation != generation {
+        if self.generation() != generation {
             return false;
         }
         self.pending_cut = None;
@@ -78,7 +86,7 @@ impl FileClipboard {
         match self.contents.as_ref()? {
             Contents::Copy(paths) => Some((TransferKind::Copy, paths.as_ref().clone(), None)),
             Contents::Cut { paths, .. } if self.pending_cut.is_none() => {
-                let cut = CutGeneration(self.generation);
+                let cut = CutGeneration(self.generation());
                 self.pending_cut = Some(cut);
                 Some((TransferKind::Move, paths.as_ref().clone(), Some(cut)))
             }

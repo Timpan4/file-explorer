@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 struct WaitingPaste {
+    pane: WeakEntity<Pane>,
     id: u64,
     generation: u64,
     destination: PathBuf,
@@ -103,6 +104,9 @@ impl FileOpsQueue {
     fn confirm_offer(&mut self, generation: u64, published: bool, cx: &mut Context<Self>) {
         if !published {
             // A stopped adapter may drop the sender without a loss event.
+            if let Some(native) = &self.native {
+                native.adapter.rejected(generation);
+            }
             self.lose_selection(generation, cx);
             return;
         }
@@ -159,6 +163,16 @@ impl FileOpsQueue {
         }
     }
 
+    pub(in crate::file_ops) fn cut_guard(
+        &self,
+        cut: CutGeneration,
+        cx: &Context<Self>,
+    ) -> impl FnOnce() -> bool + Send + use<> {
+        let local = self.clipboard.read(cx).guard(cut);
+        let ownership = self.native.as_ref().map(|n| n.ownership.clone());
+        move || local() && ownership.is_none_or(|o| !o.is_lost(cut.get()))
+    }
+
     pub(in crate::file_ops) fn cut_still_owned(
         &self,
         cut: CutGeneration,
@@ -211,6 +225,7 @@ impl FileOpsQueue {
             && let Some(source) = &native.publishing
         {
             native.waiting.push(WaitingPaste {
+                pane,
                 id,
                 generation: source.generation,
                 destination,
@@ -313,6 +328,26 @@ impl FileOpsQueue {
     }
 
     fn lose_selection(&mut self, generation: u64, cx: &mut Context<Self>) {
+        let waiting = self
+            .native
+            .as_ref()
+            .into_iter()
+            .flat_map(|native| native.waiting.iter())
+            .filter(|w| w.generation == generation)
+            .map(|w| (w.pane.clone(), w.destination.clone()))
+            .collect::<Vec<_>>();
+        for (pane, destination) in waiting {
+            self.report_paste_issue(
+                &pane,
+                &destination,
+                format!(
+                    "Paste into {} failed. The clipboard selection was lost before it was ready.",
+                    destination.display()
+                ),
+                true,
+                cx,
+            );
+        }
         self.cancel_waiters(generation, cx);
         if let Some(native) = &mut self.native
             && native.source(generation).is_some()
@@ -404,5 +439,38 @@ impl FileOpsQueue {
             self.issues.push(message);
             cx.notify();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::file_ops::FileClipboard;
+    #[gpui_kit::test]
+    async fn revoked_after_dequeue_never_starts_a_move(cx: &mut gpui_kit::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("keep");
+        let target = dir.path().join("to");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(&source, "original").unwrap();
+        let (native, recorder) = NativeClipboard::recording();
+        cx.update(|cx| cx.set_global(native));
+        cx.executor().allow_parking();
+        let clipboard = cx.new(|_| FileClipboard::default());
+        let queue = cx.new(|cx| FileOpsQueue::new(clipboard, cx));
+        queue.update(cx, |queue, cx| {
+            queue.capture(ClipboardMode::Cut, vec![source.clone()], cx)
+        });
+        cx.run_until_parked();
+        queue.update(cx, |queue, cx| {
+            let job = queue.local_paste(target.clone(), cx).unwrap();
+            queue.push(job, cx);
+            assert_eq!(queue.transfers_started(), 1);
+            // The test executor cannot run the spawned task inside this update.
+            recorder.lose_selection(recorder.active_generation().unwrap());
+        });
+        cx.condition(&queue, |queue, _| !queue.is_busy()).await;
+        assert_eq!(std::fs::read(source).unwrap(), b"original");
+        assert!(!target.join("keep").exists());
     }
 }

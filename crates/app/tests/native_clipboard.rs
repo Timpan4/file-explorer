@@ -611,6 +611,7 @@ async fn a_closed_confirmation_cancels_waiting_and_later_speculative_cut_pastes(
     let source = folders.write("keep.txt");
     let (ws, recorder, cx) = open_recorded(cx, &folders.source);
     let release = recorder.pause_next_offer();
+    let issues = errors(&ws, cx);
     cx.simulate_keystrokes("home ctrl-x");
     cx.run_until_parked();
     navigate(&ws, &folders.destination, cx);
@@ -620,6 +621,13 @@ async fn a_closed_confirmation_cancels_waiting_and_later_speculative_cut_pastes(
     assert!(cx.update(|_, cx| queue.read(cx).is_busy()));
     drop(release);
     cx.condition(&queue, |queue, _| !queue.is_busy()).await;
+    assert!(recorder.active_generation().is_none());
+    assert!(
+        issues
+            .borrow()
+            .iter()
+            .any(|e| e.contains("selection was lost"))
+    );
     cx.simulate_keystrokes("ctrl-v");
     cx.run_until_parked();
     cx.condition(&queue, |queue, _| !queue.is_busy()).await;

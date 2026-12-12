@@ -111,6 +111,7 @@ impl Source {
 trait Adapter: Send + Sync {
     fn offer(&self, source: Source, initial: Arc<ClipboardPayloads>) -> oneshot::Receiver<()>;
     fn available(&self) -> bool;
+    fn rejected(&self, _generation: u64) {}
     fn receive(
         &self,
         request: ReadRequest,
@@ -152,7 +153,9 @@ impl NativeClipboard {
         Self::connect_display(cx)
     }
 
-    /// Connect to WAYLAND_DISPLAY explicitly, including on an offscreen GPUI host.
+    /// Start a worker for WAYLAND_DISPLAY, including on an offscreen GPUI host.
+    /// The connection is asynchronous. Success here means the worker started.
+    /// A later connection failure disables native exchange and keeps local paste.
     #[cfg(target_os = "linux")]
     pub fn connect_display(cx: &gpui_kit::App) -> io::Result<Self> {
         let (ownership, losses) = Self::ownership_channel();
@@ -296,6 +299,10 @@ impl ClipboardRecorder {
 }
 
 impl Adapter for ClipboardRecorder {
+    fn rejected(&self, generation: u64) {
+        self.lose_selection(generation);
+    }
+
     fn offer(&self, source: Source, initial: Arc<ClipboardPayloads>) -> oneshot::Receiver<()> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.selection += 1;
