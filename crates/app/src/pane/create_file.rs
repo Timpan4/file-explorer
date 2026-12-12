@@ -3,6 +3,7 @@ use file_explorer_fs::{self as fs, FsError};
 use gpui_kit::{AppContext as _, Context, Task, Window};
 use std::ffi::OsString;
 use std::path::Path;
+type Create = fn(&Path) -> Result<(String, Option<fs::recovery::EntryEdit>), FsError>;
 
 impl Pane {
     /// Creates an empty file, selects it once listed, and starts inline rename.
@@ -11,12 +12,12 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<String, FsError>> {
-        self.create_entry(fs::create_file, window, cx)
+        self.create_entry(fs::recovery::EntryEdit::create_file, window, cx)
     }
 
     pub(super) fn create_entry(
         &mut self,
-        create: fn(&Path) -> Result<String, FsError>,
+        create: Create,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<String, FsError>> {
@@ -40,12 +41,7 @@ impl Pane {
         cx.spawn(async move |this, cx| {
             let (name, edit) = {
                 let dir = dir.clone();
-                cx.background_spawn(async move {
-                    let name = create(&dir)?;
-                    let edit = fs::recovery::EntryEdit::record(&dir.join(&name), None);
-                    Ok::<_, FsError>((name, edit))
-                })
-                .await?
+                cx.background_spawn(async move { create(&dir) }).await?
             };
             if let Some(queue) = queue {
                 queue.update(cx, |queue, cx| queue.record_edit(edit, cx));

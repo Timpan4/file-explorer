@@ -83,6 +83,38 @@ fn restore_refuses_overwrite_and_empty_checks_the_snapshot() {
         listed().purge().unwrap();
         assert!(!nested.exists());
 
+        fs::create_dir(&tree).unwrap();
+        fs::write(tree.join("one"), "data").unwrap();
+        fs::hard_link(tree.join("one"), tree.join("two")).unwrap();
+        fs::hard_link(tree.join("one"), dir.join("external")).unwrap();
+        trash::delete(&tree).unwrap();
+        let aliases = listed();
+        assert_eq!(aliases.purge_blocker(), None);
+        aliases.purge().unwrap();
+        assert!(!dir.join("Trash/files/tree").exists());
+        assert_eq!(fs::read(dir.join("external")).unwrap(), b"data");
+
+        if !rustix::process::geteuid().is_root() {
+            use std::os::unix::fs::PermissionsExt;
+            fs::create_dir_all(tree.join("a")).unwrap();
+            fs::write(tree.join("a/read-only"), "leave").unwrap();
+            fs::write(tree.join("z"), "also leave").unwrap();
+            fs::set_permissions(tree.join("a"), fs::Permissions::from_mode(0o555)).unwrap();
+            trash::delete(&tree).unwrap();
+            let blocked = listed();
+            assert!(
+                blocked
+                    .purge_blocker()
+                    .is_some_and(|s| s.contains("not writable"))
+            );
+            assert!(blocked.purge().is_err());
+            let payload = dir.join("Trash/files/tree");
+            assert_eq!(fs::read(payload.join("z")).unwrap(), b"also leave");
+            assert_eq!(fs::read(payload.join("a/read-only")).unwrap(), b"leave");
+            fs::set_permissions(payload.join("a"), fs::Permissions::from_mode(0o755)).unwrap();
+            listed().purge().unwrap();
+        }
+
         // The original parent can change without altering the payload in Trash.
         let original = dir.join("original");
         fs::create_dir(&original).unwrap();

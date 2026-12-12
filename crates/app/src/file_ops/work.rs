@@ -97,7 +97,10 @@ impl Work {
                     if cancel.load(Ordering::Relaxed) {
                         return Err(FsError::Cancelled);
                     }
-                    entry.purge().map_err(|error| {
+                    entry.purge_with_cancel(cancel).map_err(|error| {
+                        if matches!(error, FsError::Cancelled) {
+                            return error;
+                        }
                         FsError::Trash(format!(
                             "Cannot remove {} from Trash. {error}",
                             entry.original().display()

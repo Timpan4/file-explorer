@@ -232,9 +232,7 @@ impl Pane {
                     request.new_name.clone(),
                 );
                 cx.background_spawn(async move {
-                    let target = fs::rename(&dir, &old_name, &new_name)?;
-                    let edit = fs::recovery::EntryEdit::record(&target, Some(dir.join(&old_name)));
-                    Ok((target, edit))
+                    fs::recovery::EntryEdit::rename(&dir, &old_name, &new_name)
                 })
                 .await
             };

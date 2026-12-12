@@ -38,6 +38,7 @@ struct Trash {
     focus: FocusHandle,
     queue: Entity<FileOpsQueue>,
     items: Vec<TrashEntry>,
+    purgeable: usize,
     message: Option<String>,
     selected: Option<usize>,
     scroll: UniformListScrollHandle,
@@ -57,6 +58,16 @@ impl Trash {
                 match result {
                     Ok(items) => {
                         this.message = items.is_empty().then(|| "Trash is empty".into());
+                        this.purgeable = items
+                            .iter()
+                            .filter(|item| item.purge_blocker().is_none())
+                            .count();
+                        if this.purgeable < items.len() {
+                            this.message = Some(format!(
+                                "{} items cannot be emptied. They can still be restored.",
+                                items.len() - this.purgeable
+                            ));
+                        }
                         this.items = items;
                     }
                     Err(e) => this.message = Some(format!("Cannot open Trash. {e}")),
@@ -70,6 +81,7 @@ impl Trash {
             focus,
             queue,
             items: Vec::new(),
+            purgeable: 0,
             message: Some("Reading Trash…".into()),
             selected: None,
             scroll: UniformListScrollHandle::new(),
@@ -102,13 +114,16 @@ impl Trash {
     }
 
     fn ask(&mut self, cx: &mut Context<Self>) {
-        self.confirming = !self.items.is_empty() && !self.queue.read(cx).is_busy();
+        self.confirming = self.purgeable > 0 && !self.queue.read(cx).is_busy();
         cx.notify();
     }
 
     fn empty(&mut self, cx: &mut Context<Self>) {
         if self.confirming && !self.queue.read(cx).is_busy() {
-            let items = std::mem::take(&mut self.items);
+            let items = std::mem::take(&mut self.items)
+                .into_iter()
+                .filter(|item| item.purge_blocker().is_none())
+                .collect();
             self.queue
                 .update(cx, |queue, cx| queue.work(Work::Empty(items), cx));
             cx.emit(OverlayEvent::Dismiss { refocus: true });
@@ -148,7 +163,12 @@ impl Trash {
         )
         .child(div().max_w(relative(0.45)).truncate().child(name))
         .child(div().flex_1().min_w_0().truncate().text_xs().child(parent))
-        .child(div().text_xs().child(date))
+        .child(
+            div().text_xs().child(
+                item.purge_blocker()
+                    .map_or(date, |reason| format!("Restore only · {reason}")),
+            ),
+        )
         .on_click(cx.listener(move |this, _, _, cx| {
             this.selected = Some(i);
             cx.notify();
@@ -188,7 +208,7 @@ impl Render for Trash {
                                 .text_sm()
                                 .text_color(cx.theme().danger)
                                 .child(format!(
-                                    "Permanently remove these {count} items? This cannot be undone."
+                                    "Permanently remove {} items? {} will remain in Trash. This cannot be undone.", self.purgeable, count - self.purgeable
                                 )),
                         )
                         .child(
@@ -244,7 +264,7 @@ impl Render for Trash {
                                         .small()
                                         .ghost()
                                         .label("Empty Trash   Ctrl+E")
-                                        .disabled(busy || count == 0)
+                                        .disabled(busy || self.purgeable == 0)
                                         .on_click(cx.listener(|this, _, _, cx| this.ask(cx))),
                                 )
                                 .child(div().flex_1())

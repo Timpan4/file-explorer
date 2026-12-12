@@ -1,9 +1,12 @@
 //! Snapshots of XDG Trash records and in-memory undo for file operations.
 mod bin;
 pub(crate) mod guarded;
+mod inline;
+mod purge;
 use crate::transfer::publish::{fd_path, rename_noreplace};
 use crate::{CancelFlag, FsError};
 pub(crate) use bin::Bin;
+pub use purge::trash_entries;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -19,6 +22,7 @@ pub(crate) struct Stamp {
     len: u64,
     modified: (i64, i64),
     mode: u32,
+    links: u64,
 }
 
 impl Stamp {
@@ -29,6 +33,7 @@ impl Stamp {
             len: meta.len(),
             modified: (meta.mtime(), meta.mtime_nsec()),
             mode: meta.mode(),
+            links: meta.nlink(),
         }
     }
 
@@ -61,6 +66,7 @@ pub struct TrashEntry {
     info_stamp: Stamp,
     stamp: Stamp,
     tree: Option<Arc<BTreeMap<PathBuf, Stamp>>>,
+    purge_blocked: Option<String>,
     original_parent: Option<(u64, u64)>,
 }
 
@@ -93,6 +99,7 @@ impl TrashEntry {
         Some(Self {
             original_parent,
             tree: None,
+            purge_blocked: None,
             info,
             file,
             original,
@@ -156,52 +163,6 @@ impl TrashEntry {
             Ok(())
         })
     }
-
-    /// The caller confirms the displayed snapshot before invoking this.
-    pub fn purge(&self) -> Result<(), FsError> {
-        self.verify()?;
-        let (_files, source) = guarded::target(&self.file, false)?;
-        let cancel = CancelFlag::default();
-        if source.symlink_metadata()?.is_dir() {
-            let tree = self
-                .tree
-                .as_deref()
-                .ok_or_else(|| io::Error::other("cannot verify every item in this folder"))?;
-            verify_tree(&source, tree, false, &cancel)?;
-        }
-        guarded::take(&source, self.stamp, |slot| {
-            self.info_stamp.check(&self.info)?;
-            if let Some(tree) = self.tree.as_deref() {
-                verify_tree(slot, tree, true, &cancel)?;
-                let root = fs::File::open(slot)?;
-                for (relative, stamp) in tree.iter().rev() {
-                    if !relative.as_os_str().is_empty() {
-                        guarded::remove_descendant(&root, relative, *stamp)?;
-                    }
-                }
-                fs::remove_dir(slot)?;
-            } else {
-                fs::remove_file(slot)?;
-            }
-            Ok(())
-        })?;
-        self.remove_info()
-    }
-}
-
-pub fn trash_entries() -> Result<Vec<TrashEntry>, FsError> {
-    let mut entries = records()?;
-    let mut remaining = MAX_STAMPS;
-    for entry in &mut entries {
-        if entry.file.symlink_metadata().is_ok_and(|m| m.is_dir())
-            && remaining > 0
-            && let Ok(tree) = snapshot(&entry.file, remaining, &CancelFlag::default())
-        {
-            remaining -= tree.len();
-            entry.tree = Some(Arc::new(tree));
-        }
-    }
-    Ok(entries)
 }
 
 fn records() -> Result<Vec<TrashEntry>, FsError> {
@@ -225,20 +186,6 @@ pub struct EntryEdit {
     path: PathBuf,
     stamp: Stamp,
     previous: Option<PathBuf>,
-}
-
-impl EntryEdit {
-    pub fn record(path: &Path, previous: Option<PathBuf>) -> Option<Self> {
-        let meta = path.symlink_metadata().ok()?;
-        if previous.is_none() && !(meta.is_dir() || (meta.is_file() && meta.len() == 0)) {
-            return None;
-        }
-        Some(Self {
-            path: path.to_owned(),
-            stamp: Stamp::from(&meta),
-            previous,
-        })
-    }
 }
 
 #[derive(Debug)]

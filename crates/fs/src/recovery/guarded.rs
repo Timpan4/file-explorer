@@ -159,22 +159,8 @@ pub(super) fn remove_descendant(
     root: &File,
     relative: &Path,
     expected: Stamp,
-) -> Result<(), FsError> {
-    use rustix::fs::{ResolveFlags, openat2};
-    let parent = relative
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let dir = File::from(
-        openat2(
-            root,
-            parent,
-            DIRECTORY,
-            Mode::empty(),
-            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
-        )
-        .map_err(io::Error::from)?,
-    );
+) -> Result<Option<Stamp>, FsError> {
+    let dir = descendant_parent(root, relative)?;
     let name = relative
         .file_name()
         .ok_or(FsError::InvalidName("missing entry name"))?;
@@ -185,14 +171,53 @@ pub(super) fn remove_descendant(
     if current.id != expected.id || (!meta.is_dir() && current != expected) {
         return Err(io::Error::other(format!("{} changed in Trash", relative.display())).into());
     }
-    take(&path, current, |slot| {
+    let alias = take(&path, current, |slot| {
+        let alias = if !meta.is_dir() && current.links > 1 {
+            Some(File::from(
+                rustix::fs::open(
+                    slot,
+                    OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(io::Error::from)?,
+            ))
+        } else {
+            None
+        };
         if meta.is_dir() {
             fs::remove_dir(slot)?;
         } else {
             fs::remove_file(slot)?;
         }
-        Ok(())
-    })
+        Ok(alias)
+    })?;
+    let Some(file) = alias else {
+        return Ok(None);
+    };
+    // Moving and unlinking one name changes ctime on every surviving link.
+    let now = Stamp::from(&file.metadata()?);
+    if !now.same_after_move(Stamp {
+        links: current.links - 1,
+        ..current
+    }) {
+        return Err(io::Error::other("a linked file changed in Trash").into());
+    }
+    Ok(Some(now))
+}
+
+pub(super) fn descendant_parent(root: &File, relative: &Path) -> io::Result<File> {
+    use rustix::fs::{ResolveFlags, openat2};
+    let parent = relative
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    Ok(File::from(openat2(
+        root,
+        parent,
+        DIRECTORY,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+    )?))
 }
 
 #[cfg(test)]
