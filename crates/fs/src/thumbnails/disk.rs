@@ -259,7 +259,9 @@ mod tests {
         slot.store(&second, &source, &permit).unwrap();
         assert_eq!(fs::read(&stage).unwrap(), b"stale");
         assert_eq!(slot.load().unwrap(), first);
-        drop(lock);
+        // Parallel tests may fork between locking and close, momentarily
+        // retaining the open file description in a child before exec.
+        lock.unlock().unwrap();
         slot.store(&second, &source, &permit).unwrap();
         assert_eq!(slot.load().unwrap(), second);
         assert!(!stage.exists());
