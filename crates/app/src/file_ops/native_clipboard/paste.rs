@@ -159,6 +159,18 @@ impl FileOpsQueue {
         }
     }
 
+    pub(in crate::file_ops) fn cut_still_owned(
+        &self,
+        cut: CutGeneration,
+        cx: &Context<Self>,
+    ) -> bool {
+        self.clipboard.read(cx).claimed(cut)
+            && !self
+                .native
+                .as_ref()
+                .is_some_and(|n| n.ownership.is_lost(cut.get()))
+    }
+
     fn local_paste(&mut self, destination: PathBuf, cx: &mut Context<Self>) -> Option<Job> {
         let (kind, sources, cut) = self
             .clipboard

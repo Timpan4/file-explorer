@@ -613,6 +613,13 @@ async fn wayland_clipboard_interoperability(cx: &mut TestAppContext) {
     assert!(Command::new(&peer).arg("copy").status().unwrap().success());
     assert_eq!(signals.next().unwrap().unwrap(), "destroyed");
     assert!(Command::new(&peer).arg("copy").status().unwrap().success());
+    let retained = dir.join("retained");
+    fs::create_dir(&retained).unwrap();
+    navigate(&workspace, &retained, cx);
+    cx.simulate_keystrokes("ctrl-v");
+    wait_for_outcome(&workspace, cx).await;
+    assert_eq!(fs::read(retained.join("out file")).unwrap(), b"sent");
+    navigate(&workspace, &files, cx);
     for (format, name, content) in [
         ("gnome", "new file", "copied"),
         ("kde", "move file", "moved"),
@@ -706,4 +713,26 @@ async fn keyboard_undo_applies_to_the_latest_inline_or_archive_operation(cx: &mu
         fs::read(root.join("Trash/files/a (2)/a")).unwrap(),
         b"source"
     );
+}
+
+#[gpui_kit::test]
+async fn first_rename_outcome_can_be_dismissed_from_the_keyboard(cx: &mut TestAppContext) {
+    let folders = Folders::new();
+    fs::write(folders.source.join("original"), b"one").unwrap();
+    let (ws, cx) = open(cx, &folders.source);
+    cx.simulate_keystrokes("down f2");
+    cx.simulate_input("renamed");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(folders.source.join("renamed").exists());
+    assert!(cx.debug_bounds("file-ops-dismiss").is_some());
+    cx.simulate_keystrokes("f6 enter");
+    cx.simulate_event(KeyUpEvent {
+        keystroke: Keystroke::parse("enter").unwrap(),
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("file-ops-dismiss").is_none());
+    cx.simulate_keystrokes("ctrl-z");
+    wait_for_outcome(&ws, cx).await;
+    assert_eq!(fs::read(folders.source.join("original")).unwrap(), b"one");
 }

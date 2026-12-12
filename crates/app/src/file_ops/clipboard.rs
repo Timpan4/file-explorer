@@ -68,6 +68,10 @@ impl FileClipboard {
         matches!(&self.contents, Some(Contents::Cut { markers, .. }) if markers.contains(path))
     }
 
+    pub(super) fn claimed(&self, cut: CutGeneration) -> bool {
+        self.pending_cut == Some(cut)
+    }
+
     pub(super) fn begin_paste(
         &mut self,
     ) -> Option<(TransferKind, Vec<PathBuf>, Option<CutGeneration>)> {

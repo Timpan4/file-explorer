@@ -46,9 +46,7 @@ impl Work {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(FsError::Cancelled);
                 }
-                let changed = entry.apply(*mode).map_err(|error| {
-                    std::io::Error::other(format!("{}: {error}", entry.path.display()))
-                })?;
+                let changed = entry.apply(*mode)?;
                 *log = Some(Undo::permission_change(changed, entry.mode()));
                 affected.extend(entry.path.parent().map(Path::to_owned));
                 Ok(())
@@ -221,6 +219,10 @@ impl FileOpsQueue {
         }
         let cancel = Arc::new(CancelFlag::default());
         let title = work.title();
+        let failure = match &work {
+            Work::Permissions(entry, _) => format!("{title} failed for {}", entry.path.display()),
+            _ => format!("{title} failed"),
+        };
         let revision = self.undo_revision;
         self.auxiliary = Some(Running {
             title,
@@ -314,7 +316,7 @@ impl FileOpsQueue {
                     }
                     Err(error) => {
                         queue.summary.failed += 1;
-                        queue.issues.push(format!("{title} failed. {error}"));
+                        queue.issues.push(format!("{failure}. {error}"));
                         queue.show_details = true;
                     }
                 }

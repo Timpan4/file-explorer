@@ -26,6 +26,8 @@ use wayland_client::globals::Global;
 use wayland_client::protocol::{wl_callback, wl_registry, wl_seat};
 use wayland_client::{Connection, Dispatch, QueueHandle, delegate_noop};
 
+const COMMAND_BATCH: usize = 32;
+
 struct OfferRequest {
     source: Source,
     initial: Arc<ClipboardPayloads>,
@@ -224,10 +226,12 @@ fn run(state: &mut State, wake: &OwnedFd, commands: mpsc::Receiver<Command>) -> 
             state.device = Some(Device::bind(&registry, &state.globals, &handle)?);
             display.sync(&handle, Sync::Device);
         }
+        let mut more = false;
         if state.ready {
             state.expire_offer(Instant::now());
-            if state.process_commands(&commands, &handle).is_break() {
-                return Ok(());
+            match state.process_commands(&commands, &handle) {
+                std::ops::ControlFlow::Break(()) => return Ok(()),
+                std::ops::ControlFlow::Continue(full) => more = full,
             }
         }
         let socket_flags = match queue.flush() {
@@ -238,7 +242,11 @@ fn run(state: &mut State, wake: &OwnedFd, commands: mpsc::Receiver<Command>) -> 
         let Some(guard) = queue.prepare_read() else {
             continue;
         };
-        let timeout = if let Some(offer) = &state.publishing {
+        // A single eventfd wake can cover multiple batches. Check the
+        // display for replies without parking while commands may remain.
+        let timeout = if more {
+            Some(rustix::event::Timespec::default())
+        } else if let Some(offer) = &state.publishing {
             match pipe_io::remaining(offer.deadline) {
                 Ok(wait) => Some(wait),
                 Err(error) if error.kind() == io::ErrorKind::TimedOut => continue,
@@ -337,10 +345,12 @@ impl State {
         &mut self,
         commands: &mpsc::Receiver<Command>,
         handle: &QueueHandle<Self>,
-    ) -> std::ops::ControlFlow<()> {
+    ) -> std::ops::ControlFlow<(), bool> {
         // Only publications need serialization. Keep at most the latest unsent
         // replacement and release all superseded confirmation channels.
-        for command in commands.try_iter() {
+        let mut processed = 0;
+        for command in commands.try_iter().take(COMMAND_BATCH) {
+            processed += 1;
             match command {
                 Command::Offer(request) => {
                     self.queued = Some(request);
@@ -359,7 +369,7 @@ impl State {
             }
         }
         self.publish_next(handle);
-        std::ops::ControlFlow::Continue(())
+        std::ops::ControlFlow::Continue(processed == COMMAND_BATCH)
     }
 
     fn publish_next(&mut self, handle: &QueueHandle<Self>) {
@@ -472,7 +482,17 @@ impl State {
         let Some(offer) = self
             .selection
             .as_ref()
-            .filter(|offer| offer.generation().is_none())
+            // The UI handles current local payloads directly. A rejected
+            // replacement can leave the prior generation on the compositor.
+            .filter(|offer| {
+                offer.generation().is_none_or(|generation| {
+                    self.ownership.is_lost(generation)
+                        && self
+                            .current_source
+                            .as_ref()
+                            .is_some_and(|s| s.source.generation == generation)
+                })
+            })
         else {
             return Ok(None);
         };
@@ -742,7 +762,20 @@ mod tests {
         assert!(receive_gnome(&state, 2).is_empty());
         assert!(state.process_commands(&commands, &handle).is_continue());
         assert_eq!(receive_gnome(&state, 4), b"copy\nfile:///new");
+        for _ in 0..COMMAND_BATCH {
+            sender
+                .send(Command::Read {
+                    request: ReadRequest::Preferred,
+                    deadline: Instant::now() + READ_TIMEOUT,
+                    reply: oneshot::channel().0,
+                })
+                .unwrap();
+        }
         sender.send(Command::Shutdown).unwrap();
+        assert_eq!(
+            state.process_commands(&commands, &handle),
+            std::ops::ControlFlow::Continue(true)
+        );
         assert!(state.process_commands(&commands, &handle).is_break());
         state.cancelled(1);
         state.confirm_selection(Some(4));

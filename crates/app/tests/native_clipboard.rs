@@ -773,3 +773,51 @@ async fn a_waiting_cut_never_adopts_a_foreign_kde_cut(cx: &mut TestAppContext) {
     wait_for_row(&ws, "b", cx).await;
     assert!(local.exists() && !foreign.exists());
 }
+
+#[gpui_kit::test]
+async fn confirmed_cut_is_revoked_while_blocked_by_an_earlier_transfer(cx: &mut TestAppContext) {
+    let folders = Folders::new();
+    let local = folders.write("chosen");
+    let conflict = folders.write("collision");
+    let target = folders.destination.join("collision");
+    fs::write(&target, b"existing").unwrap();
+    let (ws, recorder, cx) = open_recorded(cx, &folders.source);
+    let queue = cx.update(|_, cx| ws.read(cx).file_operations().clone());
+    cx.update(|_, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.enqueue(
+                TransferRequest {
+                    id: 0,
+                    kind: TransferKind::Copy,
+                    sources: vec![conflict],
+                    destination: Some(folders.destination.clone()),
+                },
+                cx,
+            )
+        })
+    });
+    cx.condition(&queue, |q, _| q.conflict() == Some(&target))
+        .await;
+    cx.run_until_parked();
+    let confirm = recorder.pause_next_offer();
+    cx.simulate_keystrokes("home ctrl-x");
+    assert!(cx.update(|_, cx| ws.read(cx).is_cut(&local, cx)));
+    navigate(&ws, &folders.destination, cx);
+    cx.simulate_keystrokes("ctrl-v");
+    confirm.send(()).unwrap();
+    cx.run_until_parked();
+    assert!(recorder.active_generation().is_some());
+    assert!(
+        recorder.active_payloads().is_none(),
+        "the queued Cut was claimed"
+    );
+    recorder.set_foreign(None, Some(b"file:///foreign".to_vec()), None);
+    cx.run_until_parked();
+    let skip = cx.debug_bounds("file-ops-skip").unwrap();
+    cx.simulate_click(skip.center(), Modifiers::none());
+    cx.condition(&queue, |q, _| !q.is_busy()).await;
+    assert_eq!(queue.read_with(cx, |q, _| q.transfers_started()), 1);
+    assert_eq!(fs::read(&local).unwrap(), b"chosen");
+    assert!(!folders.destination.join("chosen").exists());
+    assert_eq!(fs::read(&target).unwrap(), b"existing");
+}

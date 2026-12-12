@@ -166,6 +166,12 @@ impl FileOpsQueue {
         if self.active.is_some() || self.auxiliary.is_some() {
             return;
         }
+        // A Cut can lose ownership behind another job, including a conflict prompt.
+        while let Some(Pending::Job(Job { cut: Some(cut), .. })) = self.pending.front()
+            && !self.cut_still_owned(*cut, cx)
+        {
+            self.pending.pop_front();
+        }
         // A paste still reading the clipboard blocks everything requested after it.
         if !matches!(self.pending.front(), Some(Pending::Job(_))) {
             self.clear_close_request_if_idle();
@@ -413,11 +419,15 @@ impl FileOpsQueue {
         }
     }
 
-    pub(crate) fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active.is_some()
+    fn has_strip(&self) -> bool {
+        self.active.is_some()
             || self.auxiliary.is_some()
             || self.summary != TransferSummary::default()
-        {
+            || (self.undo.is_some() && !self.undo_dismissed)
+    }
+
+    pub(crate) fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_strip() {
             window.focus(&self.focus, cx);
         }
     }
@@ -652,12 +662,7 @@ impl Render for FileOpsQueue {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let glass = Glass::of(cx);
-        let idle = self.active.is_none()
-            && self.auxiliary.is_none()
-            && self.summary == TransferSummary::default()
-            && (self.undo.is_none() || self.undo_dismissed)
-            && !self.close_requested;
-        if idle {
+        if !self.has_strip() && !self.close_requested {
             return div().into_any_element();
         }
         let bar = div()
