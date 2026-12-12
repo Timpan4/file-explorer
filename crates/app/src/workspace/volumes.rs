@@ -134,6 +134,7 @@ impl Workspace {
             Event::Stopped(error) => {
                 self.volumes.busy = false;
                 self.volumes.commands = None;
+                self.set_drives(Vec::new(), cx);
                 self.device_error(format!("Cannot monitor drives. {error}"), cx);
             }
             Event::Prompt {
@@ -342,7 +343,17 @@ mod tests {
         drives(Some("first"), cx);
         cx.update(|_, cx| pane.update(cx, |p, cx| p.select_all(cx)));
         cx.update(|_, cx| assert_eq!(pane.read(cx).selected_paths(), [root.join("old")]));
-        drives(None, cx);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.device_event(Event::Stopped("lost monitor".into()), window, cx)
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let p = pane.read(cx);
+            assert!(p.is_showing_previous_folder());
+            assert!(p.selected_paths().is_empty());
+        });
         std::fs::write(root.join("replacement"), b"").unwrap();
         drives(Some("second"), cx);
         cx.update(|_, cx| pane.update(cx, Pane::refresh));

@@ -236,6 +236,32 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn leaving_a_folder_detaches_a_stalled_walk(cx: &mut TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let other = root.path().join("local");
+        std::fs::create_dir_all(other.join("folder")).unwrap();
+        std::fs::write(other.join("folder/file"), b"local").unwrap();
+        let pane = cx.update(|cx| {
+            cx.set_global(LiveRefresh(false));
+            cx.new(|cx| Pane::new(root.path().to_path_buf(), cx))
+        });
+        cx.run_until_parked();
+        pane.update(cx, |pane, cx| {
+            pane.view.show_folder_sizes = true;
+            let cancel = Arc::new(CancelFlag::default());
+            pane.size_pass = Some(SizePass {
+                cancel: cancel.clone(),
+                _task: cx.spawn(async |_, _| futures::future::pending().await),
+            });
+            pane.navigate(other, cx);
+            assert!(cancel.load(Ordering::Relaxed));
+            assert!(pane.size_pass.is_none());
+        });
+        cx.run_until_parked();
+        cx.update(|cx| assert_eq!(pane.read(cx).entries()[0].dir_size.unwrap().bytes, 5));
+    }
+
+    #[gpui_kit::test]
     fn refreshes_coalesce_behind_a_running_walk(cx: &mut TestAppContext) {
         let root = tempfile::tempdir().unwrap();
         let folder = root.path().join("folder");

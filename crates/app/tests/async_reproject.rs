@@ -176,13 +176,23 @@ fn same_folder_reveal_is_deferred_and_respects_newer_input(cx: &mut TestAppConte
     cx.run_until_parked();
     cx.update(|cx| {
         pane.update(cx, |pane, cx| {
-            assert_eq!(pane.selected_paths(), [target]);
-            pane.reveal_path(dir.path().join("file"), cx);
+            assert_eq!(pane.selected_paths(), [target.clone()]);
             pane.set_filter("hidden", cx);
         })
     });
     cx.run_until_parked();
-    cx.update(|cx| assert_eq!(visible_names(pane.read(cx)), [".hidden"]));
+    pane.update(cx, |pane, cx| {
+        assert_eq!(visible_names(pane), [".hidden"]);
+        pane.reveal_path(dir.path().join("file"), cx);
+        assert!(pane.projection_pending());
+        pane.set_filter("hid", cx);
+        assert_eq!(pane.selected_paths(), [target.clone()]);
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(visible_names(pane.read(cx)), [".hidden"]);
+        assert_eq!(pane.read(cx).selected_paths(), [target]);
+    });
 }
 
 #[gpui_kit::test]

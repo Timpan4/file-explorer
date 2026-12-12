@@ -345,6 +345,12 @@ impl Pane {
                 self.dir().display()
             ));
         }
+        if self.provisional {
+            return Some(format!(
+                "{action} unavailable until {} has finished loading",
+                self.dir().display()
+            ));
+        }
         self.archive_contains(path)
             .then(|| archive_action_error(action, path))
     }
@@ -358,7 +364,7 @@ impl Pane {
     /// Empty while the rows on screen belong to the folder just left, so commands
     /// never act on entries of a folder the address bar no longer shows.
     pub fn selected_paths(&self) -> Vec<PathBuf> {
-        if self.is_showing_previous_folder() {
+        if !self.has_complete_listing() {
             return Vec::new();
         }
         self.selection
@@ -370,7 +376,7 @@ impl Pane {
 
     /// The single entry an inspector shows: the cursor row while it is visible.
     pub fn active_target_path(&self) -> Option<PathBuf> {
-        if self.is_showing_previous_folder() {
+        if !self.has_complete_listing() {
             return None;
         }
         let position = self.selection.cursor_position(&self.rows)?;
@@ -439,7 +445,9 @@ impl Pane {
 
     fn after_navigation(&mut self, cx: &mut Context<Self>) {
         self.selection_revision += 1;
-        self.cancel_folder_sizes();
+        // A disconnected mount can leave its worker blocked in the kernel.
+        // The global read slots still bound it after we leave this folder.
+        self.size_pass = None;
         self.leave_rename(cx);
         self.view.filter.clear();
         if let Some(view) = crate::preferences::folder(self.dir(), cx) {
@@ -473,7 +481,7 @@ impl Pane {
     /// Opens the entry at display position `position`: folders navigate, files go
     /// to the system default application. Rows of the folder just left do not open.
     pub fn open_row(&mut self, position: usize, cx: &mut Context<Self>) {
-        if self.is_showing_previous_folder() {
+        if !self.has_complete_listing() {
             return;
         }
         let Some(&entry) = self.rows.get(position) else {
@@ -614,6 +622,9 @@ impl Pane {
     }
 
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        if !self.has_complete_listing() {
+            return;
+        }
         self.update_selection(|pane| pane.selection.select_all(&pane.rows));
         self.changed(cx);
     }

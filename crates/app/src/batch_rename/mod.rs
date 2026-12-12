@@ -47,7 +47,7 @@ impl Refresh {
                 .map(|index| self.panes.swap_remove(index));
             pane.update(cx, |pane, cx| {
                 if applied
-                    && !pane.is_showing_previous_folder()
+                    && pane.has_complete_listing()
                     && let Some((_, selection, revision)) = previous
                 {
                     pane.refresh_batch_selection_at_revision(selection, revision, cx);
@@ -111,7 +111,7 @@ impl Workspace {
             return;
         }
         let active = pane.read(cx);
-        if active.is_showing_previous_folder() {
+        if !active.has_complete_listing() {
             return;
         }
         let sources: Vec<_> = active
@@ -184,7 +184,7 @@ impl Workspace {
             .into_iter()
             .filter_map(|pane| {
                 let active = pane.read(cx);
-                (active.dir() == dir && !active.is_showing_previous_folder()).then(|| {
+                (active.dir() == dir && active.has_complete_listing()).then(|| {
                     (
                         pane.downgrade(),
                         active.batch_selection(plan),

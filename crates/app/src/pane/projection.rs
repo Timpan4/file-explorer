@@ -133,6 +133,8 @@ impl Pane {
     }
 
     pub(super) fn set_projection(&mut self, projected: Projection) {
+        // A drag can start after a sort was requested but before it commits.
+        self.reproject_generation += 1;
         self.rows = projected.rows;
         self.counts = projected.counts;
         if self.selection != Selection::default() && self.rows.len() != self.listing.entries.len() {
@@ -209,6 +211,30 @@ mod tests {
                     );
                 }
             });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn publication_invalidates_a_drag_started_while_sorting(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a", "b"] {
+            std::fs::write(dir.path().join(name), b"").unwrap();
+        }
+        let pane = cx.update(|cx| {
+            cx.set_global(LiveRefresh(false));
+            cx.new(|cx| Pane::new(dir.path().to_path_buf(), cx))
+        });
+        cx.run_until_parked();
+        let pending = pane.update(cx, |p, cx| {
+            p.sort_by(SortField::Name, cx);
+            assert!(p.projection_pending());
+            (p.selection_scope(), p.rows[0])
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let p = pane.read(cx);
+            assert_ne!(p.rows[0], pending.1);
+            assert_ne!(p.selection_scope(), pending.0);
         });
     }
 

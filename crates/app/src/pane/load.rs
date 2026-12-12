@@ -473,6 +473,12 @@ mod tests {
             pane.apply_preview(0, entries, projected, cx);
             assert!(pane.is_provisional());
             assert_eq!(pane.rows().len(), 256);
+            pane.select_all(cx);
+            assert!(pane.selection().is_empty());
+            pane.click_row(0, false, false, cx);
+            assert!(pane.selected_paths().is_empty());
+            assert!(pane.active_target_path().is_none());
+            assert!(pane.archive_action_error("Trash", pane.dir()).is_some());
             pane.fail_load(0, &std::io::Error::other("enumeration failed").into(), cx);
             assert!(!pane.listing.resolved);
             assert!(pane.rows().is_empty());

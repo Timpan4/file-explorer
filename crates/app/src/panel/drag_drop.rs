@@ -30,7 +30,7 @@ pub(crate) fn drag_row<E: StatefulInteractiveElement>(
     row.on_drag(InternalDrag::new(), move |payload, _, window, cx| {
         let entries = payload.get_or_init(|| {
             let state = pane.read(cx);
-            let indices = if state.is_showing_previous_folder()
+            let indices = if !state.has_complete_listing()
                 || state.entries().get(index as usize).is_none()
                 || state.entry_path(index) != path
             {
@@ -233,7 +233,7 @@ impl DropTarget {
             let state = pane.read(cx);
             pane.entity_id() == self.owner
                 && state.selection_scope() == self.generation
-                && !state.is_showing_previous_folder()
+                && state.has_complete_listing()
         })
     }
 

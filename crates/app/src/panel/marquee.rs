@@ -58,7 +58,7 @@ impl Panel {
         self.marquee = None;
         let pane = self.active_pane().clone();
         let state = pane.read(cx);
-        if state.is_showing_previous_folder() {
+        if !state.has_complete_listing() {
             return;
         }
         let scroll = self.scrolling_area(cx);

@@ -160,7 +160,7 @@ impl Dialog {
                 &mut loading,
                 matches!(pane.load_state(), LoadState::Loading { .. }),
             );
-            if pane.dir() != watched_dir || pane.is_showing_previous_folder() {
+            if pane.dir() != watched_dir || !pane.has_complete_listing() {
                 return;
             }
             if was_loading && matches!(pane.load_state(), LoadState::Ready { .. }) {

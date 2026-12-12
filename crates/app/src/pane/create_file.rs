@@ -21,7 +21,7 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<String, FsError>> {
-        if self.is_showing_previous_folder() {
+        if !self.has_complete_listing() {
             let reason = if self.is_loading() {
                 "wait for the destination to finish loading"
             } else {

@@ -43,7 +43,12 @@ impl Pane {
         let Some(expected) = &self.mount else {
             if let Some(mount) = current {
                 self.mount = Some(mount.clone());
-                if self.stale {
+                if !self.is_deferred() {
+                    // A newly mounted tree can have the same path and names
+                    // as the host folder that used to be visible here.
+                    if self.listing.resolved && self.listing.dir == self.dir() {
+                        self.invalidate_volume(cx);
+                    }
                     self.load(cx);
                 }
             }
@@ -68,20 +73,36 @@ impl Pane {
         }
     }
 
+    fn invalidate_volume(&mut self, cx: &mut Context<Self>) {
+        self.size_pass = None;
+        self.abandon_rename(cx);
+        self.rename_after_load = None;
+        self.selection.clear();
+        self.selection_revision += 1;
+        self.pending_reveal = None;
+        self.select_after_load = None;
+        self.reveal_after_load = None;
+        self.batch_selection = None;
+        self.listing.resolved = false;
+        self.listing.archive = None;
+        self.listing.entries = Default::default();
+        self.rows.clear();
+        self.counts = Default::default();
+        self.git_status.clear();
+        self.watcher = None;
+        self._git = None;
+        self.stale = true;
+        self.provisional = false;
+        self.first_visible = 0;
+        cx.emit(PaneEvent::Navigated);
+    }
+
     /// Only the explicit Refresh action can accept a mount without a saved UUID.
     pub(crate) fn retry(&mut self, cx: &mut Context<Self>) {
         if let Some(current) = self.reconnect.take() {
             self.offline = false;
             self.mount = Some(current);
-            self.selection.clear();
-            self.selection_revision += 1;
-            self.pending_reveal = None;
-            self.select_after_load = None;
-            self.reveal_after_load = None;
-            self.batch_selection = None;
-            self.listing.resolved = false;
-            self.first_visible = 0;
-            cx.emit(PaneEvent::Navigated);
+            self.invalidate_volume(cx);
         }
         self.load(cx);
     }
@@ -91,7 +112,8 @@ impl Pane {
         self._git = None;
         self.member_task = None;
         self.rename_after_load = None;
-        self.leave_rename(cx);
+        self.size_pass = None;
+        self.abandon_rename(cx);
         let reason = io::Error::new(
             io::ErrorKind::NotConnected,
             if self.reconnect.is_some() {
@@ -178,7 +200,17 @@ mod tests {
         });
         cx.run_until_parked();
         pane.update(cx, |p, cx| {
+            p.select_all(cx);
+            assert_eq!(p.selected_paths(), [root.path().join("old")]);
             p.sync_mount(std::slice::from_ref(&hint), cx);
+            assert!(!p.has_complete_listing());
+            assert!(p.rows().is_empty());
+            assert!(p.selected_paths().is_empty());
+        });
+        cx.run_until_parked();
+        pane.update(cx, |p, cx| {
+            assert!(p.has_complete_listing());
+            assert!(p.selected_paths().is_empty());
             p.select_all(cx);
             assert_eq!(p.selected_paths(), [root.path().join("old")]);
             p.sync_mount(&[], cx);

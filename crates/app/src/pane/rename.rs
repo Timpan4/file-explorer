@@ -122,7 +122,7 @@ impl Pane {
             cx.emit(PaneEvent::Failed(message));
             return;
         }
-        if self.is_showing_previous_folder() {
+        if !self.has_complete_listing() {
             return;
         }
         let Some(entry) = self.listing.entries.iter().find(|e| e.raw_name == raw_name) else {
