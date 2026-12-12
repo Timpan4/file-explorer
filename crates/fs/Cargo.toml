@@ -29,9 +29,10 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 git2 = { version = "0.21.0", default-features = false }
 sha2 = "0.11.3"
 rusqlite = { version = "0.44.0", features = ["bundled", "hooks"] }
+rustix = { workspace = true, features = ["event", "process"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["fs", "event", "process"] }
+rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 lzma-rust2 = { version = "=0.25.0", default-features = false, features = ["encoder"] }

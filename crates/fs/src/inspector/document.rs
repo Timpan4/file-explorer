@@ -37,12 +37,25 @@ pub(super) fn preview(
         ));
     }
     let files = archive.files().map_err(io::Error::other)?;
-    while let Some(item) = files.next() {
+    // A worksheet may precede the optional shared strings in the directory.
+    // Keep only its entry, then decode a single bounded body.
+    let mut selected = None;
+    for item in files.by_ref() {
         check(cancel)?;
         let item = item.map_err(io::Error::other)?;
-        if item.name_raw() != part.as_bytes() || item.is_symlink() {
+        if item.is_symlink() {
             continue;
         }
+        if item.name_raw() == part.as_bytes() {
+            selected = Some(item);
+            break;
+        }
+        if part == "xl/sharedStrings.xml" && item.name_raw() == b"xl/worksheets/sheet1.xml" {
+            selected = Some(item);
+        }
+    }
+    if let Some(item) = selected {
+        let worksheet = item.name_raw() == b"xl/worksheets/sheet1.xml";
         let mut reader = item
             .with_reader(files.reader_mut(), Default::default())
             .map_err(io::Error::other)?;
@@ -50,7 +63,7 @@ pub(super) fn preview(
         read_bounded(&mut reader, &mut xml, PART_LIMIT + 1, cancel)?;
         let truncated = xml.len() > PART_LIMIT;
         xml.truncate(PART_LIMIT);
-        return parse(&xml, truncated, limits.max_text_bytes, cancel);
+        return parse(&xml, truncated, limits.max_text_bytes, worksheet, cancel);
     }
     Ok(PreviewContent::Unsupported("no readable text part".into()))
 }
@@ -59,19 +72,19 @@ fn parse(
     xml: &[u8],
     mut truncated: bool,
     limit: usize,
+    worksheet: bool,
     cancel: &CancelFlag,
 ) -> Result<PreviewContent, FsError> {
     let mut reader = Reader::from_reader(xml);
     let mut text = String::new();
     let mut text_depth = 0usize;
+    let text_tag = |name: &[u8]| matches!(name, b"p" | b"h" | b"t") || (worksheet && name == b"v");
     loop {
         check(cancel)?;
         match reader.read_event() {
-            Ok(Event::Start(e)) if matches!(e.local_name().as_ref(), b"p" | b"h" | b"t") => {
-                text_depth += 1
-            }
+            Ok(Event::Start(e)) if text_tag(e.local_name().as_ref()) => text_depth += 1,
             Ok(Event::End(e)) => match e.local_name().as_ref() {
-                b"p" | b"h" | b"t" => {
+                name if text_tag(name) => {
                     text_depth = text_depth.saturating_sub(1);
                     if text_depth == 0 {
                         text.push('\n');
@@ -122,6 +135,34 @@ fn parse(
 mod tests {
     use super::*;
     use std::io::Write;
+    #[test]
+    fn sheet_without_shared_strings_previews_inline_text_and_numbers() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sheet.xlsx");
+        let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+        zip.start_file(
+            "xl/worksheets/sheet1.xml",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(br#"<worksheet><sheetData><row><c t="inlineStr"><is><t>Price</t></is></c><c><v>42.50</v></c></row></sheetData></worksheet>"#).unwrap();
+        zip.finish().unwrap();
+        let result = inspect(
+            &path,
+            &InspectLimits::new(10, 2048, 1024),
+            &CancelFlag::default(),
+        )
+        .unwrap();
+        let PreviewContent::Text {
+            text, truncated, ..
+        } = result.preview
+        else {
+            panic!("no worksheet")
+        };
+        assert_eq!(text, "Price\n42.5");
+        assert!(truncated);
+    }
+
     #[test]
     fn word_document_text_honors_paragraphs_entities_and_budget() {
         let temp = tempfile::tempdir().unwrap();

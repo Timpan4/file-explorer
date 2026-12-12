@@ -4,7 +4,7 @@ This project builds local x86-64 packages for Arch and CachyOS. It does not publ
 
 ## Build from a checkout
 
-Install the tools in the [development workflow](development-workflow.md), Arch's base-devel group, Rust 1.100 or later, Git, desktop-file-utils and the dependencies in the [recipe](../packaging/arch/PKGBUILD.in). Build as an ordinary user. These commands do not call sudo.
+Install the tools in the [development workflow](development-workflow.md), Arch's base-devel group, Rust 1.100 or later, Git, desktop-file-utils and the dependencies in the [recipe](../packaging/arch/PKGBUILD.in). Build as an ordinary user with unprivileged user namespaces available. Package checks exercise actual video, audio and PDF decoding and require bubblewrap, ffmpeg and poppler. These remain optional at runtime. These commands do not call sudo.
 
 ```sh
 bash scripts/build-arch.sh --pkgrel 1
