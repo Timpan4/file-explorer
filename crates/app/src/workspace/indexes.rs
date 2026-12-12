@@ -4,6 +4,16 @@ use super::{
 };
 use crate::search::IndexManager;
 
+fn presets(current: PathBuf, home: PathBuf) -> Vec<(PathBuf, bool)> {
+    let mut actions = Vec::new();
+    for dir in [current, home, PathBuf::from("/")] {
+        if !actions.iter().any(|(path, _)| path == &dir) {
+            actions.push((dir, false));
+        }
+    }
+    actions
+}
+
 impl Workspace {
     pub(super) fn open_index(&mut self, manage: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(manager) = IndexManager::get(cx) else {
@@ -47,17 +57,19 @@ impl Workspace {
                 if this.overlay.is_some() || this.active_pane(cx).read(cx).dir() != folder {
                     return;
                 }
-                let mut actions = vec![
-                    (folder, false),
-                    (file_explorer_fs::home_dir(), false),
-                    (PathBuf::from("/"), false),
-                ];
-                actions.dedup();
+                let mut actions = presets(folder, file_explorer_fs::home_dir());
                 let mut labels = actions
                     .iter()
-                    .map(|(root, _)| format!("Index or refresh    {}", root.display()))
+                    .map(|(root, _)| {
+                        if root == Path::new("/") {
+                            "Index or refresh    /    ·    Index other mounts separately"
+                                .to_string()
+                        } else {
+                            format!("Index or refresh    {}", root.display())
+                        }
+                    })
                     .collect::<Vec<_>>();
-                let mut title = "Search indexes    ·    Names and paths only".to_owned();
+                let mut title = "Search indexes    ·    Names and paths on one mount".to_owned();
                 match catalog {
                     Ok(catalog) => {
                         if catalog.failed != 0 {
@@ -106,5 +118,20 @@ impl Workspace {
             .ok();
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn current_root_is_listed_once_even_when_home_is_elsewhere() {
+        assert_eq!(
+            presets("/".into(), "/home/user".into()),
+            [
+                (PathBuf::from("/"), false),
+                (PathBuf::from("/home/user"), false)
+            ]
+        );
     }
 }

@@ -166,3 +166,65 @@ fn clicking_a_row_reveals_the_hit_it_was_drawn_for(cx: &mut TestAppContext) {
 
     assert_eq!(*revealed.borrow(), [beta]);
 }
+
+#[gpui_kit::test]
+fn indexed_edits_share_one_worker_and_rebuild_failure_keeps_query_status(cx: &mut TestAppContext) {
+    use super::indexed::{IndexManager, install_index};
+    let temp = tempfile::tempdir().unwrap();
+    let cache = temp.path().join("cache");
+    let root = temp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("alpha"), b"").unwrap();
+    let manager = cx.update(|cx| {
+        crate::init(cx);
+        install_index(&cache, cx);
+        IndexManager::get(cx).unwrap()
+    });
+    let index = manager.read_with(cx, |m, _| m.index.clone());
+    index.rebuild(&root, Default::default(), |_| {}).unwrap();
+    let (search, cx) = cx.add_window_view(|w, cx| {
+        Search::build(
+            root.clone(),
+            root.clone(),
+            Some(manager.clone()),
+            "al".into(),
+            w,
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    search.update(cx, |s, cx| {
+        s.query_index(cx);
+        let first = s.generation;
+        for _ in 0..10 {
+            s.toggle_hidden(cx);
+        }
+        assert_eq!(s.generation, first);
+        assert!(s.rank_again);
+        assert!(s.cancel.load(std::sync::atomic::Ordering::Relaxed));
+    });
+    cx.run_until_parked();
+    manager.update(cx, |manager, cx| {
+        assert!(manager.update_root(root.join("missing"), false, cx))
+    });
+    cx.run_until_parked();
+    manager.read_with(cx, |m, _| {
+        assert!(m.failed && m.status.contains("Cannot update"))
+    });
+    search.read_with(cx, |s, _| {
+        assert_eq!(s.hit_paths(), [root.join("alpha")]);
+        assert!(s.status().0.contains("1 match"), "{:?}", s.status());
+    });
+    std::fs::rename(&cache, temp.path().join("previous")).unwrap();
+    std::fs::write(&cache, b"not a directory").unwrap();
+    search.update(cx, |s, cx| s.query_index(cx));
+    cx.run_until_parked();
+    search.read_with(cx, |s, _| {
+        let (status, warning) = s.status();
+        assert!(
+            warning && status.contains("Cannot search index"),
+            "{status}"
+        );
+        assert!(s.hit_paths().is_empty());
+    });
+}

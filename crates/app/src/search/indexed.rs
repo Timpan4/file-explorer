@@ -31,7 +31,7 @@ pub(crate) struct IndexManager {
     pub index: Index,
     job: Option<Job>,
     pub status: String,
-    failed: bool,
+    pub(super) failed: bool,
     revision: u64,
 }
 
@@ -136,8 +136,6 @@ impl Session {
                 if session.revision != state.revision {
                     session.revision = state.revision;
                     search.query_index(cx);
-                } else {
-                    session.status = state.status.clone();
                 }
                 cx.notify();
             }
@@ -167,10 +165,18 @@ impl Search {
     }
 
     pub(super) fn query_index(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = &self.indexed else {
+        let Some(session) = &mut self.indexed else {
             return;
         };
         self.cancel.store(true, Ordering::Relaxed);
+        if self.ranking {
+            // Keep the worker until it completes. Edits replace one pending
+            // query and cannot fill the pool with obsolete SQLite readers.
+            self.rank_again = true;
+            return;
+        }
+        session.status = "Searching…".into();
+        self.rank_again = false;
         self.cancel = Arc::default();
         self.generation += 1;
         let generation = self.generation;
@@ -192,6 +198,11 @@ impl Search {
                 if search.generation != generation {
                     return;
                 }
+                if search.rank_again {
+                    search.ranking = false;
+                    search.query_index(cx);
+                    return;
+                }
                 let Some(session) = &mut search.indexed else {
                     return;
                 };
@@ -206,15 +217,17 @@ impl Search {
                     }) => {
                         let count = roots.iter().map(|s| s.count).sum::<usize>();
                         session.empty = roots.is_empty();
-                        session.status = if manager.running() || manager.failed {
-                            manager.status.clone()
-                        } else if failed > 0 {
+                        session.status = if failed > 0 {
                             if failed == 1 {
                                 "1 index unavailable".into()
                             } else {
                                 format!("{failed} indexes unavailable")
                             }
-                        } else if query.is_empty() && !manager.status.is_empty() {
+                        } else if query.is_empty()
+                            && !manager.running()
+                            && !manager.failed
+                            && !manager.status.is_empty()
+                        {
                             manager.status.clone()
                         } else {
                             format!("{count} indexed · {}", match_count(found.len(), limited))
@@ -225,7 +238,9 @@ impl Search {
                         hits = found;
                     }
                     Err(error) => {
-                        search.walk = Walk::Failed(format!("Cannot search index. {error}"));
+                        session.empty = false;
+                        session.status = format!("Cannot search index. {error}");
+                        search.walk = Walk::Failed(session.status.clone());
                     }
                 }
                 search.apply_rank(generation, query, hits, cx);

@@ -580,6 +580,10 @@ impl Render for Search {
         );
         let (status, warn) = self.status();
         let root = display_path(&self.root, &self.home);
+        let progress = self.indexed.as_ref().and_then(|session| {
+            let manager = session.manager.read(cx);
+            (manager.running() || manager.failed).then(|| (manager.status.clone(), manager.failed))
+        });
         let rebuild = self.indexed.as_ref().map(|session| {
             let running = session.manager.read(cx).running();
             self.render_toggle(
@@ -638,8 +642,16 @@ impl Render for Search {
                                 .min_w_0()
                                 .truncate()
                                 .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(if self.indexed.is_some() {
+                                .text_color(
+                                    if progress.as_ref().is_some_and(|(_, failed)| *failed) {
+                                        theme.warning
+                                    } else {
+                                        theme.muted_foreground
+                                    },
+                                )
+                                .child(if let Some((message, _)) = progress {
+                                    message
+                                } else if self.indexed.is_some() {
                                     format!("All indexes    ·    Here  {root}")
                                 } else {
                                     format!("in {root}")
