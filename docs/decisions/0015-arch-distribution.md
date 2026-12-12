@@ -1,0 +1,15 @@
+# ADR 0015. Arch distribution
+
+Accepted. Extends ADRs 0004 and 0008.
+
+## Context
+
+An executable copied into a home directory has no package ownership or upgrade path. The current desktop choices must remain per user.
+
+## Decision
+
+Build a local Arch package with makepkg from a versioned source snapshot and the workspace lockfile, including the pinned GPUI patch. Use system paths for the binary, desktop entries, icon, FileChooser descriptor, on-demand D-Bus service and documentation. Do not rewrite users' defaults or restart desktop services in a package hook. Provide an explicit, backed-up per-user switch for COSMIC including migration of the old user-local launchers. Never silently remove or replace a separate executable on PATH.
+
+## Consequences
+
+Pacman owns system artifacts, supports local upgrades and can remove them without touching personal state. Verify package contents, program startup, desktop integration and an upgrade in a disposable root before a live install.

@@ -4,46 +4,39 @@ A keyboard-first file explorer for Linux, written in Rust on GPUI through GPUI K
 
 ## Status
 
-The app can:
+The Linux build runs on GPUI Kit 0.13. It opens multiple folders in tabs, reuses the running instance, and supports a separate FileManager1 service and XDG Open and Save dialogs. See the [COSMIC setup and usage guide](docs/cosmic.md).
 
-- browse with tabs, split panels, and a history dropdown. Tabs can be duplicated, locked, and closed in bulk. Middle-click closes a tab.
-- show each panel as a details list or a thumbnail grid, and zoom the grid tiles
-- navigate from a places sidebar, bookmarks, a GoTo bar with recent folders and path completion, and a command palette
-- type a path in the address bar (`~` expands to home), and go back, forward, up, and refresh
-- sort by column, show or hide dotfiles, and filter names by substring or fuzzy match
-- search a folder recursively, and reveal a result in its own folder
-- preview the cursor row in the inspector: text (long lines wrap by default), images (fitted to the dock, with zoom from Fit to 200%), and properties
-- copy, cut, paste, duplicate, and move to trash through a queue with progress, cancel, and a conflict prompt
-- drag rows onto another panel or a folder row to copy them there, and hold Shift when you release to move them. Files dragged in from other applications are copied into the folder they land on.
-- open files with the default application, pick a handler with Open With, and open a terminal in the current folder
-- restore bookmarks and the session (panels, tabs, view mode, and inspector) on the next start
-- follow the system light or dark appearance
-
-Delete moves the selection to the trash immediately. There is no confirmation step yet.
-
-Not built yet: native clipboard formats, a drive-wide index, batch rename, saved layouts, custom themes, confirmation or undo for delete, and keyboard remapping. [ROADMAP.md](ROADMAP.md) tracks each item.
+- Split any panel right or down, drag dividers, move tabs between panels and windows, and save named layouts.
+- Browse with a keyboard, mouse navigation buttons, a places sidebar, bookmarks, recent folders, a command palette and a GoTo bar.
+- Choose details or a zoomable grid. The app remembers folder views, follows the desktop appearance and shows Git status.
+- Search the current tree on demand, or search local indexes across chosen roots.
+- Preview text, images, documents, PDF pages, video frames and audio waveforms. Inspect ownership, change permissions and calculate SHA-256.
+- Copy, move, duplicate, rename, batch rename, resolve conflicts and undo the last supported change. Delete moves items to Trash. Browse Trash to restore an entry or confirm emptying it.
+- Use native Wayland clipboard formats and drag files into and out of the app.
+- Browse ZIP and TAR archives, open read-only member copies, extract to a fresh folder and create ZIPs.
+- Manage removable drives and connect to SFTP and SMB servers through GIO.
 
 ## Build and run
 
-Install a stable Rust toolchain with `rustfmt` and `clippy`. The workspace uses Rust edition 2024.
+Install a stable Rust toolchain with `rustfmt` and `clippy`. The workspace uses Rust edition 2024 and requires Rust 1.100 or later.
 
 Install the system packages for your distribution.
 
 Arch:
 
 ```sh
-sudo pacman -S wayland libxkbcommon vulkan-icd-loader fontconfig glib2
+sudo pacman -S wayland libxkbcommon vulkan-icd-loader fontconfig glib2 pango cairo
 ```
 
 Debian and Ubuntu:
 
 ```sh
-sudo apt-get install libwayland-dev libxkbcommon-x11-dev libvulkan-dev libfontconfig-dev libxcb1-dev libglib2.0-dev
+sudo apt-get install libwayland-dev libxkbcommon-x11-dev libvulkan-dev libfontconfig-dev libxcb1-dev libglib2.0-dev libpango1.0-dev libcairo2-dev
 ```
 
 The Ubuntu CI job also installs `libx11-xcb-dev`, `libssl-dev`, and `pkg-config`.
 
-Run the app with an optional folder. Without one, or when the path does not exist, it opens your home folder.
+Run the app with one or more folders or local file URIs. With no arguments it restores the saved session, falling back to the home folder.
 
 ```sh
 cargo run --release -p file-explorer -- ~/some/folder
@@ -59,34 +52,20 @@ cargo test --workspace
 
 ## Install on Linux
 
-The desktop entry in `packaging/linux/file-explorer.desktop` adds File Explorer to your application launcher and makes it a handler for folders. Its `Exec` line runs `file-explorer` from `PATH`, so install the binary first.
+On Arch or CachyOS, see [building and upgrading the pacman package](docs/release.md). Build it locally as an ordinary user.
 
-1. Install the binary into `~/.cargo/bin`. A rustup shell setup adds that directory to `PATH`, but a desktop session can start without it. Launchers need `file-explorer` on the session's `PATH`.
+```sh
+bash scripts/build-arch.sh --pkgrel 1
+```
 
-   ```sh
-   cargo install --path crates/app --locked
-   ```
+The [COSMIC setup guide](docs/cosmic.md) covers per-user opt-in, migration from the earlier Cargo installation and rollback. Other distributions can use the user-local installer below.
 
-2. Install the desktop entry:
+```sh
+cargo build --release --locked -p file-explorer
+bash scripts/install-cosmic.sh --stage target/cosmic-preview
+```
 
-   ```sh
-   mkdir -p ~/.local/share/applications
-   cp packaging/linux/file-explorer.desktop ~/.local/share/applications/
-   update-desktop-database ~/.local/share/applications
-   ```
-
-   `update-desktop-database` is optional. It refreshes the launcher's index so the entry appears without a re-login.
-
-3. Make File Explorer the default handler for folders:
-
-   ```sh
-   xdg-mime default file-explorer.desktop inode/directory
-   xdg-mime query default inode/directory
-   ```
-
-   The first command writes your choice to `~/.config/mimeapps.list`. The second prints `file-explorer.desktop` when it took effect.
-
-The app opens the first path it receives. It does not open several folders at once yet.
+The staging directory must be new. To install for the current desktop user, run `bash scripts/install-cosmic.sh --install`. It backs up existing files, sets the folder association and configures the optional desktop and portal services for the next login. No services are restarted. The [COSMIC guide](docs/cosmic.md) covers dependencies, activation, rollback and limitations.
 
 ## Screenshots without a desktop
 
@@ -149,6 +128,11 @@ Keys that act on the file list apply only when the list has focus and no text fi
 | Ctrl+L | Focus the address bar |
 | Ctrl+F | Focus the filter |
 | Ctrl+Shift+F | Search in the folder |
+| Ctrl+Alt+F | Search indexed folders |
+| Ctrl+Alt+I | Add, refresh or forget indexes |
+| Ctrl+Shift+M | Manage drives |
+| Ctrl+K | Connect to a server |
+| Ctrl+, | Settings and keyboard shortcuts |
 | Ctrl+Shift+P | Command palette |
 | Ctrl+B | Add or remove a bookmark for the current folder |
 | Ctrl+I | Show or hide the inspector |
@@ -158,8 +142,15 @@ Keys that act on the file list apply only when the list has focus and no text fi
 
 | Keys | Action |
 | --- | --- |
-| F2 | Rename |
-| Delete | Move the selection to the trash |
+| F2 | Rename one file or batch rename the selection |
+| Delete | Move the selection to Trash |
+| Ctrl+Z | Undo the last supported operation |
+| Ctrl+Shift+Delete | Browse Trash |
+| Ctrl+Alt+Z | Create a ZIP |
+| Ctrl+Alt+E | Extract an archive |
+| Ctrl+Alt+H | Calculate SHA-256, then copy it on the next press |
+| Ctrl+Alt+P | Edit three octal permission digits |
+| Ctrl+Alt+X | Toggle owner execute permission |
 | Ctrl+Shift+N | New folder |
 | Ctrl+Alt+N | New file |
 | Ctrl+C, Ctrl+X, Ctrl+V | Copy, cut, and paste |
@@ -172,7 +163,15 @@ Keys that act on the file list apply only when the list has focus and no text fi
 
 | Keys | Action |
 | --- | --- |
+| Ctrl+N | New window |
+| Ctrl+Shift+Q | Quit and retain all open windows for the next launch |
 | Ctrl+T, Ctrl+W | New tab and close tab |
+| Ctrl+Alt+W | Detach the current tab |
+| Ctrl+Alt+T | Move tab to next panel |
+| Ctrl+Shift+Page Up / Page Down | Move tab left / right |
+| Ctrl+Alt+Right / Down | Split the active panel right / below |
+| Ctrl+Alt+= / - | Enlarge / shrink the active panel |
+| Ctrl+Alt+L | Save, restore or remove a layout |
 | Ctrl+Tab, Ctrl+Shift+Tab | Next and previous tab |
 | Ctrl+Shift+D | Duplicate the tab |
 | Ctrl+Shift+L | Lock or unlock the tab |
@@ -192,8 +191,9 @@ Keys that act on the file list apply only when the list has focus and no text fi
 | --- | --- |
 | Alt+I | Toggle ignored files |
 | Alt+H | Toggle hidden files |
+| Alt+R | Index the current folder or stop the running index update in indexed search |
 
-With the mouse, click selects, Ctrl+click toggles a row, Shift+click extends the selection, and double-click opens. Right-click opens the context menu. Middle-click closes a tab.
+With the mouse, click selects, Ctrl+click toggles a row, Shift+click extends the selection, and double-click opens. Right-click opens the context menu. Middle-click closes an unlocked tab. Drag a tab to another strip to move it. Click blank space to deselect or drag a selection rectangle.
 
 ## Crates
 
@@ -211,4 +211,5 @@ See the [architecture blueprint](docs/architecture-blueprint.md) for ownership a
 - [Docs index](docs/README.md)
 - [Design brief](DESIGN.md)
 - [Roadmap](ROADMAP.md) and [TODOs](TODOS.md)
-- [Release readiness](docs/release.md)
+- [Arch packages and release checks](docs/release.md)
+- [Performance measurements](docs/performance.md)

@@ -1,30 +1,48 @@
-# Releases
+# Building and upgrading the Arch package
 
-The project does not publish release artifacts yet. The release process is not defined. This page lists the readiness gate that a release candidate must pass, and it will gain a maintainer flow once the distribution format is chosen.
+This project builds local x86-64 packages for Arch and CachyOS. It does not publish binaries or install a repository. The binary uses the host's makepkg compiler flags. A package built with a machine-specific CPU target belongs on that machine.
 
-## Release readiness
+## Build from a checkout
 
-A release candidate should have:
+Install the tools in the [development workflow](development-workflow.md), Arch's base-devel group, Rust 1.100 or later, Git, desktop-file-utils and the dependencies in the [recipe](../packaging/arch/PKGBUILD.in). Build as an ordinary user. These commands do not call sudo.
 
-- passing `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`
-- a passing release build: `cargo build --release -p file-explorer`
-- a passing `desktop-file-validate packaging/linux/file-explorer.desktop` when the desktop entry changed (the tool comes from the `desktop-file-utils` package)
-- a manual smoke test of the app on Linux, using the flow in [development workflow](development-workflow.md#manual-smoke-areas)
-- updated [roadmap](../ROADMAP.md) and [TODO](../TODOS.md) tracking for completed scope
-- no known navigation, refresh, or file-operation regressions
+```sh
+bash scripts/build-arch.sh --pkgrel 1
+bash scripts/build-arch.sh --pkgrel 2 --offline
+```
 
-## Publishing checklist
+The script generates a source archive, a checksummed PKGBUILD, .SRCINFO and the package under `target/arch/file-explorer-<version>-<release>/`. The app version, Git commit count and abbreviated HEAD identify the base. The archive includes current edits, new Rust source, the root Cargo.lock, the vendored GPUI patch, desktop files, the user installer and installed documentation. Use a new pkgrel for revised snapshots of one base. The script gives every build a separate target directory because normalized archive timestamps cannot tell Cargo which files changed. Keep the previous package for rollback. The output directory must be new.
 
-Before a release is published:
+Use `--source-only` to prepare a source archive and recipe for inspection. Run makepkg in that directory to build independently of the checkout. The prepare step fetches locked host dependencies. With a populated registry cache, `--offline` keeps that step offline too. Compilation and workspace tests always use Cargo's frozen mode. Checks include desktop entry validation. The recipe follows [PKGBUILD](https://man.archlinux.org/man/PKGBUILD.5.en) and [makepkg](https://man.archlinux.org/man/makepkg.8.en).
 
-- Confirm the release build starts and opens a normal folder.
-- Confirm navigation works in the home folder and in a large folder.
-- Confirm trash and new-folder actions behave as expected if they changed.
-- Confirm a missing or unreadable folder shows an error that names the folder.
-- Confirm no debug-only setting is enabled by default.
+## Verify both packages
 
-## Linux packaging
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+bash scripts/test-arch.sh /path/to/older.pkg.tar.zst /path/to/newer.pkg.tar.zst
+```
 
-The desktop entry is at `packaging/linux/file-explorer.desktop`. It runs `file-explorer` from `PATH`, and it declares `inode/directory` as its folder MIME type. The [README](../README.md#install-on-linux) has the install steps: `cargo install`, copying the entry into `~/.local/share/applications/`, and `xdg-mime default file-explorer.desktop inode/directory`.
+Use the [COSMIC verification dependencies](cosmic.md#isolated-verification) plus fakeroot, bubblewrap with read-only overlays, Mesa and vulkan-swrast. The test checks installed dependencies, then runs pacman against a temporary database and filesystem. It compares both installed binaries to the archives and checks the upgrade log. The upgraded package is overlaid on /usr in a private namespace for desktop, picker, drag, multi-window and user migration tests. Finally the test downgrades and removes the package in the disposable root. No desktop service or package manager on the running desktop is restarted.
 
-The packaging format is not chosen. The Windows and macOS builds are not decided either.
+Before distributing any build, also check [performance](performance.md), run the [manual smoke tests](development-workflow.md#manual-smoke-areas) and review unresolved work in [the backlog](backlog.md). Test drives, portal clients and the target compositor on real hardware. Windows packaging is a separate project.
+
+## Install, upgrade and roll back
+
+Inspect the package with `pacman -Qip` and `pacman -Qlp`. Install or upgrade the chosen local archive with [pacman](https://man.archlinux.org/man/pacman.8.en).
+
+```sh
+sudo pacman -U /path/to/file-explorer.pkg.tar.zst
+bash /usr/share/file-explorer/install-cosmic.sh --package
+```
+
+For an existing home-directory install, use `--package --migrate` in the second command. Run it as the desktop user. The helper backs up and retires local files that would shadow pacman's copies. It refuses to retire an unrecognized local binary. It sets only this user's directory handler, COSMIC autostart and file chooser preference. Subsequent upgrades need only the pacman step. No install hook changes user defaults or restarts services. Finish transfers and restart Explorer and its helpers or log out and back in to pick up a new binary. See the [COSMIC guide](cosmic.md).
+
+To return to an earlier package, pass its archive to `sudo pacman -U`. To undo the desktop switch, run the following command before uninstalling. Supply the backup directory printed at adoption.
+
+```sh
+bash /usr/share/file-explorer/install-cosmic.sh --restore /absolute/path/to/before.XXXXXXXX
+```
+
+Restoring checks the current files against their post-install hashes first. A mismatch stops the restore before any replacement. Review later edits and merge them manually if needed. Session, bookmark and preference backups are kept separately from that restore. Remove the system package with `sudo pacman -R file-explorer` when no user depends on it. Keep COSMIC Files for the desktop applet.

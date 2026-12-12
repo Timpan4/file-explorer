@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=File Explorer desktop integration
+Comment=Open folders, reveal items and show properties in File Explorer
+Exec=file-explorer --desktop-service
+NoDisplay=true
+OnlyShowIn=COSMIC;
+Terminal=false

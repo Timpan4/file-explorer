@@ -4,6 +4,8 @@ Documentation for the Linux-first file explorer built on GPUI. Read the product 
 
 ## Start here
 
+- [COSMIC setup, usage and isolated integration tests](cosmic.md)
+
 - [Product vision](product-vision.md): identity, UX posture, performance posture, and safety.
 - [Architecture blueprint](architecture-blueprint.md): crate boundaries, state ownership, listing, and stale-result handling.
 - [Design brief](../DESIGN.md): visual and interaction authority.
@@ -23,7 +25,9 @@ Documentation for the Linux-first file explorer built on GPUI. Read the product 
 
 - [Roadmap](../ROADMAP.md): feature order, phases, budgets, and non-negotiables.
 - [TODOs](../TODOS.md): near-term backlog.
-- [Release flow](release.md): the release readiness gate. The release process is not defined yet.
+- [Arch packaging, upgrades and rollback](release.md)
+- [Release performance measurements](performance.md)
+- [GitHub backlog review](backlog.md)
 
 ## Shortcuts
 

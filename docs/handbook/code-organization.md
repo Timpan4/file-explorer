@@ -26,16 +26,23 @@ Blocking filesystem IO, called from background tasks. It depends on `file-explor
 
 The GPUI app: views, actions, key bindings, and background task orchestration.
 
-- `main.rs`: the binary. Opens the window on the start folder.
+- `main.rs` and `desktop_bus.rs` start Explorer and route desktop requests.
 - `lib.rs`: the library surface. `init` registers GPUI Kit and the key bindings.
-- `workspace.rs`: `Workspace`, the window. Tabs, toolbar, sidebar, status bar, and action routing.
-- `pane.rs`: `Pane`, one tab's state and its background loads.
+- `workspace.rs` and `workspace/` own the window, split layout, sidebar and session.
+- `panel/` owns a panel's tabs, toolbar, status bar and action routing.
+- `pane/` owns one tab's state and its background loads.
+- `portal/` implements the XDG FileChooser backend and picker views.
 - `file_list.rs`: the column header and the virtualized rows.
 - `actions.rs`: action types and key bindings.
 - `format.rs`: size and date text.
 - `examples/screenshot.rs`: offscreen rendering for visual review.
+- `examples/bench_workspace.rs` measures rendered navigation and Wayland presentation timing.
 
 Sorting, filtering, and selection rules go in `crates/core`, not in view code. Views call them.
+
+## `crates/drag-icon`
+
+The Linux app and pinned GPUI backend share a Wayland drag label and its lifetime through this crate. See [ADR 0012](../decisions/0012-wayland-drag-icon.md).
 
 ## `crates/platform-windows`
 

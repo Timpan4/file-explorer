@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Exercise the exact --install path without writing to the signed-in user's home.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export EXPLORER_BIN
+EXPLORER_BIN=$(realpath "${1:-target/release/file-explorer}")
+fixture=$(mktemp -d /tmp/explorer-install.XXXXXXXX)
+trap 'rm -rf -- "$fixture"' EXIT
+export HOME="$fixture" XDG_RUNTIME_DIR="$fixture" XDG_CURRENT_DESKTOP=COSMIC
+export XDG_CONFIG_HOME="$HOME/.config" XDG_STATE_HOME="$HOME/.local/state"
+export XDG_DATA_HOME="$HOME/.local/share" XDG_CACHE_HOME="$HOME/.cache" CARGO_HOME="$HOME/.cargo"
+unset DISPLAY WAYLAND_SOCKET WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS
+mkdir -p "$CARGO_HOME/bin" "$XDG_DATA_HOME/applications" "$XDG_STATE_HOME/file-explorer" \
+    "$XDG_CONFIG_HOME/xdg-desktop-portal"
+portal="$XDG_CONFIG_HOME/xdg-desktop-portal/cosmic-portals.conf"
+previous="$XDG_DATA_HOME/applications/file-explorer.desktop"
+executable="$CARGO_HOME/bin/file-explorer"
+cp /usr/bin/true "$executable"
+printf 'original session\n' > "$XDG_STATE_HOME/file-explorer/session.json"
+printf '[preferred]\ndefault=cosmic;gtk;\norg.freedesktop.impl.portal.FileChooser=cosmic;\norg.freedesktop.impl.portal.Secret=custom;\n' > "$portal"
+printf '[Desktop Entry]\nType=Application\nName=Old\nExec=%s %%F\nMimeType=inode/directory;\n' "$executable" > "$previous"
+printf '[Default Applications]\ninode/directory=file-explorer.desktop\ntext/plain=untouched.desktop\n' > "$XDG_CONFIG_HOME/mimeapps.list"
+test "$(xdg-mime query default inode/directory)" = file-explorer.desktop
+bash scripts/install-cosmic.sh --install
+backups=("$XDG_STATE_HOME"/file-explorer/installations/before.*)
+test "${#backups[@]}" = 1
+backup=${backups[0]}
+cmp /usr/bin/true "$backup$executable"
+cmp "$EXPLORER_BIN" "$executable"
+cmp "$XDG_STATE_HOME/file-explorer/session.json" "$backup$XDG_STATE_HOME/file-explorer/session.json"
+grep -qx 'Name=Old' "$backup$previous"
+grep -qx 'file-explorer.desktop' "$backup/previous-handler"
+grep -Fxq "$XDG_CONFIG_HOME/autostart/dev.file-explorer.Service.desktop" "$backup/created"
+grep -Fxq 'org.freedesktop.impl.portal.FileChooser=cosmic;' "$backup$portal"
+grep -Fxq 'org.freedesktop.impl.portal.FileChooser=fileexplorer;cosmic;gtk;' "$portal"
+test "$(grep -c '^org.freedesktop.impl.portal.FileChooser=' "$portal")" = 1
+grep -Fxq 'org.freedesktop.impl.portal.Secret=custom;' "$portal"
+grep -Fxq 'text/plain=untouched.desktop' "$XDG_CONFIG_HOME/mimeapps.list"
+test "$(xdg-mime query default inode/directory)" = dev.file-explorer.desktop
+gio mime inode/directory | sed -n '1p' | grep -q dev.file-explorer.desktop
+desktop-file-validate "$XDG_DATA_HOME/applications/"*.desktop "$XDG_CONFIG_HOME/autostart/"*.desktop
+generator=/usr/lib/systemd/user-generators/systemd-xdg-autostart-generator
+if [[ -x $generator ]]; then
+    mkdir "$HOME"/{normal,early,late}
+    XDG_CONFIG_DIRS="$HOME/empty" "$generator" "$HOME/normal" "$HOME/early" "$HOME/late"
+    grep -rFq "$executable --desktop-service" "$HOME"/{normal,early,late}
+fi
+echo 'User install, backups, autostart, desktop entries, portal choices and MIME associations passed'
+
+# A changed preference must block the whole restore, before replacing the binary.
+cp "$portal" "$fixture/configured"
+printf '# user edit\n' >> "$portal"
+if bash scripts/install-cosmic.sh --restore "$backup" 2>"$fixture/refused";then exit 1;fi
+grep -Fq 'Changed since install' "$fixture/refused"
+cmp "$EXPLORER_BIN" "$executable"
+cp "$fixture/configured" "$portal"
+printf 'current session\n' > "$XDG_STATE_HOME/file-explorer/session.json"
+bash scripts/install-cosmic.sh --restore "$backup"
+cmp /usr/bin/true "$executable"
+grep -Fxq 'current session' "$XDG_STATE_HOME/file-explorer/session.json"
+grep -Fxq 'org.freedesktop.impl.portal.FileChooser=cosmic;' "$portal"
+test ! -e "$XDG_CONFIG_HOME/autostart/dev.file-explorer.Service.desktop"
+test "$(xdg-mime query default inode/directory)" = file-explorer.desktop
+echo 'Rollback restored the original files and preserved later user changes'
