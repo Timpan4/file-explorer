@@ -58,9 +58,18 @@ fn concurrent_snapshots_keep_the_previous_generation_until_commit() {
     let old = reader(&index.path(&dir)).unwrap();
     index.rebuild(&dir, Arc::default(), |_| {}).unwrap();
     assert_eq!(
-        lookup(&old, &dir, "original", Default::default(), 20)
-            .unwrap()
-            .len(),
+        lookup(
+            &old,
+            &dir,
+            "original",
+            Default::default(),
+            20,
+            &CancelFlag::default()
+        )
+        .unwrap()
+        .finish()
+        .0
+        .len(),
         1
     );
     let query = |text| {
@@ -71,4 +80,56 @@ fn concurrent_snapshots_keep_the_previous_generation_until_commit() {
     };
     assert!(query("original").is_empty());
     assert_eq!(query("place").len(), 1);
+}
+
+#[test]
+fn the_limit_follows_ranking_even_when_the_best_prefix_sorts_last() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("tree");
+    fs::create_dir(&dir).unwrap();
+    for name in [
+        "abaaaa",
+        "abbbbb",
+        "abz",
+        "report xyz long.txt",
+        "ZZxyz",
+        "a xyz",
+    ] {
+        fs::write(dir.join(name), "").unwrap();
+    }
+    let db = Index::new(&temp.path().join("cache"));
+    db.rebuild(&dir, Arc::default(), |_| {}).unwrap();
+    for needle in ["ab", "xyz"] {
+        let all = db
+            .query(needle, Default::default(), Arc::default())
+            .unwrap();
+        assert_eq!(all.hits.len(), 3);
+        let one = db
+            .query(
+                needle,
+                SearchOptions {
+                    max_results: Some(1),
+                    ..Default::default()
+                },
+                Arc::default(),
+            )
+            .unwrap();
+        assert!(one.limited);
+        assert_eq!(one.hits, all.hits[..1]);
+        if needle == "ab" {
+            assert_eq!(one.hits[0].candidate.file_name, "abz");
+        }
+    }
+    let reader = reader(&db.path(&dir)).unwrap();
+    assert!(matches!(
+        lookup(
+            &reader,
+            &dir,
+            "ab",
+            Default::default(),
+            1,
+            &CancelFlag::new(true)
+        ),
+        Err(FsError::Cancelled)
+    ));
 }

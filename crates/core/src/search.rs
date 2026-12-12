@@ -66,6 +66,55 @@ pub fn rank_hits(query: &str, candidates: &[SearchCandidate]) -> Vec<SearchHit> 
     hits
 }
 
+/// Stream ranked matches in bounded batches. Retaining only the current
+/// best distinct paths lets multiple, potentially overlapping roots merge.
+pub struct TopHits {
+    needle: String,
+    limit: usize,
+    hits: Vec<SearchHit>,
+    limited: bool,
+}
+
+impl TopHits {
+    pub fn new(query: &str, limit: usize) -> Self {
+        Self {
+            needle: query.trim().to_lowercase(),
+            limit: limit.max(1),
+            hits: Vec::new(),
+            limited: false,
+        }
+    }
+
+    pub fn consider(&mut self, candidate: SearchCandidate) {
+        if let Some(score) = score(&self.needle, &candidate) {
+            self.hits.push(SearchHit { candidate, score });
+            if self.hits.len() >= self.limit.saturating_mul(2) {
+                self.trim();
+            }
+        }
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        self.limited |= other.limited;
+        self.hits.extend(other.hits);
+        self.trim();
+    }
+
+    fn trim(&mut self) {
+        self.hits.sort_by(compare_hits);
+        let mut seen = std::collections::HashSet::with_capacity(self.hits.len());
+        self.hits
+            .retain(|hit| seen.insert(hit.candidate.raw_path.clone()));
+        self.limited |= self.hits.len() > self.limit;
+        self.hits.truncate(self.limit);
+    }
+
+    pub fn finish(mut self) -> (Vec<SearchHit>, bool) {
+        self.trim();
+        (self.hits, self.limited)
+    }
+}
+
 fn score(needle: &str, candidate: &SearchCandidate) -> Option<i32> {
     if needle.is_empty() {
         return Some(0);

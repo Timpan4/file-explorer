@@ -149,17 +149,20 @@ impl Index {
 #[cfg(target_os = "linux")]
 fn read_folder(root: &File, relative: &Path) -> io::Result<(File, fs::ReadDir)> {
     use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
-    let handle = if relative.as_os_str().is_empty() {
-        root.try_clone()?
+    // Probe the same operation on "." before accepting any entries. If
+    // openat2 is unavailable the old snapshot must survive a failed rebuild.
+    let relative = if relative.as_os_str().is_empty() {
+        Path::new(".")
     } else {
-        File::from(openat2(
-            root,
-            relative,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
-        )?)
+        relative
     };
+    let handle = File::from(openat2(
+        root,
+        relative,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+    )?);
     let entries = fs::read_dir(format!("/proc/self/fd/{}", handle.as_raw_fd()))?;
     Ok((handle, entries))
 }

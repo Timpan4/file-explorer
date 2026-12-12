@@ -5,10 +5,9 @@ mod build;
 mod tests;
 
 use crate::{CancelFlag, FsError, SearchOptions, cache, properties::hex};
-use file_explorer_core::{SearchCandidate, SearchHit, rank_hits};
+use file_explorer_core::{SearchCandidate, SearchHit, search::TopHits};
 use rusqlite::{Connection, OpenFlags, params};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -131,8 +130,7 @@ impl Index {
         let mut results = Results::default();
         let needle = text.trim().to_lowercase();
         let limit = options.max_results.unwrap_or(500).clamp(1, 5000);
-        let mut candidates = Vec::new();
-        let mut seen = HashSet::new();
+        let mut ranked = TopHits::new(&needle, limit);
         for path in self.databases()? {
             check(&cancel)?;
             let result = (|| {
@@ -144,7 +142,7 @@ impl Index {
                 let stop = cancel.clone();
                 db.progress_handler(2000, Some(move || stop.load(Ordering::Relaxed)))
                     .map_err(sql)?;
-                let rows = lookup(&db, &info.root, &needle, options, limit + 1)?;
+                let rows = lookup(&db, &info.root, &needle, options, limit, &cancel)?;
                 Ok::<_, FsError>((info, rows))
             })();
             check(&cancel)?;
@@ -153,18 +151,12 @@ impl Index {
                 continue;
             };
             results.roots.push(info);
-            results.limited |= rows.len() > limit;
-            for candidate in rows {
-                if seen.insert(candidate.raw_path.clone()) {
-                    candidates.push(candidate);
-                }
-            }
+            ranked.merge(rows);
         }
         results.roots.sort_by(|a, b| a.root.cmp(&b.root));
         check(&cancel)?;
-        results.hits = rank_hits(&needle, &candidates);
-        results.limited |= results.hits.len() > limit;
-        results.hits.truncate(limit);
+        (results.hits, results.limited) = ranked.finish();
+        check(&cancel)?;
         Ok(results)
     }
 }
@@ -175,22 +167,23 @@ fn lookup(
     needle: &str,
     options: SearchOptions,
     limit: usize,
-) -> Result<Vec<SearchCandidate>, FsError> {
-    let mut found = Vec::new();
+    cancel: &CancelFlag,
+) -> Result<TopHits, FsError> {
+    let mut found = TopHits::new(needle, limit);
     if needle.is_empty() {
         return Ok(found);
     }
     let prefix = "SELECT raw, directory FROM entries WHERE name>=?1 AND name<?2
-        AND (?3 OR NOT hidden) AND (?4 OR NOT ignored) ORDER BY name LIMIT ?5";
-    let substring="SELECT raw, directory FROM paths JOIN entries ON entries.id=paths.rowid
-        WHERE paths MATCH ?1 AND instr(name,?2)!=1 AND (?3 OR NOT hidden) AND (?4 OR NOT ignored) LIMIT ?5";
+        AND (?3 OR NOT hidden) AND (?4 OR NOT ignored)";
+    let substring = "SELECT raw, directory FROM paths JOIN entries ON entries.id=paths.rowid
+        WHERE paths MATCH ?1 AND instr(name,?2)!=1 AND (?3 OR NOT hidden) AND (?4 OR NOT ignored)";
     let upper = format!("{needle}\u{10ffff}");
     let phrase = format!("\"{}\"", needle.replace('"', "\"\""));
     for (statement, a, b) in [
         (prefix, needle, upper.as_str()),
         (substring, phrase.as_str(), needle),
     ] {
-        if found.len() >= limit || (statement == substring && needle.chars().count() < 3) {
+        if statement == substring && needle.chars().count() < 3 {
             break;
         }
         let mut stmt = db.prepare(statement).map_err(sql)?;
@@ -199,11 +192,11 @@ fn lookup(
                 a,
                 b,
                 options.include_hidden,
-                options.include_ignored,
-                (limit - found.len()) as i64
+                options.include_ignored
             ])
             .map_err(sql)?;
         while let Some(row) = rows.next().map_err(sql)? {
+            check(cancel)?;
             let relative = path_from_row(row.get(0).map_err(sql)?);
             if relative
                 .components()
@@ -215,7 +208,7 @@ fn lookup(
                 continue;
             };
             let raw_path = root.join(&relative);
-            found.push(SearchCandidate {
+            found.consider(SearchCandidate {
                 file_name: name.to_string_lossy().into_owned(),
                 rel_path: relative.to_string_lossy().into_owned(),
                 parent_rel: raw_path.parent().unwrap_or(root).display().to_string(),
