@@ -56,27 +56,25 @@ impl ConflictPolicy {
         extra: Option<ConflictChoice>,
         prompt: impl FnOnce() -> ConflictResolution,
     ) -> ConflictChoice {
-        if let Some(choice @ (ConflictChoice::Replace | ConflictChoice::Merge)) = self.0
-            && Some(choice) != extra
-        {
-            let resolution = prompt();
-            if resolution.apply_to_remaining {
-                self.0 = Some(resolution.choice);
-            }
-            return resolution.choice;
-        }
-        self.choose(prompt)
-    }
-
-    pub fn choose(&mut self, prompt: impl FnOnce() -> ConflictResolution) -> ConflictChoice {
-        if let Some(choice) = self.0 {
+        let offered = |choice| {
+            matches!(choice, ConflictChoice::Skip | ConflictChoice::KeepBoth)
+                || Some(choice) == extra
+        };
+        if let Some(choice) = self.0.filter(|&choice| offered(choice)) {
             return choice;
         }
         let resolution = prompt();
+        if !offered(resolution.choice) {
+            return ConflictChoice::Skip;
+        }
         if resolution.apply_to_remaining {
             self.0 = Some(resolution.choice);
         }
         resolution.choice
+    }
+
+    pub fn choose(&mut self, prompt: impl FnOnce() -> ConflictResolution) -> ConflictChoice {
+        self.choose_for(None, prompt)
     }
 }
 
@@ -211,6 +209,25 @@ mod tests {
             ConflictPolicy::new(TransferKind::Duplicate)
                 .choose(|| panic!("duplicate never prompts")),
             KeepBoth
+        );
+    }
+
+    #[test]
+    fn an_unoffered_answer_cannot_authorize_later_replacements() {
+        use ConflictChoice::{Merge, Replace, Skip};
+        let all = |choice| ConflictResolution {
+            choice,
+            apply_to_remaining: true,
+        };
+        let mut policy = ConflictPolicy::new(TransferKind::Move);
+        assert_eq!(policy.choose_for(Some(Merge), || all(Replace)), Skip);
+        assert_eq!(policy.choose_for(Some(Replace), || Skip.into()), Skip);
+        assert_eq!(policy.choose_for(Some(Merge), || all(Merge)), Merge);
+        assert_eq!(policy.choose_for(None, || all(Replace)), Skip);
+        assert_eq!(policy.choose_for(Some(Replace), || Skip.into()), Skip);
+        assert_eq!(
+            policy.choose_for(Some(Merge), || panic!("merge was remembered")),
+            Merge
         );
     }
 

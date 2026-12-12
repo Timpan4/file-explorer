@@ -133,10 +133,16 @@ fn parse_uris<'a>(mode: ClipboardMode, lines: impl Iterator<Item = &'a [u8]>) ->
     }
 }
 
-/// Encodes an absolute local path, including non-UTF-8 names, for desktop protocols.
+/// Encodes an absolute local path, for desktop protocols. Unix names may be non-UTF-8.
 pub fn file_uri(path: &Path) -> Result<String, &'static str> {
     if !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&0) {
         return Err("Expected an absolute local path");
+    }
+    #[cfg(windows)]
+    if path.to_str().is_none()
+        || !matches!(path.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_)))
+    {
+        return Err("Expected a Unicode path on a local drive");
     }
     let mut bytes = Vec::new();
     encode_uri(path, &mut bytes);
@@ -229,6 +235,24 @@ mod tests {
         #[cfg(windows)]
         let root = Path::new(r"C:\tmp");
         root.join(name)
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn only_windows_drive_paths_can_round_trip() {
+        for path in [
+            r"\\server\share\a",
+            r"\\?\C:\a",
+            r"\\?\UNC\server\share\a",
+            r"\\.\pipe\name",
+        ] {
+            assert!(file_uri(Path::new(path)).is_err(), "{path}");
+        }
+        let drive = temp_path("å.txt");
+        assert_eq!(
+            decode_uri(file_uri(&drive).unwrap().as_bytes()),
+            Some(drive)
+        );
     }
 
     #[test]

@@ -101,6 +101,17 @@ impl PanelLayout {
 
     /// Drop an empty panel, collapse its parent, then renumber the slots once.
     pub fn remove(&mut self, index: usize) {
+        fn contains(node: &PanelLayout, index: usize) -> bool {
+            match node {
+                PanelLayout::Panel(i) => *i == index,
+                PanelLayout::Split { first, second, .. } => {
+                    contains(first, index) || contains(second, index)
+                }
+            }
+        }
+        if !contains(self, index) {
+            return;
+        }
         fn drop_leaf(node: PanelLayout, index: usize) -> Option<PanelLayout> {
             match node {
                 PanelLayout::Panel(i) => {
@@ -225,6 +236,13 @@ mod tests {
         }
         assert!(!layout.resize(1, -1));
         assert!(layout.resize(1, 200));
+    }
+
+    #[test]
+    fn removing_an_absent_slot_preserves_sparse_panel_ids() {
+        let mut layout = PanelLayout::Panel(1);
+        layout.remove(0);
+        assert_eq!(layout, PanelLayout::Panel(1));
     }
 
     #[test]

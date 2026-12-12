@@ -224,9 +224,12 @@ impl Selection {
             .filter(|(_, entry)| wanted.contains(&entry.raw_name))
             .filter_map(|(i, _)| u32::try_from(i).ok())
             .collect();
+        if indices.is_empty() {
+            return false;
+        }
         self.clear();
         self.select_all(&indices);
-        !indices.is_empty()
+        true
     }
 
     pub fn select_name(&mut self, entries: &[Entry], name: &OsStr) -> bool {
@@ -246,6 +249,16 @@ mod tests {
     use crate::EntryKind;
 
     const ROWS: [u32; 5] = [4, 2, 0, 1, 3];
+
+    #[test]
+    fn missing_reveals_preserve_the_current_selection() {
+        let entries = [Entry::new("other", EntryKind::File)];
+        let mut selection = Selection::default();
+        selection.select_only(0);
+        let before = selection.clone();
+        assert!(!selection.select_names(&entries, &["missing".into()]));
+        assert_eq!(selection, before);
+    }
 
     #[test]
     fn arrow_keys_work_without_a_cursor() {
