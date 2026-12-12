@@ -96,6 +96,7 @@ pub struct Workspace {
     bookmarks: Vec<Bookmark>,
     unavailable_bookmarks: HashSet<OsString>,
     bookmark_probe: Option<Task<()>>,
+    bookmark_overrides: HashSet<OsString>,
     bookmark_navigation: Option<(gpui_kit::EntityId, Task<()>)>,
     bookmark_error: Option<String>,
     bookmark_refresh_error: Option<String>,
@@ -209,6 +210,7 @@ impl Workspace {
             bookmarks,
             unavailable_bookmarks: unavailable,
             bookmark_probe: None,
+            bookmark_overrides: Default::default(),
             bookmark_navigation: None,
             bookmark_error: None,
             bookmark_refresh_error: None,
@@ -481,6 +483,16 @@ impl Workspace {
                     }
                     PanelEvent::Closed => this.close_panel(panel, window, cx),
                     PanelEvent::CloseWindow => this.close_window(window, cx),
+                    PanelEvent::Activated(pane) => {
+                        if panel == this.active_panel()
+                            && this
+                                .bookmark_navigation
+                                .as_ref()
+                                .is_some_and(|(id, _)| id != pane)
+                        {
+                            this.bookmark_navigation = None;
+                        }
+                    }
                     PanelEvent::Scrolled(pane) => this.record_scroll(panel, *pane, cx),
                     PanelEvent::Visited(origin, dir) => {
                         this.recent.visit(dir);
@@ -511,6 +523,7 @@ impl Workspace {
                 if let Some(index) = this.panels.iter().position(|slot| slot.panel == panel)
                     && this.active != index
                 {
+                    this.bookmark_navigation = None;
                     this.active = index;
                     this.active_pane(cx).update(cx, Pane::ensure_loaded);
                     this.sync_inspector(cx);
@@ -597,6 +610,7 @@ impl Workspace {
 
     /// Call after `active` changes: focuses its list and re-points the inspector.
     fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.bookmark_navigation = None;
         self.focus_list(window, cx);
         self.sync_inspector(cx);
         self.remember_session(cx);

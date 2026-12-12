@@ -123,6 +123,7 @@ impl Panel {
         self.marquee = None;
         self.error = None;
         self.active = index;
+        cx.emit(PanelEvent::Activated(self.active_pane().entity_id()));
         self.active_pane().update(cx, Pane::sync_git);
         self.use_folder_view(cx);
         self.reveal_tab(index);

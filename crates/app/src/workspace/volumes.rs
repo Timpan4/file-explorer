@@ -7,20 +7,47 @@ use file_explorer_core::clipboard_formats::decode_uri;
 
 struct Prompt {
     serial: u64,
+    executor: gpui_kit::BackgroundExecutor,
     message: String,
     commands: Option<async_channel::Sender<Action>>,
     fields: std::vec::IntoIter<Field>,
     values: Response,
 }
 
+fn deliver(
+    sender: async_channel::Sender<Action>,
+    action: Action,
+    executor: &gpui_kit::BackgroundExecutor,
+) {
+    // The device helper waits for this response before completing. Wait for
+    // space asynchronously, including when a dismissed prompt is being dropped.
+    if let Err(async_channel::TrySendError::Full(action)) = sender.try_send(action) {
+        executor
+            .spawn(async move {
+                let _ = sender.send(action).await;
+            })
+            .detach();
+    }
+}
+
+impl Prompt {
+    fn reply(&mut self, values: Option<Response>) {
+        if let Some(sender) = self.commands.take() {
+            deliver(
+                sender,
+                Action::Respond {
+                    serial: self.serial,
+                    values,
+                },
+                &self.executor,
+            );
+        }
+    }
+}
+
 impl Drop for Prompt {
     fn drop(&mut self) {
-        if let Some(sender) = self.commands.take() {
-            let _ = sender.try_send(Action::Respond {
-                serial: self.serial,
-                values: None,
-            });
-        }
+        self.reply(None);
     }
 }
 
@@ -104,6 +131,23 @@ impl Workspace {
                 pane.update(cx, |pane, cx| pane.sync_mount(&mounts, cx));
             }
         }
+        // A mount point can be immediately reused. Only a known matching
+        // volume may inherit the previous reading while the next probe runs.
+        self.usage.retain(|path, _| {
+            let previous = self
+                .volumes
+                .mounts
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .find(|m| m.root == *path);
+            let current = mounts.iter().find(|m| m.root == *path);
+            match (previous, current) {
+                (Some(a), Some(b)) => a.uuid.is_some() && a.uuid == b.uuid,
+                (None, None) => true,
+                _ => false,
+            }
+        });
         self.volumes.mounts = Some(mounts);
         self.volumes.drives = drives;
         self.remember_session(cx);
@@ -157,6 +201,7 @@ impl Workspace {
                 if let Some(commands) = self.volumes.commands.clone() {
                     let pending = Prompt {
                         serial,
+                        executor: cx.background_executor().clone(),
                         message,
                         commands: Some(commands),
                         fields: fields.into_iter(),
@@ -173,12 +218,8 @@ impl Workspace {
 
     fn prompt_device(&mut self, mut prompt: Prompt, window: &mut Window, cx: &mut Context<Self>) {
         let Some(field) = prompt.fields.next() else {
-            if let Some(tx) = prompt.commands.take() {
-                let _ = tx.try_send(Action::Respond {
-                    serial: prompt.serial,
-                    values: Some(std::mem::take(&mut prompt.values)),
-                });
-            }
+            let values = std::mem::take(&mut prompt.values);
+            prompt.reply(Some(values));
             return;
         };
         let input = |hint: &str, value: String, masked| Content::Input {
@@ -275,11 +316,11 @@ impl Workspace {
                 Content::Choices(vec!["Keep waiting".into(), "Cancel operation".into()]),
                 window,
                 cx,
-                |this, answer, _, _| {
+                |this, answer, _, cx| {
                     if matches!(answer, Answer::Row(1))
                         && let Some(commands) = &this.volumes.commands
                     {
-                        let _ = commands.try_send(Action::Cancel);
+                        deliver(commands.clone(), Action::Cancel, cx.background_executor());
                     }
                 },
             );
@@ -388,6 +429,36 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn capacity_is_retained_only_for_the_same_volume(cx: &mut TestAppContext) {
+        use file_explorer_core::clipboard_formats::file_uri;
+        let temp = tempfile::tempdir().unwrap();
+        let mount = temp.path().join("disk");
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.set_global(crate::pane::LiveRefresh(false));
+        });
+        let (ws, cx) =
+            cx.add_window_view(|window, cx| Workspace::new(temp.path().into(), window, cx));
+        let drive = |id: &str| Device {
+            id: "same".into(),
+            label: "Drive".into(),
+            location: Some(file_uri(&mount).unwrap()),
+            uuid: Some(id.into()),
+            mount: false,
+            unmount: true,
+            eject: false,
+        };
+        ws.update(cx, |ws, cx| {
+            ws.set_drives(vec![drive("first")], cx);
+            ws.usage.insert(mount.clone(), Usage { total: 10, free: 7 });
+            ws.set_drives(vec![drive("first")], cx);
+            assert_eq!(ws.usage[&mount].free, 7);
+            ws.set_drives(vec![drive("next")], cx);
+            assert!(!ws.usage.contains_key(&mount));
+        });
+    }
+
+    #[gpui_kit::test]
     fn a_connection_returns_to_its_original_split_without_stealing_focus(cx: &mut TestAppContext) {
         use file_explorer_core::clipboard_formats::file_uri;
         let temp = tempfile::tempdir().unwrap();
@@ -433,6 +504,33 @@ mod tests {
                 mounted
             );
         });
+    }
+
+    #[gpui_kit::test]
+    fn full_command_queue_does_not_drop_challenge_answers_or_cancellation(cx: &mut TestAppContext) {
+        for submit in [false, true] {
+            let (send, receive) = async_channel::bounded(1);
+            send.try_send(Action::Refresh).ok().unwrap();
+            let mut prompt = Prompt {
+                serial: 7,
+                executor: cx.executor().clone(),
+                message: String::new(),
+                commands: Some(send),
+                fields: vec![].into_iter(),
+                values: Response::default(),
+            };
+            if submit {
+                prompt.reply(Some(Response::default()));
+            }
+            drop(prompt);
+            cx.run_until_parked();
+            assert!(matches!(receive.try_recv(), Ok(Action::Refresh)));
+            cx.run_until_parked();
+            assert!(
+                matches!(receive.try_recv(), Ok(Action::Respond {serial:7,values}) if values.is_some()==submit)
+            );
+            assert!(receive.try_recv().is_err());
+        }
     }
 
     #[gpui_kit::test]

@@ -51,6 +51,7 @@ impl Workspace {
     }
 
     pub(super) fn refresh_bookmarks(&mut self, cx: &mut Context<Self>) {
+        self.bookmark_overrides.clear();
         if self.bookmarks.is_empty() {
             self.bookmark_probe = None;
             self.bookmark_refresh_error = None;
@@ -67,7 +68,7 @@ impl Workspace {
             this.update(cx, |this, cx| {
                 match result {
                     Ok(unavailable) => {
-                        this.unavailable_bookmarks = unavailable;
+                        this.merge_bookmark_status(unavailable);
                         this.bookmark_refresh_error = None;
                     }
                     Err(error) => {
@@ -81,7 +82,25 @@ impl Workspace {
         }));
     }
 
-    pub(super) fn open_bookmark(&mut self, path: PathBuf, window: &Window, cx: &mut Context<Self>) {
+    // An explicit open may finish while another bookmark stalls the bulk scan.
+    pub(super) fn merge_bookmark_status(&mut self, mut unavailable: HashSet<OsString>) {
+        for path in self.bookmark_overrides.drain() {
+            if self.unavailable_bookmarks.contains(&path) {
+                unavailable.insert(path);
+            } else {
+                unavailable.remove(&path);
+            }
+        }
+        self.unavailable_bookmarks = unavailable;
+    }
+
+    pub(super) fn open_bookmark(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_list(window, cx);
         let pane = self.active_pane(cx);
         let dir = pane.read(cx).dir().to_path_buf();
         let isolate = cx.has_global::<crate::devices::Enabled>();
@@ -94,7 +113,7 @@ impl Workspace {
             pane.entity_id(),
             cx.spawn_in(window, async move |this, cx| {
                 let result = task.await;
-                this.update_in(cx, |this, window, cx| {
+                this.update_in(cx, |this, _, cx| {
                     let active = this.active_pane(cx);
                     if active != pane
                         || active.read(cx).dir() != dir
@@ -114,10 +133,11 @@ impl Workspace {
                             return;
                         }
                     };
+                    this.bookmark_overrides
+                        .insert(path.as_os_str().to_os_string());
                     if available {
                         this.unavailable_bookmarks.remove(path.as_os_str());
-                        this.active_panel()
-                            .update(cx, |panel, cx| panel.navigate(path, window, cx));
+                        pane.update(cx, |pane, cx| pane.navigate(path, cx));
                     } else {
                         this.unavailable_bookmarks
                             .insert(path.as_os_str().to_os_string());

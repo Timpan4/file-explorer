@@ -44,6 +44,7 @@ pub(crate) enum PanelEvent {
     CloseWindow,
     /// One of the panel's tabs arrived at a folder.
     Visited(gpui_kit::EntityId, PathBuf),
+    Activated(gpui_kit::EntityId),
     Scrolled(gpui_kit::EntityId),
     FileOperation(FileCommand),
     DropTransfer(TransferRequest),

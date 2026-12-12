@@ -528,3 +528,50 @@ fn device_capacity_and_bookmark_probe_errors_have_independent_lifetimes(cx: &mut
         assert!(ws.bookmark_refresh_error.is_none());
     });
 }
+
+#[gpui_kit::test]
+fn late_bookmark_results_respect_tab_switches_and_sidebar_focus(cx: &mut TestAppContext) {
+    use gpui_kit::Focusable as _;
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target");
+    std::fs::create_dir(&target).unwrap();
+    cx.update(|cx| {
+        crate::init(cx);
+        cx.set_global(crate::pane::LiveRefresh(false));
+    });
+    let (ws, cx) = cx.add_window_view(|w, cx| Workspace::new(dir.path().into(), w, cx));
+    cx.update(|w, _| w.activate_window());
+    cx.run_until_parked();
+    cx.update(|w, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.bookmarks = vec![Bookmark {
+                path: target.clone(),
+                label: "Target".into(),
+            }];
+            ws.open_bookmark(target.clone(), w, cx);
+            ws.active_panel().update(cx, |panel, cx| {
+                panel.open_tab(target.clone(), w, cx);
+                panel.show_folder(dir.path().into(), vec![], w, cx);
+            });
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|w, cx| {
+        ws.update(cx, |ws, cx| {
+            assert_eq!(ws.active_pane(cx).read(cx).dir(), dir.path());
+            ws.open_bookmark(target.clone(), w, cx);
+            ws.sidebar_filter
+                .update(cx, |filter, cx| filter.focus(w, cx));
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|w, cx| {
+        ws.update(cx, |ws, cx| {
+            assert_eq!(ws.active_pane(cx).read(cx).dir(), target);
+            assert!(ws.sidebar_filter.read(cx).focus_handle(cx).is_focused(w));
+            let stale = HashSet::from([target.as_os_str().to_owned()]);
+            ws.merge_bookmark_status(stale);
+            assert!(!ws.unavailable_bookmarks.contains(target.as_os_str()));
+        })
+    });
+}
