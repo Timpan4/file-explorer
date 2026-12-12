@@ -316,8 +316,8 @@ impl<R: Read> Seek for TarStream<'_, R> {
     }
 }
 
-fn seek_forward(
-    reader: &mut DecodedReader<'_, CancelReader<'_, BufReader<File>>>,
+fn seek_forward<R: Read + Seek>(
+    reader: &mut DecodedReader<'_, CancelReader<'_, BufReader<R>>>,
     amount: u64,
 ) -> io::Result<()> {
     let amount = i64::try_from(amount)

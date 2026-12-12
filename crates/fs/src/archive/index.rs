@@ -112,6 +112,13 @@ impl Index {
         }
         if parent != 0 {
             let node = &mut self.nodes[parent];
+            if node.member.is_some() && (kind == EntryKind::File || node.kind() == EntryKind::File)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "duplicate archive member",
+                ));
+            }
             if kind == EntryKind::Symlink {
                 node.children.clear();
             }

@@ -91,3 +91,59 @@ fn single_member_ignores_unrelated_links_but_refuses_a_conflicting_member() {
     assert_eq!(fs::read(&member.path).unwrap(), b"selected");
     assert!(open_member(&tar_path.join("unrelated"), &cancel).is_err());
 }
+
+#[test]
+fn streaming_tar_reads_a_large_unaligned_body_and_can_skip_it_for_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("large.tar.gz");
+    let writer = flate2::write::GzEncoder::new(
+        fs::File::create(&path).unwrap(),
+        flate2::Compression::fast(),
+    );
+    let mut tar = tar::Builder::new(writer);
+    let large = vec![b'x'; 1024 * 1024 + 19];
+    for (name, body) in [("large", large.as_slice()), ("next", &b"after padding"[..])] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(body.len() as u64);
+        tar.append_data(&mut header, name, body).unwrap();
+    }
+    tar.into_inner().unwrap().finish().unwrap();
+    let cancel = CancelFlag::default();
+    let out = extract(&path, &cancel).unwrap();
+    assert_eq!(fs::read(out.join("large")).unwrap(), large);
+    assert_eq!(fs::read(out.join("next")).unwrap(), b"after padding");
+    let next = open_member(&path.join("next"), &cancel).unwrap();
+    assert_eq!(fs::read(&next.path).unwrap(), b"after padding");
+}
+
+#[test]
+fn plain_tar_seeks_beyond_the_decode_budget_and_refuses_a_truncated_skip() {
+    use std::io::{Seek, SeekFrom};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sparse.tar");
+    let mut file = fs::File::create(&path).unwrap();
+    let mut huge = tar::Header::new_gnu();
+    huge.set_path("huge").unwrap();
+    let end = 17_u64 << 30;
+    huge.set_size(end);
+    huge.set_cksum();
+    file.write_all(huge.as_bytes()).unwrap();
+    file.seek(SeekFrom::Start(end + 512)).unwrap();
+    let mut tar = tar::Builder::new(file);
+    let mut header = tar::Header::new_gnu();
+    header.set_size(4);
+    tar.append_data(&mut header, "next", &b"tiny"[..]).unwrap();
+    let file = tar.into_inner().unwrap();
+    let cancel = CancelFlag::default();
+    let next = open_member(&path.join("next"), &cancel).unwrap();
+    assert_eq!(fs::read(&next.path).unwrap(), b"tiny");
+    file.set_len(512).unwrap();
+    let result = open_member(&path.join("next"), &cancel);
+    assert!(
+        result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("unexpected EOF during skip")
+    );
+}

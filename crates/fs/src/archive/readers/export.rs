@@ -1,6 +1,7 @@
 use super::*;
 use std::cell::Cell;
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -26,7 +27,12 @@ pub(in crate::archive) fn unpack(
     };
     match format {
         Format::Zip => output.zip(file)?,
-        Format::Tar => output.tar(file)?,
+        Format::Tar => {
+            let end = file.inner.get_ref().metadata()?.len();
+            let stream = TarStream::new(decoded(file, cancel, DECODED_LIMIT), cancel, seek_forward)
+                .with_end(end);
+            output.tar_entries(stream, &Cell::new(0))?;
+        }
         Format::Gzip => output.tar(MultiGzDecoder::new(file))?,
         Format::Xz => output.tar(XzReader::new_mem_limit(file, true, 256 * 1024))?,
         Format::Zstd => {
@@ -66,14 +72,27 @@ impl Output<'_> {
             return Err(invalid("too many ZIP records"));
         }
         let files = archive.files()?;
+        let mut scanned = 0usize;
         while let Some(member) = files.next() {
             cancellation_error(self.cancel)?;
             let member = member?;
             let separators = Separators::SlashOrBackslash;
-            let name = member.name()?.replace('\\', "/");
-            let path = Path::new(&name);
+            // The scan also visits unrelated names in single-member mode.
+            scanned = scanned.saturating_add(member.name_raw().len());
+            if scanned > crate::archive::index::NAME_BYTES_LIMIT {
+                return Err(invalid("archive names exceed 64 MiB"));
+            }
+            let name = member.name()?;
+            scanned = scanned.saturating_add(name.len().saturating_sub(member.name_raw().len()));
+            if scanned > crate::archive::index::NAME_BYTES_LIMIT {
+                return Err(invalid("archive names exceed 64 MiB"));
+            }
             let dir = member.is_dir() && !member.is_symlink();
-            if !self.relevant(path, dir)? {
+            let parts = name
+                .split(['/', '\\'])
+                .filter(|s| !s.is_empty() && *s != ".")
+                .map(OsStr::new);
+            if !self.relevant(parts, dir)? {
                 continue;
             }
             if !safe_member_path(member.name_raw(), separators)
@@ -84,6 +103,8 @@ impl Output<'_> {
             {
                 return Err(invalid("unsafe ZIP entry or unsupported link"));
             }
+            let normalized = name.replace('\\', "/");
+            let path = Path::new(&normalized);
             let size = member.size();
             if self.prepare(path, dir, size)? {
                 let mut reader = member.with_reader(files.reader_mut(), Default::default())?;
@@ -94,13 +115,20 @@ impl Output<'_> {
     }
 
     fn tar(&mut self, file: impl Read) -> io::Result<()> {
-        let body = Cell::new(0);
-        let mut stream = TarStream::new(
+        let stream = TarStream::new(
             decoded(file, self.cancel, DECODED_LIMIT),
             self.cancel,
             read_forward,
         );
-        stream.body = Some(&body);
+        self.tar_entries(stream, &Cell::new(0))
+    }
+
+    fn tar_entries<'a, R: Read>(
+        &mut self,
+        mut stream: TarStream<'a, R>,
+        body: &'a Cell<u64>,
+    ) -> io::Result<()> {
+        stream.body = Some(body);
         let mut archive = tar::Archive::new(stream);
         for (i, member) in archive.entries_with_seek()?.enumerate() {
             cancellation_error(self.cancel)?;
@@ -109,8 +137,8 @@ impl Output<'_> {
             }
             let mut member = member?;
             let ty = member.header().entry_type();
-            let path = member.path()?.into_owned();
-            if !self.relevant(&path, ty.is_dir())? {
+            let path = member.path()?;
+            if !self.relevant(path.iter().filter(|s| *s != "."), ty.is_dir())? {
                 continue;
             }
             if !(ty.is_file() || ty.is_dir()) {
@@ -118,6 +146,7 @@ impl Output<'_> {
             }
             let size = member.size();
             if self.prepare(&path, ty.is_dir(), size)? {
+                let path = path.into_owned();
                 body.set(size);
                 self.write(&path, size, &mut member)?;
                 if body.get() != 0 {
@@ -129,31 +158,38 @@ impl Output<'_> {
         if rest.position < BLOCK {
             return Err(invalid("missing TAR header"));
         }
-        io::copy(&mut rest.inner, &mut io::sink())?;
+        if rest.end.is_none() {
+            // Validate checksums and trailers for compressed streams only.
+            io::copy(&mut rest.inner, &mut io::sink())?;
+        }
         Ok(())
     }
 
-    fn relevant(&self, path: &Path, directory: bool) -> io::Result<bool> {
+    fn relevant<'a>(
+        &self,
+        mut path: impl Iterator<Item = &'a OsStr>,
+        directory: bool,
+    ) -> io::Result<bool> {
         let Some(wanted) = self.only else {
             return Ok(true);
         };
-        let path: PathBuf = path
-            .components()
-            .filter(|c| !matches!(c, std::path::Component::CurDir))
-            .collect();
-        if path == wanted {
-            return if directory {
-                Err(invalid("expected a regular archive member"))
-            } else {
-                Ok(true)
-            };
+        // Compare components lazily, without allocating a PathBuf for every
+        // unrelated record. A selected file cannot also contain children.
+        for expected in wanted.iter() {
+            match path.next() {
+                Some(part) if part == expected => {}
+                Some(_) => return Ok(false),
+                None if directory => return Ok(false),
+                None => return Err(invalid("conflicting archive member")),
+            }
         }
-        // Neither another file at a parent component nor children under the
-        // selected file can be reconciled with the requested regular member.
-        if path.starts_with(wanted) || (!directory && wanted.starts_with(&path)) {
+        if path.next().is_some() {
             return Err(invalid("conflicting archive member"));
         }
-        Ok(false)
+        if directory {
+            return Err(invalid("expected a regular archive member"));
+        }
+        Ok(true)
     }
 
     fn prepare(&mut self, path: &Path, dir: bool, size: u64) -> io::Result<bool> {

@@ -497,12 +497,10 @@ fn zip_entry_budget_counts_duplicate_central_directory_records() {
             },
         )
     };
-    let index = read(2).unwrap();
-    let rows = index.list(0, &CancelFlag::default()).unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].name, "same.txt");
-    let metadata = index.metadata(0, &rows, &CancelFlag::default()).unwrap();
-    assert_eq!(metadata[0].unwrap().size, 6);
+    assert_eq!(
+        read(2).err().unwrap().to_string(),
+        "duplicate archive member"
+    );
     let Err(error) = read(1) else {
         panic!("accepted two central-directory records under a one-member limit");
     };
@@ -511,11 +509,27 @@ fn zip_entry_budget_counts_duplicate_central_directory_records() {
 }
 
 #[test]
+fn duplicate_normalized_tar_files_are_not_browsable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("duplicate.tar");
+    fs::write(&path, tar_with(&["name", "./name"])).unwrap();
+    let result = readers::read(
+        fs::File::open(&path).unwrap(),
+        &path,
+        Format::Tar,
+        &CancelFlag::default(),
+    );
+    assert_eq!(
+        result.err().unwrap().to_string(),
+        "duplicate archive member"
+    );
+}
+
+#[test]
 fn archive_entry_budget_counts_members_and_implicit_directories() {
     let temp = tempfile::tempdir().unwrap();
     for (name, format, bytes, minimum) in [
         ("nested.tar", Format::Tar, tar_with(&["dir/file.txt"]), 2),
-        ("repeated.tar", Format::Tar, tar_with(&["name", "name"]), 2),
         ("unsafe.tar", Format::Tar, tar_with(&["../escape", "ok"]), 2),
         ("nested.zip", Format::Zip, write_zip(), 7),
     ] {
