@@ -237,7 +237,7 @@ fn temporarily_unreadable_snapshot_is_retryable() {
     fs::create_dir(&index.directory).unwrap();
     let path = index.path(Path::new("/offline"));
     fs::write(&path, b"unreadable").unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
     let result = index.query("", Default::default(), Arc::default()).unwrap();
     assert_eq!(result.failed, 1);
     assert!(result.errors[0].contains("Retry later"));
