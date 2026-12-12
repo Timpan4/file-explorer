@@ -62,7 +62,14 @@ fn scan(dir: &Path, cancel: &CancelFlag) -> Option<Changes> {
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
-    let statuses = repo.statuses(Some(&mut options)).ok()?;
+    let statuses = repo
+        .statuses(Some(&mut options))
+        .inspect_err(|error| {
+            if !cancel.load(Ordering::Relaxed) {
+                eprintln!("Cannot read Git status for {}. {error}", dir.display());
+            }
+        })
+        .ok()?;
     let mut result = Changes::new();
     for entry in statuses.iter() {
         if cancel.load(Ordering::Relaxed) {

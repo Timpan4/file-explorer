@@ -106,13 +106,13 @@ impl ThumbnailStore {
                 .and_then(|dir| {
                     use std::io::Write;
                     use std::os::fd::AsRawFd;
-                    match dir.try_lock() {
-                        Ok(()) => {}
-                        Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
-                        Err(std::fs::TryLockError::Error(error)) => return Err(error),
-                    }
+                    let Some(lock) = disk::writer_lock(&dir)? else {
+                        return Ok(());
+                    };
                     let path = format!("/proc/self/fd/{}", dir.as_raw_fd());
-                    tempfile::tempfile_in(path)?.write_all(b"probe")
+                    let result = tempfile::tempfile_in(path)?.write_all(b"probe");
+                    let _ = lock.unlock();
+                    result
                 });
             self.directory_status(result.is_ok());
         }

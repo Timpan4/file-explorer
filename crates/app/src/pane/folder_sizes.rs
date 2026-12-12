@@ -161,11 +161,14 @@ impl Pane {
         let failed = failure.is_some();
         if let Some(error) = failure {
             for entry in Arc::make_mut(&mut self.listing.entries) {
-                if entry.kind == EntryKind::Directory && entry.dir_size.is_none() {
-                    entry.dir_size = Some(DirSize {
-                        bytes: 0,
-                        partial: true,
-                    });
+                if entry.kind == EntryKind::Directory {
+                    entry
+                        .dir_size
+                        .get_or_insert(DirSize {
+                            bytes: 0,
+                            partial: true,
+                        })
+                        .partial = true;
                 }
             }
             self.size_warning = Some(format!(

@@ -55,13 +55,18 @@ impl Workspace {
         cx.set_global(Restoring(true));
         let first = open_window(startup, Targets::default(), None, cx);
         cx.spawn(async move |cx| {
-            let first = first.await?;
-            for setup in setups {
-                cx.update(|cx| open_window(setup, Targets::default(), None, cx))
-                    .await?;
+            let opened: GpuiResult<_> = async {
+                let first = first.await?;
+                for setup in setups {
+                    cx.update(|cx| open_window(setup, Targets::default(), None, cx))
+                        .await?;
+                }
+                Ok(first)
             }
+            .await;
+            cx.update(|cx| cx.global_mut::<Restoring>().0 = false);
+            let first = opened?;
             cx.update(|cx| {
-                cx.global_mut::<Restoring>().0 = false;
                 if !initial.folders.is_empty() || !initial.errors.is_empty() {
                     Self::route_targets(initial, cx);
                 } else {
@@ -193,7 +198,8 @@ impl Workspace {
             .members
             .iter()
             .find(|member| member.view.entity_id() == cx.entity_id())
-            .and_then(|member| member.snapshot.as_ref());
+            .and_then(|member| member.snapshot.clone());
+        let writer = windows.persistence.clone();
         // Update one scalar on the UI thread. The writer copies the layout
         // once after the quiet period, or on quit if the window closed first.
         if let Some(snapshot) = snapshot
@@ -208,6 +214,11 @@ impl Workspace {
                 return;
             }
             saved.first_visible = pane.first_visible();
+            if let Some(writer) = writer
+                && writer.update(cx, |p, cx| p.defer_scroll(&snapshot, cx))
+            {
+                return;
+            }
         } else {
             self.record_window(true, cx);
             return;

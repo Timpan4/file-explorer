@@ -76,3 +76,62 @@ fn pdf_first_page() {
     fs::write(&path, pdf).unwrap();
     preview(&path);
 }
+
+#[test]
+#[ignore = "uses a sandboxed Poppler process with an open input pipe"]
+fn cancelling_a_running_preview_stops_the_sandbox_and_decoder() {
+    use rustix::process::{Pid, PidfdFlags, pidfd_open};
+    let decoder = Decoder(
+        Kind::Pdf
+            .command()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    // Keep stdin open so the real decoder waits for data. Pin the descendant
+    // we observed rather than inferring its exit from the wrapper's status.
+    let wrapper = decoder.0.id();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let watch = loop {
+        let mut children = vec![wrapper];
+        let mut decoder_id = None;
+        while let Some(pid) = children.pop() {
+            let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+            if name.trim() == "pdftoppm" {
+                decoder_id = Some(pid);
+                break;
+            }
+            let ids = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+                .unwrap_or_default();
+            children.extend(ids.split_whitespace().filter_map(|s| s.parse::<u32>().ok()));
+        }
+        if let Some(pid) = decoder_id {
+            break pidfd_open(Pid::from_raw(pid as i32).unwrap(), PidfdFlags::empty()).unwrap();
+        }
+        assert!(Instant::now() < deadline, "sandboxed decoder did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let mut fds = [PollFd::new(&watch, PollFlags::IN)];
+    assert_eq!(poll(&mut fds, Some(&Timespec::default())).unwrap(), 0);
+    let cancel = CancelFlag::new(true);
+    let start = Instant::now();
+    let result = collect_preview(
+        Kind::Pdf,
+        decoder,
+        &InspectLimits::new(100, 8 * 1024 * 1024, 2_000_000),
+        &cancel,
+    );
+    assert!(matches!(result, Err(FsError::Cancelled)));
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert_eq!(
+        poll(
+            &mut fds,
+            Some(&Timespec::try_from(Duration::from_secs(2)).unwrap())
+        )
+        .unwrap(),
+        1
+    );
+    assert!(!Path::new(&format!("/proc/{wrapper}")).exists());
+}

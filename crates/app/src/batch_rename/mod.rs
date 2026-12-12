@@ -5,7 +5,7 @@ mod dialog;
 use self::dialog::Dialog;
 use super::{Workspace, overlays::Overlay};
 use crate::actions::{OpenBatchRename, Rename, UndoBatchRename};
-use crate::pane::{BatchSelection, Pane, PaneEvent};
+use crate::pane::{BatchSelection, PaneEvent};
 use file_explorer_core::batch_rename::{Plan, Rule};
 use file_explorer_fs::{CancelFlag, batch_rename::Snapshot};
 use gpui_kit::base::Root;
@@ -37,21 +37,17 @@ enum Event {
 struct Refresh {
     dir: PathBuf,
     directory_id: Option<(u64, u64)>,
-    panes: Vec<(WeakEntity<Pane>, BatchSelection, u64)>,
+    panes: std::collections::HashMap<EntityId, (BatchSelection, u64)>,
 }
 
 impl Refresh {
     fn finish(mut self, applied: bool, cx: &mut App) -> PathBuf {
         for pane in Workspace::live_panes_in(&self.dir, self.directory_id, None, cx) {
-            let previous = self
-                .panes
-                .iter()
-                .position(|(view, _, _)| view.entity_id() == pane.entity_id())
-                .map(|index| self.panes.swap_remove(index));
+            let previous = self.panes.remove(&pane.entity_id());
             pane.update(cx, |pane, cx| {
                 if applied
                     && pane.has_complete_listing()
-                    && let Some((_, selection, revision)) = previous
+                    && let Some((selection, revision)) = previous
                 {
                     pane.refresh_batch_selection_at_revision(selection, revision, cx);
                 } else {
@@ -196,9 +192,8 @@ impl Workspace {
                 let active = pane.read(cx);
                 active.has_complete_listing().then(|| {
                     (
-                        pane.downgrade(),
-                        active.batch_selection(plan),
-                        active.selection_revision(),
+                        pane.entity_id(),
+                        (active.batch_selection(plan), active.selection_revision()),
                     )
                 })
             })

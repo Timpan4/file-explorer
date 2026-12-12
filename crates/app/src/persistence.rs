@@ -96,14 +96,6 @@ pub(crate) fn bookmark_available(path: &Path) -> bool {
     path.is_dir()
 }
 
-pub(crate) fn unavailable_bookmarks(bookmarks: &[Bookmark]) -> HashSet<OsString> {
-    bookmarks
-        .iter()
-        .filter(|bookmark| !bookmark_available(&bookmark.path))
-        .map(|bookmark| bookmark.path.as_os_str().to_os_string())
-        .collect()
-}
-
 struct AppWriters(Entity<Persistence>);
 
 impl Global for AppWriters {}
@@ -172,11 +164,30 @@ impl Persistence {
         .flatten()
     }
 
-    pub(crate) fn pause_session(&mut self) {
-        std::mem::take(&mut self.session_permit).revoke();
+    pub(crate) fn pause_session(&mut self, cx: &mut Context<Self>) {
+        let permit = std::mem::take(&mut self.session_permit);
+        permit.stop();
+        cx.background_spawn(async move { permit.revoke() }).detach();
         self.debounce = None;
         self.pending_session = None;
         self.session.discard_pending();
+    }
+
+    pub(crate) fn defer_scroll(
+        &mut self,
+        snapshot: &WindowSnapshot,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(pending) = self.pending_session.as_mut()
+            && pending
+                .windows
+                .iter()
+                .any(|s| std::rc::Rc::ptr_eq(s, snapshot))
+        {
+            pending.due = cx.background_executor().now() + SESSION_SAVE_DELAY;
+            return true;
+        }
+        false
     }
 
     pub(crate) fn schedule_session(

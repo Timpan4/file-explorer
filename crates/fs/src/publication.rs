@@ -15,7 +15,8 @@ pub struct WritePermit {
 }
 
 impl WritePermit {
-    pub(crate) fn stop(&self) {
+    /// Reject new publications immediately. Call revoke off the UI thread to drain a rename already in progress.
+    pub fn stop(&self) {
         self.revoked.store(true, Ordering::Release);
     }
 

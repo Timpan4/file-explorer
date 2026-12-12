@@ -56,7 +56,7 @@ impl Workspace {
                         if current(cx).is_some_and(|p| p.restore_session) {
                             Self::publish_windows(cx);
                         } else if let Some(writer) = &this.persistence {
-                            writer.update(cx, |p, _| p.pause_session());
+                            writer.update(cx, |p, cx| p.pause_session(cx));
                         }
                         this.open_settings(w, cx);
                     }

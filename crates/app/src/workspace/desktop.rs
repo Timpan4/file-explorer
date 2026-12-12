@@ -6,7 +6,7 @@ impl Workspace {
         use crate::file_ops::Work;
         let pane = self.active_pane(cx);
         let state = pane.read(cx);
-        let paths = state.selected_paths();
+        let mut paths = state.selected_paths();
         let error = if state.is_inside_archive() {
             Some("Navigate out of the archive before exporting it")
         } else if extract && paths.len() != 1 {
@@ -21,7 +21,7 @@ impl Workspace {
                 .update(cx, |panel, cx| panel.show_action_error(message.into(), cx));
         } else {
             let job = if extract {
-                Work::Extract(paths[0].clone())
+                Work::Extract(paths.pop().expect("checked single selection"))
             } else {
                 Work::Compress(paths)
             };

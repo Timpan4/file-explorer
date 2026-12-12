@@ -2,7 +2,10 @@
 //! 128 MiB. A collision, a short write or a changed source just forces a decode.
 use super::*;
 use crate::WritePermit;
-use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
+use flate2::{
+    Compression,
+    read::{ZlibDecoder, ZlibEncoder},
+};
 use rustix::fs::{AtFlags, Mode, OFlags, openat, renameat, unlinkat};
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
@@ -10,11 +13,35 @@ use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 
 const SLOT_CAP: u64 = 256 * 1024;
-// Reserve the last 256 KiB slot for staging. The directory lock lets
+// Reserve the last 256 KiB slot for staging. The writer lock lets
 // the next writer reclaim this one name even after an abrupt exit.
 const SLOTS: u16 = 511;
 const STAGING: &str = "1ff.tile";
 const HEADER: usize = 32 + 32 + 8;
+
+const LOCK: &str = ".writer.lock";
+
+pub(super) fn writer_lock(directory: &File) -> io::Result<Option<File>> {
+    let file = File::from(openat(
+        directory,
+        LOCK,
+        OFlags::CREATE | OFlags::RDWR | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW,
+        Mode::RUSR | Mode::WUSR,
+    )?);
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.nlink() != 1
+        || meta.mode() & 0o077 != 0
+    {
+        return Err(io::Error::other("invalid thumbnail writer lock"));
+    }
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
+}
 
 pub(super) struct Slot {
     key: [u8; 32],
@@ -118,25 +145,26 @@ impl Slot {
         source: &File,
         permit: &WritePermit,
     ) -> io::Result<bool> {
-        if image.width.max(image.height) > 1024 {
+        if !permit.active() || image.width.max(image.height) > 1024 || !self.current(source) {
             return Ok(false);
         }
-        let mut encoded = ZlibEncoder::new(Vec::new(), Compression::fast());
-        encoded.write_all(&image.bgra_pixels)?;
-        let bytes = encoded.finish()?;
+        // Stop incompressible tiles as soon as the slot cannot hold them.
+        let encoded = ZlibEncoder::new(image.bgra_pixels.as_slice(), Compression::fast());
+        let mut bytes = Vec::new();
+        encoded
+            .take(SLOT_CAP - HEADER as u64 + 1)
+            .read_to_end(&mut bytes)?;
         if HEADER + bytes.len() > SLOT_CAP as usize {
             return Ok(false);
         }
         if !permit.active() {
             return Ok(false);
         }
-        match self.directory.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
-            Err(std::fs::TryLockError::Error(error)) => return Err(error),
-        }
+        let Some(lock) = writer_lock(&self.directory)? else {
+            return Ok(false);
+        };
         let result = self.publish(image, &bytes, source, permit);
-        let _ = self.directory.unlock();
+        let _ = lock.unlock();
         result
     }
 
@@ -221,7 +249,8 @@ mod tests {
         slot.store(&tile, &source, &next).unwrap();
         assert_eq!(slot.load().unwrap(), tile);
         assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
-        assert_eq!(fs::read_dir(&moved).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&moved).unwrap().count(), 2);
+        assert!(moved.join(LOCK).is_file());
         fs::remove_file(&directory).unwrap();
         fs::create_dir(&directory).unwrap();
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o777)).unwrap();
@@ -254,8 +283,9 @@ mod tests {
         assert_eq!(slot.load().unwrap(), first);
         fs::remove_dir(&stage).unwrap();
         fs::write(&stage, "stale").unwrap();
-        let lock = File::open(stage.parent().unwrap()).unwrap();
-        lock.try_lock().unwrap();
+        let lock = writer_lock(&File::open(stage.parent().unwrap()).unwrap())
+            .unwrap()
+            .unwrap();
         slot.store(&second, &source, &permit).unwrap();
         assert_eq!(fs::read(&stage).unwrap(), b"stale");
         assert_eq!(slot.load().unwrap(), first);
@@ -312,7 +342,8 @@ mod tests {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         store.probe();
         assert!(store.available());
-        assert!(fs::read_dir(dir).unwrap().next().is_none());
+        assert!(dir.join(LOCK).is_file());
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
     }
 
     #[test]
@@ -376,8 +407,9 @@ mod tests {
             !store.available(),
             "probe or cache hit hid the failed write"
         );
-        let lock = File::open(stage.parent().unwrap()).unwrap();
-        lock.try_lock().unwrap();
+        let lock = writer_lock(&File::open(stage.parent().unwrap()).unwrap())
+            .unwrap()
+            .unwrap();
         assert_eq!(load(30).width, 30);
         assert!(!store.available(), "skipped write hid the failure");
         lock.unlock().unwrap();

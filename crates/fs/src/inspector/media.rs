@@ -165,13 +165,22 @@ pub(super) fn render(
         ));
     }
     file.rewind()?;
-    let mut decoder = Decoder(
+    let decoder = Decoder(
         kind.command()
             .stdin(Stdio::from(file))
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?,
     );
+    collect_preview(kind, decoder, limits, cancel)
+}
+
+fn collect_preview(
+    kind: Kind,
+    mut decoder: Decoder,
+    limits: &InspectLimits,
+    cancel: &CancelFlag,
+) -> Result<PreviewContent, FsError> {
     let mut output = decoder
         .0
         .stdout
@@ -198,7 +207,10 @@ pub(super) fn render(
                 if let Some(status) = decoder.0.try_wait()? {
                     if !status.success() || png.is_empty() {
                         return Ok(PreviewContent::Unsupported(
-                            "media sandbox or decoder could not preview this file".into(),
+                            match kind{
+                                Kind::Pdf=>"Cannot preview this PDF. Check Poppler and Bubblewrap user namespace support.",
+                                Kind::Video|Kind::Audio=>"Cannot preview this media. Check FFmpeg fd: input and Bubblewrap user namespace support.",
+                            }.into(),
                         ));
                     }
                     break;
