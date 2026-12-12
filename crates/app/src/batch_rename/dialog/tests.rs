@@ -71,8 +71,9 @@ fn committed_batch_refresh_survives_the_origin_window(cx: &mut TestAppContext) {
     use gpui_kit::{VisualTestContext, px, size};
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
-    fs::write(dir.join("before"), "test").unwrap();
-    fs::write(dir.join("second"), "test").unwrap();
+    // Create in reverse order. Directory iteration order differs across filesystems.
+    fs::write(dir.join("second"), "two").unwrap();
+    fs::write(dir.join("before"), "one").unwrap();
     cx.update(|cx| {
         crate::init(cx);
         cx.set_global(LiveRefresh(false));
@@ -101,8 +102,9 @@ fn committed_batch_refresh_survives_the_origin_window(cx: &mut TestAppContext) {
     origin.run_until_parked();
     origin.simulate_keystrokes("enter");
     origin.run_until_parked();
-    assert!(dir.join("after-1").exists());
-    assert!(!dir.join("before").exists());
+    assert_eq!(fs::read(dir.join("after-1")).unwrap(), b"one");
+    assert_eq!(fs::read(dir.join("after-2")).unwrap(), b"two");
+    assert!(!dir.join("before").exists() && !dir.join("second").exists());
     let queue = second.read_with(cx, |ws, _| ws.file_operations().clone());
     assert!(queue.read_with(cx, |q, _| q.is_busy()));
     origin.update(|window, _| window.remove_window());
@@ -111,25 +113,28 @@ fn committed_batch_refresh_survives_the_origin_window(cx: &mut TestAppContext) {
     survivor.run_until_parked();
     assert!(weak.upgrade().is_none());
     let pane = cx.update(|cx| second.read(cx).active_pane(cx));
-    assert_eq!(
-        cx.update(|cx| pane.read(cx).entries()[0].name.clone()),
-        "before"
-    );
+    let assert_visible = |cx: &mut TestAppContext, expected: [&str; 2]| {
+        pane.read_with(cx, |pane, _| {
+            let names = pane
+                .rows()
+                .iter()
+                .map(|&row| pane.entries()[row as usize].name.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(names, expected);
+        });
+    };
+    assert_visible(cx, ["before", "second"]);
     release.send(()).unwrap();
     survivor.run_until_parked();
     assert!(!queue.read_with(cx, |q, _| q.is_busy()));
-    assert_eq!(
-        cx.update(|cx| pane.read(cx).entries()[0].name.clone()),
-        "after-1"
-    );
+    assert_visible(cx, ["after-1", "after-2"]);
     survivor.update(|w, _| w.activate_window());
     survivor.simulate_keystrokes("ctrl-z");
     survivor.run_until_parked();
-    assert!(dir.join("before").exists() && dir.join("second").exists());
-    assert_eq!(
-        cx.update(|cx| pane.read(cx).entries()[0].name.clone()),
-        "before"
-    );
+    assert_eq!(fs::read(dir.join("before")).unwrap(), b"one");
+    assert_eq!(fs::read(dir.join("second")).unwrap(), b"two");
+    assert!(!dir.join("after-1").exists() && !dir.join("after-2").exists());
+    assert_visible(cx, ["before", "second"]);
 }
 
 #[gpui_kit::test]
