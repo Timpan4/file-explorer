@@ -21,6 +21,7 @@ fn a_merge_child_never_uses_a_replacement_parent() {
         }
         let mut undo = Undo::default();
         let mut job = Job {
+            track: true,
             kind: TransferKind::Move,
             cancel: &CancelFlag::default(),
             copied: &mut |_| {},
@@ -67,6 +68,7 @@ fn a_blocked_rollback_keeps_the_restore_step_and_reports_the_changed_parent() {
     let mut merged_children = false;
     let cancel = CancelFlag::default();
     let mut job = Job {
+        track: true,
         kind: TransferKind::Copy,
         cancel: &cancel,
         copied: &mut |_| {},
@@ -108,6 +110,7 @@ fn a_blocked_rollback_keeps_the_restore_step_and_reports_the_changed_parent() {
     fs::rename(&parent, &away).unwrap();
     fs::create_dir(&parent).unwrap();
     let mut job = Job {
+        track: true,
         kind: TransferKind::Copy,
         cancel: &cancel,
         copied: &mut |_| {},

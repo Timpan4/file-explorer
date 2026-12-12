@@ -367,7 +367,7 @@ fn a_new_arrival_before_undo_registration_is_never_this_transfers_output() {
         let original = crate::recovery::Stamp::read(&source).unwrap();
         let result = transfer_item(
             kind,
-            (&source, original),
+            (&source, original, true),
             Some(&target),
             None,
             &CancelFlag::default(),
@@ -419,7 +419,7 @@ fn same_mount_move_preserves_a_file_edited_during_the_final_prompt() {
     let original = crate::recovery::Stamp::read(&source).unwrap();
     let result = transfer_item(
         TransferKind::Move,
-        (&source, original),
+        (&source, original, true),
         Some(&target),
         None,
         &CancelFlag::default(),

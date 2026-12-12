@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 #[path = "bench_workspace/presentation.rs"]
 mod presentation;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Stage {
     Startup,
     Load,
@@ -373,7 +373,11 @@ impl Probe {
                 // Leave room for the viewport even in a small fixture.
                 let available = f32::from(height - bounds.size.height);
                 let step = (row_height * 3.).min((available / this.frame_count as f32).floor());
-                assert!(step >= 1., "increase file count or reduce scroll frames");
+                if step<1. {
+                    eprintln!("Not enough scroll travel for {} frames ({available:.0} px available). Increase the file count or reduce EXPLORER_BENCH_FRAMES.",this.frame_count);
+                    cx.quit();
+                    return;
+                }
                 (bounds.center(), step)
             };
             // The unfocused layer needs sustained pointer input to exercise
@@ -590,6 +594,27 @@ fn main() -> anyhow::Result<()> {
                             previous_offset: 0.,
                             dispatched_step: None,
                         });
+                        // A stalled load or a compositor withholding the next
+                        // frame must also fail when the example is run directly.
+                        let monitor = probe.downgrade();
+                        cx.spawn(async move |cx| {
+                            loop {
+                                cx.background_executor().timer(Duration::from_secs(5)).await;
+                                let Ok((stage, elapsed)) = monitor.read_with(cx, |probe, _| {
+                                    (probe.stage, probe.started.elapsed())
+                                }) else {
+                                    break;
+                                };
+                                if elapsed >= Duration::from_secs(30) {
+                                    eprintln!(
+                                        "Benchmark timed out in {stage:?} after {elapsed:.1?}"
+                                    );
+                                    cx.update(|cx| cx.quit());
+                                    break;
+                                }
+                            }
+                        })
+                        .detach();
                         cx.new(|cx| Root::new(probe, window, cx).bg(gpui_kit::transparent_black()))
                     })
                 });

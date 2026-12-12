@@ -79,6 +79,7 @@ fn pin(path: &Path, stamp: Stamp) -> io::Result<fs::File> {
 }
 
 pub(super) struct Job<'a> {
+    pub track: bool,
     pub kind: TransferKind,
     pub cancel: &'a CancelFlag,
     pub copied: &'a mut dyn FnMut(u64),
@@ -221,7 +222,7 @@ impl Job<'_> {
             .or(parents);
         let outcome = transfer_item(
             self.kind,
-            (source, source_stamp),
+            (source, source_stamp, self.track),
             folder,
             approved,
             self.cancel,
@@ -275,7 +276,7 @@ impl Job<'_> {
             let staging = fs::File::open(temp.path())?;
             let result = transfer_item(
                 TransferKind::Copy,
-                (source, source_stamp),
+                (source, source_stamp, false),
                 Some(temp.path()),
                 Some((&from.directory, &staging)),
                 self.cancel,

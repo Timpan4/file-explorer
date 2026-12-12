@@ -323,12 +323,15 @@ fn measure_copy(runs: usize) -> Result<Vec<Duration>, Box<dyn Error>> {
             |_, _| ConflictChoice::Skip,
         );
         times.push(start.elapsed());
-        if reports.len() != 1
-            || !matches!(reports[0].outcome, ItemOutcome::Completed { .. })
-            || fs::read(dest.join("4MiB"))? != payload
-        {
+        if reports.len() != 1 || !matches!(reports[0].outcome, ItemOutcome::Completed { .. }) {
+            return Err(format!("copy failed before readback: {reports:?}").into());
+        }
+        let output = dest.join("4MiB");
+        if fs::read(&output)? != payload {
             return Err("copy failed the readback check".into());
         }
+        fs::remove_file(output)?;
+        fs::remove_dir(dest)?;
     }
     Ok(times)
 }

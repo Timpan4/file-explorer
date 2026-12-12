@@ -104,7 +104,11 @@ pub struct Label {
 }
 
 impl Label {
-    pub fn prepare(text: String, style: Style) -> Rc<Self> {
+    pub fn prepare(mut text: String, style: Style) -> Rc<Self> {
+        if text.len() > 4096 {
+            text.truncate(text.floor_char_boundary(4096));
+            text.push('…');
+        }
         let label = Rc::new(Self {
             text,
             style,
@@ -143,9 +147,26 @@ impl DragIcon {
             + 'static,
     {
         let label = PENDING.take().upgrade()?;
-        let (mut image, scale) = paint::render(&label.text, &label.style)?;
-        let mut file = File::from(memfd_create(c"explorer-drag-icon", MemfdFlags::CLOEXEC).ok()?);
-        file.write_all(&image.data().ok()?).ok()?;
+        if wayland_client::Proxy::version(compositor) < 3 {
+            return None;
+        }
+        let (mut image, scale) = paint::render(&label.text, &label.style).or_else(|| {
+            eprintln!("Could not render the drag preview");
+            None
+        })?;
+        let mut file = File::from(
+            memfd_create(c"explorer-drag-icon", MemfdFlags::CLOEXEC)
+                .inspect_err(|error| eprintln!("Cannot allocate drag preview. {error}"))
+                .ok()?,
+        );
+        file.write_all(
+            &image
+                .data()
+                .inspect_err(|error| eprintln!("Cannot read drag preview. {error}"))
+                .ok()?,
+        )
+        .inspect_err(|error| eprintln!("Cannot write drag preview. {error}"))
+        .ok()?;
         let length = image.stride().checked_mul(image.height())?;
         let pool = shm.create_pool(file.as_fd(), length, queue, ());
         let buffer = pool.create_buffer(

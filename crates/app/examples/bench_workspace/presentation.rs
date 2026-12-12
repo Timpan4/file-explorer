@@ -30,6 +30,7 @@ enum Sample {
 struct Events {
     frames: Vec<Sample>,
     hardware_completions: usize,
+    pending: usize,
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Events {
@@ -68,9 +69,13 @@ impl Dispatch<WpPresentationFeedback, usize> for Events {
                     state.hardware_completions += 1;
                 }
                 let seconds = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
+                state.pending -= 1;
                 state.frames[*index] = Sample::Shown(Duration::new(seconds, tv_nsec));
             }
-            Event::Discarded => state.frames[*index] = Sample::Discarded,
+            Event::Discarded => {
+                state.pending -= 1;
+                state.frames[*index] = Sample::Discarded;
+            }
             _ => {}
         }
     }
@@ -119,6 +124,7 @@ impl Recorder {
         submission::arm(surface.id().protocol_id());
         let index = self.events.frames.len();
         self.events.frames.push(Sample::Pending);
+        self.events.pending += 1;
         self.protocol
             .feedback(&surface, &self.queue.handle(), index);
         Ok(())
@@ -127,12 +133,7 @@ impl Recorder {
     // The host event loop reads the display. Only drain our guest queue here.
     pub(super) fn pending(&mut self) -> Result<usize> {
         self.queue.dispatch_pending(&mut self.events)?;
-        Ok(self
-            .events
-            .frames
-            .iter()
-            .filter(|s| matches!(s, Sample::Pending))
-            .count())
+        Ok(self.events.pending)
     }
 
     pub(super) fn finish(self, count: usize) -> Result<Report> {

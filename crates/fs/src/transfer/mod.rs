@@ -33,7 +33,7 @@ pub fn execute_transfer<R: Into<ConflictResolution>>(
     on_progress: impl FnMut(&TransferProgress),
     mut on_conflict: impl FnMut(&Path, &Path) -> R,
 ) -> Vec<ItemReport> {
-    execute_recoverable(request, cancel, on_progress, |source, dest, _| {
+    execute_inner(request, cancel, false, on_progress, |source, dest, _| {
         on_conflict(source, dest)
     })
     .0
@@ -43,13 +43,26 @@ pub fn execute_transfer<R: Into<ConflictResolution>>(
 pub fn execute_recoverable<R: Into<ConflictResolution>>(
     request: &TransferRequest,
     cancel: &CancelFlag,
+    on_progress: impl FnMut(&TransferProgress),
+    on_conflict: impl FnMut(&Path, &Path, Option<ConflictChoice>) -> R,
+) -> (Vec<ItemReport>, Undo) {
+    execute_inner(request, cancel, true, on_progress, on_conflict)
+}
+
+fn execute_inner<R: Into<ConflictResolution>>(
+    request: &TransferRequest,
+    cancel: &CancelFlag,
+    track: bool,
     mut on_progress: impl FnMut(&TransferProgress),
     mut on_conflict: impl FnMut(&Path, &Path, Option<ConflictChoice>) -> R,
 ) -> (Vec<ItemReport>, Undo) {
     #[cfg(target_os = "linux")]
     let mut undo = Undo::default();
     #[cfg(not(target_os = "linux"))]
-    let undo = Undo;
+    let undo = {
+        let _ = track;
+        Undo
+    };
     let mut reports = Vec::with_capacity(request.sources.len());
     let mut policy = ConflictPolicy::new(request.kind);
     let mut progress = TransferProgress {
@@ -85,6 +98,7 @@ pub fn execute_recoverable<R: Into<ConflictResolution>>(
             };
             #[cfg(target_os = "linux")]
             let result = conflicts::Job {
+                track,
                 kind: request.kind,
                 cancel,
                 copied: &mut copied,
@@ -137,6 +151,10 @@ pub fn execute_recoverable<R: Into<ConflictResolution>>(
                 message: format!("Partially merged {}. {reason}", source.display()),
             }
         };
+        #[cfg(target_os = "linux")]
+        if !track {
+            undo = Undo::default();
+        }
         reports.push(ItemReport {
             changed_directories: changed_directories.into_iter().collect(),
             source: source.clone(),
@@ -281,7 +299,7 @@ mod linux {
 
     pub(super) fn transfer_item(
         kind: TransferKind,
-        (source, mut original): (&Path, Original),
+        (source, mut original, track): (&Path, Original, bool),
         destination: Option<&Path>,
         approved: Option<(&File, &File)>,
         cancel: &CancelFlag,
@@ -334,7 +352,7 @@ mod linux {
         let mut target = Target::new(&destination, name, metadata.is_dir());
         let cross_device = kind == TransferKind::Move;
         if cross_device && metadata.dev() == destination_identity.0 {
-            let proof = OutputProof::prepare(pinned.try_clone()?, cancel)?;
+            let proof = OutputProof::for_transfer(pinned.try_clone()?, cancel, track)?;
             let back = ReturnPath::new(&source_folder.dir, name)?;
             match target.claim(&anchored, cancel, conflict, Some(&mut original)) {
                 Err(FsError::Io(error)) if error.kind() == io::ErrorKind::CrossesDevices => {
@@ -388,7 +406,7 @@ mod linux {
             )
             .map_err(io::Error::from)?,
         );
-        let proof = OutputProof::prepare(output, cancel)?;
+        let proof = OutputProof::for_transfer(output, cancel, track)?;
         let Some(dest) = target
             .claim(&staged, cancel, conflict, None)
             .map_err(|error| at_target(&target, error))?

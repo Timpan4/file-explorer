@@ -500,9 +500,21 @@ pub(crate) struct OutputProof {
 
 impl OutputProof {
     pub(crate) fn prepare(file: fs::File, cancel: &CancelFlag) -> Result<Self, FsError> {
+        Self::for_transfer(file, cancel, true)
+    }
+
+    pub(crate) fn for_transfer(
+        file: fs::File,
+        cancel: &CancelFlag,
+        track: bool,
+    ) -> Result<Self, FsError> {
         let root = Stamp::from(&file.metadata()?);
         let mut remaining = MAX_STAMPS;
-        let tree = snapshot_pinned(&file, &mut remaining, cancel);
+        let tree = if track {
+            snapshot_pinned(&file, &mut remaining, cancel)
+        } else {
+            Ok(BTreeMap::from([(PathBuf::new(), root)]))
+        };
         if cancel.load(Ordering::Relaxed) {
             return Err(FsError::Cancelled);
         }
