@@ -35,8 +35,8 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let instance = match Instance::acquire(&request) {
-        Ok(Some(instance)) => instance,
+    let (instance, initial) = match Instance::acquire(&request) {
+        Ok(Some(opened)) => opened,
         Ok(None) => {
             if from_manager {
                 desktop_bus::acknowledge();
@@ -73,19 +73,8 @@ fn main() -> ExitCode {
             }
             let opened_window = instance.listen(cx);
             let startup = StartupState::load(file_explorer_fs::home_dir(), None, cx);
-            let executor = cx.background_executor().clone();
-            let initial = cx.spawn(async move |_| request.resolve(&executor).await);
             cx.spawn(async move |cx| {
                 let mut startup = startup.await;
-                let initial = match initial.await {
-                    Ok(targets) => targets,
-                    Err(error) => {
-                        eprintln!("file-explorer: {error}");
-                        WINDOW_FAILED.store(true, Ordering::Relaxed);
-                        cx.update(|cx| cx.quit());
-                        return;
-                    }
-                };
                 startup.start_in(initial.folders.first().map(|(dir, _)| dir.clone()));
                 let opened = cx.update(|cx| Workspace::open_main(startup, initial, cx));
                 if let Err(error) = opened.await {

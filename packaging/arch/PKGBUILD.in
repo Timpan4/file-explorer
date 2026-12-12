@@ -9,7 +9,7 @@ license=(MIT Apache-2.0)
 depends=(bash cairo fontconfig glib2 glibc hicolor-icon-theme libgcc libgit2.so libx11
          libxcb libxkbcommon libxkbcommon-x11 pango util-linux vulkan-icd-loader wayland xdg-utils)
 makedepends=('rust>=1.100' pkgconf)
-checkdepends=(desktop-file-utils bubblewrap poppler ffmpeg)
+checkdepends=(dbus desktop-file-utils bubblewrap poppler ffmpeg)
 optdepends=(
   'xdg-desktop-portal: use Explorer for portal file dialogs'
   'gvfs: removable volumes and SFTP'

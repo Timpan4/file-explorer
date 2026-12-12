@@ -210,7 +210,43 @@ impl Request {
         Ok(Self { intent, paths })
     }
 
-    pub async fn resolve(self, executor: &gpui_kit::BackgroundExecutor) -> Result<Targets, String> {
+    fn validated(targets: Targets) -> Result<Targets, String> {
+        if targets.folders.is_empty()
+            && let Some(message) = targets.errors.first()
+        {
+            return Err(message.clone());
+        }
+        if targets.properties && targets.folders.len() > 1 {
+            return Err("Show properties for items in one folder at a time".into());
+        }
+        Ok(targets)
+    }
+
+    // The initial process has no GPUI executor yet. A slow mount must not
+    // reserve the application name or prevent a second process from opening.
+    fn initial(&self) -> Result<Targets, String> {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let intent = self.intent;
+        let paths = self.paths.clone();
+        std::thread::Builder::new()
+            .name("resolve-initial".into())
+            .spawn(move || {
+                let _ = send.send(resolve(intent, paths));
+            })
+            .map_err(|error| error.to_string())?;
+        let targets =
+            receive
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|error| match error {
+                    std::sync::mpsc::RecvTimeoutError::Timeout => {
+                        "Timed out opening the requested location"
+                    }
+                    std::sync::mpsc::RecvTimeoutError::Disconnected => "Folder reader stopped",
+                })?;
+        Self::validated(targets)
+    }
+
+    async fn resolve(self, executor: &gpui_kit::BackgroundExecutor) -> Result<Targets, String> {
         static READS: AtomicUsize = AtomicUsize::new(0);
         let slot = Slot::reserve(&READS, 6).ok_or("Too many pending folder requests")?;
         let (send, receive) = oneshot::channel();
@@ -225,24 +261,22 @@ impl Request {
         match select(receive, executor.timer(Duration::from_secs(5))).await {
             Either::Left((result, _)) => {
                 let targets = result.map_err(|_| "Folder reader stopped".to_owned())?;
-                if targets.folders.is_empty()
-                    && let Some(message) = targets.errors.first()
-                {
-                    return Err(message.clone());
-                }
-                Ok(targets)
+                Self::validated(targets)
             }
             Either::Right(_) => Err("Timed out opening the requested location".into()),
         }
     }
 
-    async fn forward(&self, connection: &Connection) -> zbus::Result<()> {
-        let uris = self
-            .paths
+    fn uris(&self) -> fdo::Result<Vec<String>> {
+        self.paths
             .iter()
             .map(|path| file_uri(path))
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| zbus::Error::Failure(error.into()))?;
+            .map_err(|error| fdo::Error::InvalidArgs(error.into()))
+    }
+
+    async fn forward(&self, connection: &Connection) -> zbus::Result<()> {
+        let uris = self.uris()?;
         let mode = self.mode();
         connection
             .call_method(Some(APP), PATH, Some(APP), "Open", &(mode, uris))
@@ -345,7 +379,14 @@ impl Instance {
         opened
     }
 
-    pub fn acquire(request: &Request) -> zbus::Result<Option<Self>> {
+    pub fn acquire(request: &Request) -> zbus::Result<Option<(Self, Targets)>> {
+        Self::acquire_with(request, Request::initial)
+    }
+
+    fn acquire_with(
+        request: &Request,
+        initial: impl FnOnce(&Request) -> Result<Targets, String>,
+    ) -> zbus::Result<Option<(Self, Targets)>> {
         let (sender, requests) = async_channel::bounded(32);
         zbus::block_on(async {
             let builder = Builder::session();
@@ -358,20 +399,32 @@ impl Instance {
                 Ok(connection) => connection,
                 Err(error) => {
                     eprintln!("File Explorer running without a session bus. {error}");
-                    return Ok(Some(Self {
-                        _connection: None,
-                        requests,
-                    }));
+                    let targets = initial(request).map_err(zbus::Error::Failure)?;
+                    return Ok(Some((
+                        Self {
+                            _connection: None,
+                            requests,
+                        },
+                        targets,
+                    )));
                 }
             };
+            if has_owner(&connection).await? {
+                request.forward(&connection).await?;
+                return Ok(None);
+            }
+            let targets = initial(request).map_err(zbus::Error::Failure)?;
             match connection
                 .request_name_with_flags(APP, Flags::DO_NOT_QUEUE)
                 .await
             {
-                Ok(_) => Ok(Some(Self {
-                    _connection: Some(connection),
-                    requests,
-                })),
+                Ok(_) => Ok(Some((
+                    Self {
+                        _connection: Some(connection),
+                        requests,
+                    },
+                    targets,
+                ))),
                 Err(zbus::Error::NameTaken) => {
                     request.forward(&connection).await?;
                     Ok(None)
@@ -382,19 +435,13 @@ impl Instance {
     }
 }
 
-// A slow child may own a working application before the delivery deadline.
-// Never terminate an adopted GUI. A failed bus lookup also leaves it alone.
-fn unregistered_child(connection: &Connection, pid: u32) -> bool {
-    zbus::block_on(async {
-        let (Ok(bus), Ok(name)) = (fdo::DBusProxy::new(connection).await, APP.try_into()) else {
-            return false;
-        };
-        match bus.get_connection_unix_process_id(name).await {
-            Ok(owner) => owner != pid,
-            Err(fdo::Error::NameHasNoOwner(_)) => true,
-            Err(_) => false,
-        }
-    })
+async fn has_owner(connection: &Connection) -> fdo::Result<bool> {
+    let bus = fdo::DBusProxy::new(connection).await?;
+    bus.name_has_owner(
+        APP.try_into()
+            .map_err(|_| fdo::Error::Failed("Invalid application name".into()))?,
+    )
+    .await
 }
 
 struct FileManager {
@@ -409,14 +456,7 @@ impl FileManager {
         uris: Vec<String>,
     ) -> fdo::Result<()> {
         let request = Request::from_uris(intent, &uris)?;
-        let bus = fdo::DBusProxy::new(connection).await?;
-        if bus
-            .name_has_owner(
-                APP.try_into()
-                    .map_err(|_| fdo::Error::Failed("Invalid application name".into()))?,
-            )
-            .await?
-        {
+        if has_owner(connection).await? {
             return request.forward(connection).await.map_err(Into::into);
         }
         static LAUNCHES: AtomicUsize = AtomicUsize::new(0);
@@ -429,10 +469,9 @@ impl FileManager {
         command
             .stdin(Stdio::from(OwnedFd::from(child)))
             .arg(LAUNCH_FLAG);
-        let message = serde_json::to_vec(&(request.mode(), uris))
+        let message = serde_json::to_vec(&(request.mode(), request.uris()?))
             .map_err(|error| fdo::Error::Failed(error.to_string()))?;
         let (send, receive) = oneshot::channel();
-        let connection = connection.clone();
         // Start the waiter first, so even a failed thread launch cannot orphan a child.
         std::thread::Builder::new()
             .name("desktop-launch".into())
@@ -444,15 +483,9 @@ impl FileManager {
                     Ok(mut child) => {
                         let result = deliver(peer, &message);
                         drop(slot);
-                        let failed = result.is_err();
                         let _ = send.send(result);
-                        if failed
-                            && matches!(child.try_wait(), Ok(None))
-                            && unregistered_child(&connection, child.id())
-                        {
-                            let _ = child.kill();
-                        }
-                        drop(connection);
+                        // Delivery failure closes the socket. The child alone
+                        // knows whether it can still serve another request.
                         let _ = child.wait();
                     }
                     Err(error) => {
@@ -583,6 +616,65 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn property_groups_are_checked_again_after_parent_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("project/sub");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("file"), b"").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let request =
+            Request::checked(Intent::Properties, vec![link.join(".."), link.join("file")]).unwrap();
+        assert!(request.initial().unwrap_err().contains("one folder"));
+        let request =
+            Request::from_uris(Intent::Reveal, &["file://localhost/a%20b".into()]).unwrap();
+        assert_eq!(request.uris().unwrap(), ["file:///a%20b"]);
+    }
+
+    #[test]
+    fn overlapping_cold_launches_ignore_an_invalid_initial_request() {
+        const PRIVATE: &str = "EXPLORER_PRIVATE_OVERLAP_TEST";
+        if std::env::var_os(PRIVATE).is_none() {
+            let child = Command::new("dbus-run-session")
+                .arg("--")
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", "desktop_bus::tests::overlapping_cold_launches_ignore_an_invalid_initial_request", "--nocapture"])
+                .env(PRIVATE, "1")
+                .env_remove("DBUS_SESSION_BUS_ADDRESS")
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success()
+                    && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+                "{} {}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            );
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let bad = Request::checked(Intent::Open, vec![root.path().join("missing")]).unwrap();
+        let good = Request::checked(Intent::Open, vec![root.path().into()]).unwrap();
+        let (entered, wait) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let first = std::thread::spawn(move || {
+            Instance::acquire_with(&bad, |request| {
+                entered.send(()).unwrap();
+                gate.recv_timeout(CALL_TIMEOUT).unwrap();
+                request.initial()
+            })
+            .is_err()
+        });
+        wait.recv_timeout(CALL_TIMEOUT).unwrap();
+        let (owner, targets) = Instance::acquire(&good).unwrap().unwrap();
+        assert!(owner._connection.is_some());
+        assert_eq!(targets.folders[0].0, root.path());
+        release.send(()).unwrap();
+        assert!(first.join().unwrap());
+        assert!(zbus::block_on(has_owner(owner._connection.as_ref().unwrap())).unwrap());
     }
 
     #[test]

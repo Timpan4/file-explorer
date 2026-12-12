@@ -24,6 +24,12 @@ pub fn resolve(intent: Intent, paths: Vec<PathBuf>) -> Targets {
     };
     let mut by_parent = HashMap::new();
     for path in paths {
+        // A trailing slash or dot makes symlink_metadata follow the link.
+        // Components strips those without collapsing parent traversals.
+        let path = match intent {
+            Intent::Open => path,
+            Intent::Reveal | Intent::Properties => path.components().collect(),
+        };
         let metadata = match intent {
             Intent::Open => path.metadata(),
             Intent::Reveal | Intent::Properties => path.symlink_metadata(),
@@ -101,6 +107,16 @@ mod tests {
         std::os::unix::fs::symlink("gone", &link).unwrap();
         let folder = dir.path().join("folder");
         std::fs::create_dir(&folder).unwrap();
+        for intent in [Intent::Reveal, Intent::Properties] {
+            for path in [link.join(""), link.join(".")] {
+                let targets = resolve(intent, vec![path]);
+                assert!(targets.errors.is_empty());
+                assert_eq!(
+                    targets.folders,
+                    [(dir.path().to_owned(), vec!["link".into()])]
+                );
+            }
+        }
         let targets = resolve(
             Intent::Properties,
             vec![link, folder, dir.path().join("missing")],
