@@ -14,6 +14,13 @@ mkdir -p "$HOME/.local" "$HOME/state-store"
 ln -s "$HOME/state-store" "$XDG_STATE_HOME"
 mkdir -p "$CARGO_HOME/bin" "$XDG_DATA_HOME/applications" "$XDG_STATE_HOME/file-explorer" \
     "$XDG_CONFIG_HOME/xdg-desktop-portal"
+if XDG_CONFIG_HOME="$HOME/../${HOME##*/}/.config" bash scripts/install-cosmic.sh --install 2>"$fixture/error"; then exit 1; fi
+grep -Fq 'Parent components' "$fixture/error"
+if XDG_CURRENT_DESKTOP=GNOME:COSMIC bash scripts/install-cosmic.sh --install 2>"$fixture/error"; then exit 1; fi
+grep -Fq 'COSMIC first' "$fixture/error"
+test ! -e "$XDG_STATE_HOME/file-explorer/installations"
+test ! -e "$CARGO_HOME/bin/file-explorer"
+echo 'Rejected ambiguous paths and higher-priority desktop defaults before installation'
 portal="$XDG_CONFIG_HOME/xdg-desktop-portal/cosmic-portals.conf"
 previous="$XDG_DATA_HOME/applications/file-explorer.desktop"
 executable="$CARGO_HOME/bin/file-explorer"
@@ -145,15 +152,58 @@ test ! -e "$XDG_DATA_HOME/applications/dev.file-explorer.desktop"
 bash scripts/install-cosmic.sh --restore "$failed"
 echo 'Exclusive lock, resumable restore and rollback after database failure passed'
 
+# Simulate a user edit after rollback has checked its whole manifest. It
+# must keep the edit and still restore the MIME settings later in the list.
+cat > "$fixture/fail/mv" <<'STUB'
+#!/usr/bin/env bash
+src=${@: -2:1}
+if [[ $src == */.explorer-restore.* && ! -e $HOME/raced ]]; then
+    touch "$HOME/raced"
+    printf '# edited during rollback\n' >> "$XDG_CONFIG_HOME/xdg-desktop-portal/cosmic-portals.conf"
+fi
+exec /usr/bin/mv "$@"
+STUB
+chmod +x "$fixture/fail/mv"
+mime="$XDG_CONFIG_HOME/mimeapps.list"
+cp -p "$mime" "$fixture/mime-original"
+if PATH="$fixture/fail:$PATH" bash scripts/install-cosmic.sh --install > "$fixture/racing" 2>"$fixture/racing-error"; then exit 1; fi
+test -f "$fixture/raced"
+grep -Fq "Changed during desktop update, leaving $portal in place" "$fixture/racing-error"
+grep -Fxq '# edited during rollback' "$portal"
+cmp "$fixture/mime-original" "$mime"
+cmp "$specific" "$backup$specific"
+cmp /usr/bin/true "$executable"
+test -z "$(find "$fixture" -name '.explorer-restore.*' -print -quit)"
+cp -p "$backup$portal" "$portal"
+echo 'Rollback skipped an intervening edit and restored later defaults'
+
+# Rendering invalid preferences must not advertise an unusable backup.
+printf '[invalid]\n' > "$portal"
+installs="$XDG_STATE_HOME/file-explorer/installations"
+find "$installs" -maxdepth 1 -name 'before.*' | sort > "$fixture/before"
+if bash scripts/install-cosmic.sh --install > "$fixture/bad" 2>&1; then exit 1; fi
+grep -q 'Invalid portal preference file' "$fixture/bad"
+if grep -q '^Backup: ' "$fixture/bad"; then exit 1; fi
+find "$installs" -maxdepth 1 -name 'before.*' | sort | cmp "$fixture/before" -
+cp -p "$backup$portal" "$portal"
+
 # Rollback must clean temporary files even if its own rename fails.
 cat > "$fixture/fail/mv" <<'STUB'
 #!/usr/bin/env bash
-if [[ $2 == */.explorer-restore.* ]]; then exit 18; fi
+src=${@: -2:1}
+if [[ $src == */.explorer-restore.* ]]; then
+    test -f "$src" || exit 17
+    printf '%s\n' "$src" > "$HOME/failed-rename"
+    exit 18
+fi
 exec /usr/bin/mv "$@"
 STUB
 chmod +x "$fixture/fail/mv"
 if PATH="$fixture/fail:$PATH" bash scripts/install-cosmic.sh --install > "$fixture/attempt2" 2>"$fixture/error2"; then exit 1; fi
 grep -Fq 'Retry --restore' "$fixture/error2"
+test -s "$fixture/failed-rename"
+read -r restore_tmp < "$fixture/failed-rename"
+[[ $restore_tmp == "$fixture"/*/.explorer-restore.* && ! -e $restore_tmp ]]
 test -z "$(find "$fixture" -name '.explorer-restore.*' -print -quit)"
 failed=$(sed -n 's/^Backup: //p' "$fixture/attempt2")
 bash scripts/install-cosmic.sh --restore "$failed"

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The package database, installed files, HOME, buses, compositor and migration
-# all live in disposable roots. Only read the host package db for dependency checks.
+# all live in disposable roots. Seed dependency information from the local database.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [[ ${1:-} == --inside ]]; then
@@ -27,6 +27,14 @@ if [[ ${1:-} == --inside ]]; then
     portal=$XDG_CONFIG_HOME/xdg-desktop-portal/cosmic-portals.conf
     printf '[preferred]\ndefault=cosmic;gtk;\norg.freedesktop.impl.portal.Secret=custom;\n' > "$portal"
     printf 'preserve\n' > "$XDG_STATE_HOME/file-explorer/session.json"
+    mkdir "$HOME/alias"
+    ln -s /usr/share/applications "$HOME/alias/applications"
+    for shared in /usr/share "$HOME/alias"; do
+        if XDG_DATA_HOME="$shared" bash "$installer" --package --migrate > "$HOME/refusal" 2>&1; then exit 1; fi
+        grep -Fq 'aliases a packaged file' "$HOME/refusal"
+        test -f /usr/share/applications/dev.file-explorer.desktop
+        test -z "$(find "$XDG_STATE_HOME/file-explorer" -name 'before.*' -print -quit)"
+    done
     EXPLORER_BIN=/usr/bin/file-explorer bash scripts/install-cosmic.sh --install
     hash -r
     test "$(command -v file-explorer)" = "$CARGO_HOME/bin/file-explorer"
@@ -86,13 +94,20 @@ mkdir -p "$root"/{var/lib/pacman,var/cache/pacman/pkg,var/log,etc/pacman.d/hooks
     pacman-conf --verbose Architecture SigLevel LocalFileSigLevel
 } > "$work/pacman.conf"
 printf 'unrelated\n' > "$root/home/control"
+# Keep the real dependency checks, signature policy and scriptlet handling.
+# Copy metadata only. The new package must own the first Explorer installation.
+db=$root/var/lib/pacman
+cp -a --reflink=auto "$(pacman-conf DBPath)/local" "$db/"
+if installed=$(pacman -Q "$name" 2>/dev/null); then
+    rm -rf -- "$db/local/$name-${installed#* }"
+fi
 private_pacman() {
     fakeroot pacman --config "$work/pacman.conf" --root "$root" --dbpath "$root/var/lib/pacman" \
         --cachedir "$root/var/cache/pacman/pkg" --logfile "$root/var/log/pacman.log" \
         --noconfirm "$@"
 }
 for package in "$older" "$newer"; do
-    private_pacman -Udd --noscriptlet "$package"
+    private_pacman -U "$package"
     test "$(private_pacman -Q "$name")" = "$(pacman -Qp "$package")"
     private_pacman -Qk "$name"
     test -x "$root/usr/bin/file-explorer"
@@ -103,6 +118,28 @@ for package in "$older" "$newer"; do
     done < "$work/installed"
     grep -Fxq 'unrelated' "$root/home/control"
 done
+# Start the executable with only its declared transitive libraries available.
+# pactree's graph maps versioned requirements and virtual names to providers.
+pactree -b "$db" -g "$name" | awk -F '"' '
+    / -> / { deps[$4]=1 }
+    /arrowhead=none/ { aliases[$2]=1 }
+    END { for (p in deps) if (!(p in aliases)) print p }
+' > "$work/runtime-packages"
+mapfile -t runtime < "$work/runtime-packages"
+(( ${#runtime[@]} > 1 ))
+mkdir "$work/libs"
+pacman --config "$work/pacman.conf" --dbpath "$db" -Qlq "${runtime[@]}" | grep -E '^/usr/lib/[^/]+\.so(\.[^/]+)?$' |
+    sort -u | xargs -d '\n' -r cp -a --reflink=auto -t "$work/libs" --
+rc=0
+bwrap --unshare-all --clearenv --setenv LD_BIND_NOW 1 --dev /dev --proc /proc \
+    --ro-bind "$root/usr/bin" /usr/bin --ro-bind "$work/libs" /usr/lib \
+    --symlink usr/lib /lib64 --symlink usr/lib /lib \
+    -- /usr/bin/file-explorer https://example.invalid/ 2>"$work/cli" || rc=$?
+if [[ $rc != 1 ]] || ! grep -Fxq 'file-explorer: Expected a local file URI' "$work/cli"; then
+    cat "$work/cli" >&2
+    exit 1
+fi
+echo 'Explorer started using only libraries from its declared dependencies'
 # The overlay includes the host's /usr, so prove these came from the package.
 for asset in applications/{dev.file-explorer,file-explorer}.desktop \
     file-explorer/{install-cosmic.sh,dev.file-explorer.Service.desktop,cosmic-portals.conf.example} \
@@ -125,9 +162,9 @@ bwrap --ro-bind / / --unshare-net --unshare-ipc --unshare-pid --proc /proc --dev
     --ro-bind "$PWD" /tmp/explorer-source --chdir /tmp/explorer-source \
     --setenv HOME /tmp/explorer-arch-test --setenv XDG_RUNTIME_DIR /tmp/explorer-arch-test \
     --unsetenv EXPLORER_TEST_SHOTS --unsetenv EXPLORER_WINDOWS_ONLY -- bash scripts/test-arch.sh --inside
-private_pacman -Udd --noscriptlet "$older"
+private_pacman -U "$older"
 test "$(private_pacman -Q "$name")" = "$name $oldver"
-private_pacman -Rdd --noscriptlet "$name"
+private_pacman -R "$name"
 test ! -e "$root/usr/bin/file-explorer"
 test ! -e "$root/usr/share/applications/dev.file-explorer.desktop"
 grep -Fxq 'unrelated' "$root/home/control"

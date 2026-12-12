@@ -39,7 +39,20 @@ case "$mode" in
 esac
 for path in "$home" "$bin" "$data" "$config" "$state"; do
     [[ $path == /* && $path != *$'\n'* && $path != *$'\t'* ]] || { echo "Expected absolute XDG paths" >&2; exit 2; }
+    # Backup paths are formed by appending the absolute name to the backup root.
+    if [[ $path/ == */../* ]]; then
+        echo "Parent components are not supported in installation paths: $path" >&2
+        exit 2
+    fi
 done
+if [[ $mode == --install || $mode == --package ]]; then
+    desktop=${XDG_CURRENT_DESKTOP:-COSMIC}
+    desktop=${desktop%%:*}
+    if [[ ${desktop,,} != cosmic ]]; then
+        echo "Install desktop defaults in a session with COSMIC first in XDG_CURRENT_DESKTOP" >&2
+        exit 2
+    fi
+fi
 local_exe="$bin/file-explorer"
 exe=$local_exe
 apps=$data/applications
@@ -62,6 +75,7 @@ if [[ $mode != --stage ]]; then
     flock -n 9 || { echo "Another Explorer install or restore is running" >&2; exit 1; }
 fi
 pending=''
+incomplete=''
 scratch=$(mktemp -d)
 rollback=false
 declare -A attempted=() before=() restoring=()
@@ -85,6 +99,7 @@ cleanup(){
         fi
     fi
     if [[ -n $pending ]]; then rm -f -- "$pending"; fi
+    if [[ -n $incomplete ]]; then rm -rf -- "$incomplete"; fi
     rm -rf -- "$scratch"
     exit "$status"
 }
@@ -131,15 +146,20 @@ restore_files(){
             mkdir -p -- "$(dirname "$file")"
             pending=$(mktemp "$(dirname "$file")/.explorer-restore.XXXXXXXX")
             cp -p -- "$old" "$pending"
-            unchanged "$file" "${restoring[$file]}"
-            mv -T -- "$pending" "$file"
-            pending=''
-        elif grep -Fxq -- "$file" "$backup/created"; then
-            unchanged "$file" "${restoring[$file]}"
-            rm -f -- "$file"
-        else
+        elif ! grep -Fxq -- "$file" "$backup/created"; then
             echo "Missing backup for $file" >&2
             return 1
+        fi
+        if ! unchanged "$file" "${restoring[$file]}"; then
+            if [[ -n $pending ]]; then rm -f -- "$pending"; pending=''; fi
+            if "$rollback"; then continue; fi
+            return 1
+        fi
+        if [[ -n $pending ]]; then
+            mv -T -- "$pending" "$file"
+            pending=''
+        else
+            rm -f -- "$file"
         fi
     done
     update_entries
@@ -225,9 +245,21 @@ if [[ $mode == --package ]];then
         [[ -f $required ]] || { echo "Missing packaged file $required" >&2; exit 1; }
     done
     [[ -x $exe ]]
+    system_files=(
+        "$exe" /usr/share/applications/{dev.file-explorer,file-explorer}.desktop
+        /usr/share/icons/hicolor/scalable/apps/dev.file-explorer.svg
+        /usr/share/xdg-desktop-portal/portals/fileexplorer.portal
+        "/usr/share/dbus-1/services/$service"
+    )
     for file in "${local_files[@]}"; do
         if [[ -e $file || -L $file ]]; then
             "$migrate" || { echo "Existing user file $file. Use --package --migrate to back up and retire it." >&2; exit 1; }
+            for packaged in "${system_files[@]}"; do
+                if [[ $file -ef $packaged ]]; then
+                    echo "User path aliases a packaged file: $file" >&2
+                    exit 1
+                fi
+            done
             retire+=("$file")
         fi
     done
@@ -276,8 +308,8 @@ fi
 # Snapshot all managed inputs before deriving replacements from them.
 if [[ $mode != --stage ]]; then
     backup=$(mktemp -d "$installs/before.XXXXXXXX")
+    incomplete=$backup
     printf '2\n' > "$backup/format"
-    echo "Backup: $backup"
     changed=("${destinations[@]}" "${retire[@]}" "$portal" "$config/mimeapps.list")
     if [[ -e $config/cosmic-mimeapps.list || -L $config/cosmic-mimeapps.list ]]; then
         changed+=("$config/cosmic-mimeapps.list")
@@ -378,6 +410,8 @@ if [[ $mode != --stage ]];then
         printf 'absent\t%s\n' "$file" >> "$backup/after.tmp"
     done
     mv -T "$backup/after.tmp" "$backup/after"
+    incomplete=''
+    echo "Backup: $backup"
     rollback=true
     for file in "${retire[@]}"; do
         unchanged "$file" "${before[$file]}"

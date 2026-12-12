@@ -16,6 +16,8 @@ Only the opt-in desktop service requests replacement of a replaceable FileManage
 
 ## Installation
 
+Run the desktop switch in a COSMIC session. If `XDG_CURRENT_DESKTOP` names several desktops, COSMIC must come first so its portal preference takes precedence. Use absolute home and XDG paths without `..` components. Migration refuses user paths that alias the package's own files. Staging and restoring backups do not require a COSMIC session.
+
 ### Arch and CachyOS
 
 Follow the [package build and upgrade instructions](release.md). After pacman installs the package, run one of these commands as the desktop user.
