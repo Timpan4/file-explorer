@@ -21,7 +21,9 @@ pub(super) struct Picker {
     pub places: Vec<Place>,
     pub bookmarks: Vec<file_explorer_core::Bookmark>,
     #[cfg(target_os = "linux")]
-    _parent: Option<super::parent::Parent>,
+    pub parent: Option<super::parent::Parent>,
+    pub ready: Option<oneshot::Sender<()>>,
+    closed: Arc<CancelFlag>,
     pub selection: Selection,
     pub focus: FocusHandle,
     pub scroll: UniformListScrollHandle,
@@ -48,6 +50,7 @@ pub(super) struct Picker {
 
 impl Drop for Picker {
     fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
         self.cancel.store(true, Ordering::Relaxed);
         if let Some(reply) = self.reply.take() {
             let _ = reply.send((1, Default::default()));
@@ -59,6 +62,8 @@ impl Picker {
     pub fn new(request: Request, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let Request {
             options,
+            closed,
+            ready,
             reply,
             cancel,
         } = request;
@@ -84,6 +89,7 @@ impl Picker {
             });
         }
         let subscriptions = vec![
+            cx.observe_window_activation(window, |_, _, cx| cx.notify()),
             cx.subscribe(&name, |this, _, event, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.clear_message();
@@ -104,12 +110,19 @@ impl Picker {
                 .ok();
             }
         });
+        let view = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            view.update(cx, |this, _| !this.defer_close())
+                .unwrap_or(true)
+        });
         let mut picker = Self {
             #[cfg(target_os = "linux")]
-            _parent: options
+            parent: options
                 .parent
                 .as_deref()
-                .and_then(|handle| super::parent::attach(window, handle)),
+                .and_then(|handle| super::parent::discover(window, handle)),
+            ready: Some(ready),
+            closed,
             options,
             bookmarks: Vec::new(),
             reply: Some(reply),
@@ -345,7 +358,18 @@ impl Picker {
         }
     }
 
+    fn defer_close(&self) -> bool {
+        if self.creating && self.validating {
+            self.closed.store(true, Ordering::Release);
+            return true;
+        }
+        false
+    }
+
     pub fn close(&mut self, response: Reply, window: &mut Window) {
+        if self.defer_close() {
+            return;
+        }
         if let Some(reply) = self.reply.take() {
             let _ = reply.send(response);
         }
@@ -383,8 +407,12 @@ impl Picker {
         let mode = self.options.mode;
         let files = self.options.files.clone();
         let confirm = self.confirm.take();
+        let closed = self.closed.clone();
         let check = cx.background_spawn(async move {
             if creating {
+                if closed.load(Ordering::Acquire) {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
                 return chooser::new_folder(&dir, &name);
             }
             match mode {
@@ -407,6 +435,10 @@ impl Picker {
             let result = check.await;
             this.update_in(cx, |this, window, cx| {
                 this.validating = false;
+                if this.closed.load(Ordering::Acquire) {
+                    this.close((1, Default::default()), window);
+                    return;
+                }
                 match result {
                     Ok(Outcome::Navigate(path)) => this.navigate(path, window, cx),
                     Ok(Outcome::Overwrite(path)) => {

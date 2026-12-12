@@ -12,7 +12,7 @@ Use an exclusive application name on the session bus for a single writer. Forwar
 
 Offer a separate, opt-in FileManager1 service. Only that explicit mode may request replacement of an existing replaceable owner. It runs the same executable with typed open, reveal or properties requests when a window is needed. Leave desktop icons and the COSMIC package in place. Never launch a shell or treat a supplied URI as a command.
 
-Provide a separate opt-in org.freedesktop.impl.portal.FileChooser backend using GPUI, registered only for this interface. The picker has no session writer. It returns explicit choices as file URIs and never writes an application's save data. Support request cancellation and report failure distinctly from cancellation. XDG Desktop Portal keeps responsibility for sandbox document grants. Keep the two services independent of window lifetimes and each other.
+Provide a separate opt-in org.freedesktop.impl.portal.FileChooser backend using GPUI, registered only for this interface. The picker has no session writer. It returns explicit choices as file URIs and never writes an application's save data. Only the current desktop portal owner may start a picker or close its own request. Report cancellation separately from failure. A cancellation skips queued folder creation and waits for an already started creation to finish. Parent-window discovery is asynchronous and optional. XDG Desktop Portal keeps responsibility for sandbox document grants. Keep the two services independent of window lifetimes and each other.
 
 ## Consequences
 

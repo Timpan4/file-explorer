@@ -47,6 +47,8 @@ fn present<'a>(
                 Request {
                     options,
                     cancel,
+                    ready: oneshot::channel().0,
+                    closed: Default::default(),
                     reply,
                 },
                 window,
@@ -72,6 +74,7 @@ fn present<'a>(
 async fn open_multiple_exact_filter_choices_and_access(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
+    fs::create_dir(dir.join("subfolder")).unwrap();
     for file in ["a.txt", "b c.txt", "a.png", ".hidden.txt"] {
         fs::write(dir.join(file), "x").unwrap();
     }
@@ -96,8 +99,16 @@ async fn open_multiple_exact_filter_choices_and_access(cx: &mut TestAppContext) 
         OwnedVariant::try_from(Variant::from(choices)).unwrap(),
     );
     let (mut run, cx) = present(cx, dir, Mode::Open, options);
-    cx.update(|_, cx| assert_eq!(run.picker.read(cx).rows.len(), 2));
-    cx.simulate_keystrokes("down shift-down alt-c alt-w enter");
+    cx.update(|_, cx| assert_eq!(run.picker.read(cx).rows.len(), 3));
+    cx.update(|_, cx| run.picker.update(cx, |p, _| p.validating = true));
+    cx.simulate_keystrokes("alt-f");
+    cx.update(|_, cx| {
+        run.picker.update(cx, |p, _| {
+            assert_eq!(p.options.selected_filter, 1);
+            p.validating = false;
+        })
+    });
+    cx.simulate_keystrokes("ctrl-a alt-c alt-w enter");
     cx.run_until_parked();
     let (status, mut result) = run.receiver.try_recv().unwrap().expect("a reply");
     assert_eq!(status, 0);
@@ -206,4 +217,26 @@ async fn open_by_typing_a_full_path_in_the_location_field(cx: &mut TestAppContex
         Vec::<String>::try_from(result.remove("uris").unwrap()).unwrap(),
         vec![file_uri(&path)]
     );
+}
+
+#[gpui_kit::test]
+async fn closing_a_queued_create_waits_for_the_worker_and_skips_the_folder(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut run, cx) = present(cx, dir.path(), Mode::Open, Dict::new());
+    cx.simulate_keystrokes("ctrl-shift-n");
+    cx.simulate_input("cancel-me");
+    cx.update(|window, cx| {
+        run.picker.update(cx, |picker, cx| {
+            assert!(picker.creating);
+            picker.accept(false, window, cx);
+            assert!(picker.validating);
+            picker.close((1, Default::default()), window);
+            assert!(run.receiver.try_recv().unwrap().is_none());
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(run.receiver.try_recv().unwrap().unwrap().0, 1);
+    assert!(!dir.path().join("cancel-me").exists());
 }

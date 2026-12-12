@@ -1,7 +1,7 @@
 /* Send test input exclusively to Xvfb's nested compositor. */
 #include <X11/Xlib.h>
 #include <X11/extensions/XTest.h>
-#include <assert.h>
+#include <ctype.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -9,21 +9,37 @@
 int main(int argc, char **argv) {
     const char *display = getenv("EXPLORER_TEST_DISPLAY");
     const char *runtime = getenv("XDG_RUNTIME_DIR");
-    assert(display && *display == ':' && runtime && !strncmp(runtime,"/tmp/explorer-",14));
+    const char *home = getenv("HOME");
+    const char *wayland = getenv("WAYLAND_DISPLAY");
+    const char prefix[] = "/tmp/explorer-portal.";
+    if (!display || display[0] != ':' || !isdigit((unsigned char)display[1])
+            || strspn(display + 1, "0123456789") != strlen(display + 1)
+            || !runtime || strncmp(runtime, prefix, sizeof(prefix)-1)
+            || strchr(runtime + sizeof(prefix)-1, '/') || !home || strcmp(home,runtime)
+            || !wayland || strcmp(wayland, "wayland-test") || getenv("DISPLAY")) {
+        fputs("Expected isolated test display and runtime directory\n", stderr);
+        return 2;
+    }
     Display *d = XOpenDisplay(display);
-    assert(d);
+    if (!d) return 1;
     Window root = DefaultRootWindow(d), parent, *windows;
     unsigned int count;
-    assert(XQueryTree(d, root, &root, &parent, &windows, &count));
+    if (!XQueryTree(d, root, &root, &parent, &windows, &count)) {
+        XCloseDisplay(d);
+        return 1;
+    }
     Window active = None;
     for (unsigned int i=0; i<count; ++i) {
         XWindowAttributes attr;
         if (XGetWindowAttributes(d,windows[i],&attr) && attr.map_state==IsViewable && attr.width>500)
             active=windows[i];
     }
-    assert(active);
-    XSetInputFocus(d,active,RevertToParent,CurrentTime);
     XFree(windows);
+    if (active == None) {
+        XCloseDisplay(d);
+        return 1;
+    }
+    XSetInputFocus(d,active,RevertToParent,CurrentTime);
     if (argc==4 && !strcmp(argv[1],"click")) {
         XTestFakeMotionEvent(d,-1,atoi(argv[2]),atoi(argv[3]),10);
         XTestFakeButtonEvent(d,1,True,100);
@@ -51,7 +67,10 @@ int main(int argc, char **argv) {
     }
     for (int i=1;i<argc;++i) {
         KeyCode code = XKeysymToKeycode(d,XStringToKeysym(argv[i]));
-        assert(code);
+        if (!code) {
+            XCloseDisplay(d);
+            return 2;
+        }
         XTestFakeKeyEvent(d,code,True,10);
     }
     for (int i=argc-1;i>=1;--i) {

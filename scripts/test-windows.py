@@ -6,12 +6,16 @@ import subprocess
 from gi.repository import GLib, Gio
 from PIL import ImageChops, ImageGrab
 
+if not __debug__:
+    raise SystemExit("Run this integration test without Python optimization")
 root = Path(os.environ["HOME"])
-assert root.name.startswith("explorer-portal.") and root.parent == Path("/tmp")
-assert os.environ["XDG_RUNTIME_DIR"] == str(root)
-assert os.environ["WAYLAND_DISPLAY"] == "wayland-test"
 display = os.environ["EXPLORER_TEST_DISPLAY"]
-assert display.startswith(":") and "DISPLAY" not in os.environ
+if (root.parent != Path("/tmp") or not root.name.startswith("explorer-portal.")
+        or os.environ["XDG_RUNTIME_DIR"] != str(root)
+        or os.environ["WAYLAND_DISPLAY"] != "wayland-test"
+        or not display.startswith(":") or not display[1:].isdigit()
+        or "DISPLAY" in os.environ):
+    raise SystemExit("Expected the isolated Weston test display and temporary home")
 state = root / "windows"
 os.environ["XDG_STATE_HOME"] = str(state)
 session = state / "file-explorer/session.json"

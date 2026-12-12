@@ -48,7 +48,7 @@ impl Picker {
     }
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.creating {
+        if self.creating && !self.validating {
             self.creating = false;
             self.clear_message();
             window.focus(&self.focus, cx);
@@ -72,6 +72,9 @@ impl Picker {
     }
 
     fn filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.validating {
+            return;
+        }
         let count = self.options.filters.len();
         if count > 1 {
             self.options.selected_filter = (self.options.selected_filter + 1) % count;
@@ -158,6 +161,22 @@ impl Picker {
 
 impl Render for Picker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_os = "linux")]
+        if let Some(parent) = self.parent.as_mut() {
+            match parent.advance(window) {
+                Some(true) => {}
+                Some(false) => cx.on_next_frame(window, |_, _, cx| cx.notify()),
+                None => self.parent = None,
+            }
+        }
+        if window.is_window_active()
+            && !self.updating()
+            && let Some(ready) = self.ready.take()
+        {
+            window.defer(cx, move |_, _| {
+                let _ = ready.send(());
+            });
+        }
         let theme = cx.theme();
         let glass = Glass::of(cx);
         let line = glass.hairline;
@@ -438,7 +457,17 @@ impl Render for Picker {
                     if this.updating() {
                         return;
                     }
-                    this.selection.select_all(&this.rows);
+                    if this.options.directory {
+                        this.selection.select_all(&this.rows);
+                    } else {
+                        let files = this
+                            .rows
+                            .iter()
+                            .copied()
+                            .filter(|&row| !this.entries[row as usize].kind.is_navigable())
+                            .collect::<Vec<_>>();
+                        this.selection.select_all(&files);
+                    }
                     cx.notify();
                 }
             }))

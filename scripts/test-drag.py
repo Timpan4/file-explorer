@@ -10,12 +10,16 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk","4.0")
 from gi.repository import Gdk, GLib, Gtk
 
+if not __debug__:
+    raise SystemExit("Run this integration test without Python optimization")
 root = Path(os.environ["HOME"])
-assert str(root).startswith("/tmp/explorer-portal.")
-assert os.environ["XDG_RUNTIME_DIR"] == str(root)
-assert os.environ["WAYLAND_DISPLAY"] == "wayland-test"
 display = os.environ["EXPLORER_TEST_DISPLAY"]
-assert display.startswith(":") and "DISPLAY" not in os.environ
+if (root.parent != Path("/tmp") or not root.name.startswith("explorer-portal.")
+        or os.environ["XDG_RUNTIME_DIR"] != str(root)
+        or os.environ["WAYLAND_DISPLAY"] != "wayland-test"
+        or not display.startswith(":") or not display[1:].isdigit()
+        or "DISPLAY" in os.environ):
+    raise SystemExit("Expected the isolated Weston test display and temporary home")
 folder = root / "files"
 single = os.environ.get("EXPLORER_DRAG_CASE") == "single"
 if single:
@@ -25,7 +29,8 @@ if single:
 else:
     (folder / "second #2.txt").write_text("another sample")
 expected = {str(p) for p in folder.iterdir()}
-assert len(expected) == (1 if single else 2)
+if len(expected) != (1 if single else 2):
+    raise SystemExit("Unexpected drag fixture contents")
 
 Gtk.init()
 loop = GLib.MainLoop()
@@ -126,14 +131,28 @@ GLib.timeout_add(500, start)
 GLib.timeout_add_seconds(8, lambda: loop.quit())
 try:
     loop.run()
-    assert set(received) == expected, (received, expected)
-    assert previews, "The files arrived but the external drag label was invisible"
+    if set(received) != expected:
+        raise AssertionError((received, expected))
+    if not previews:
+        raise AssertionError("The files arrived but the external drag label was invisible")
     print(f"Wayland label and drag from Explorer to GTK passed ({len(expected)} paths)", flush=True)
 finally:
-    if mouse is not None:
-        mouse.stdin.close()
-        mouse.wait(timeout=3)
-    window.destroy()
-    if "app" in globals():
-        app.terminate()
-        app.wait(timeout=5)
+    try:
+        if mouse is not None:
+            mouse.stdin.close()
+            try:
+                mouse.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                mouse.kill()
+                mouse.wait()
+    finally:
+        try:
+            window.destroy()
+        finally:
+            if "app" in globals() and app.poll() is None:
+                app.terminate()
+                try:
+                    app.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    app.kill()
+                    app.wait()

@@ -2,6 +2,7 @@
 # Xvfb owns the keyboard and Weston's X11 backend translates it to Wayland.
 # Keep the entire portal stack, preferences, files, runtime and bus private.
 set -euo pipefail
+unset PYTHONOPTIMIZE
 if [[ ${1:-} != --inside ]]; then
     if [[ ${1:-} != --package ]]; then binary=$(realpath "${1:-target/debug/file-explorer}"); fi
     fixture=$(mktemp -d /tmp/explorer-portal.XXXXXXXX)
@@ -22,7 +23,7 @@ if [[ ${1:-} != --inside ]]; then
     fi
     mkdir -p "$fixture/files"
     printf 'original' > "$fixture/files/a file.txt"
-    cc -O2 scripts/test-input.c -o "$fixture/input" -lX11 -lXtst
+    cc -O2 -DNDEBUG scripts/test-input.c -o "$fixture/input" -lX11 -lXtst
     cat > "$fixture/bus.conf" <<BUS
 <busconfig>
   <type>session</type><listen>unix:tmpdir=/tmp</listen>
@@ -32,13 +33,15 @@ if [[ ${1:-} != --inside ]]; then
   </policy>
 </busconfig>
 BUS
+    result=0
     WAYLAND_DISPLAY=wayland-test dbus-run-session --config-file="$fixture/bus.conf" -- xvfb-run -a -s '-extension GLX -screen 0 2020x1180x24' \
         weston --no-config --backend=x11 --renderer=pixman --idle-time=0 \
         --width=1920 --height=1080 --socket=wayland-test --log="$fixture/weston.log" \
-        -- bash "$0" --inside
-    if [[ ! -f $fixture/passed ]]; then
-        tail -n 40 "$fixture/"*.log
-        exit 1
+        -- bash "$0" --inside || result=$?
+    if [[ $result != 0 || ! -f $fixture/passed ]]; then
+        tail -n 40 "$fixture/"*.log >&2 || true
+        if (( result == 0 )); then result=1; fi
+        exit "$result"
     fi
     exit
 fi
@@ -52,6 +55,8 @@ frontend=$!
 gdbus wait --session -t 12 org.freedesktop.portal.Desktop
 if [[ -z ${EXPLORER_WINDOWS_ONLY:-} ]]; then
     timeout 35 uv run --no-project --python /usr/bin/python --no-managed-python python scripts/test-portal.py
+    timeout 15 dbus-run-session --config-file="$HOME/bus.conf" -- \
+        uv run --no-project --python /usr/bin/python --no-managed-python python scripts/test-portal.py --private-frontend
     EXPLORER_DRAG_CASE=single timeout 25 uv run --no-project --python /usr/bin/python --no-managed-python python scripts/test-drag.py
     EXPLORER_DRAG_CASE=multiple timeout 25 uv run --no-project --python /usr/bin/python --no-managed-python python scripts/test-drag.py
 fi

@@ -1,10 +1,13 @@
 use super::options::{Dict, Mode, Options};
 use async_channel::{Receiver, Sender};
-use futures::channel::oneshot;
+use futures::{
+    channel::oneshot,
+    future::{Either, select},
+};
 use std::collections::HashMap;
 use zbus::{
-    Connection, ObjectServer, OwnedObjectPath, OwnedVariant, connection::Builder,
-    object_server::SignalEmitter,
+    Connection, OwnedObjectPath, OwnedVariant, connection::Builder, message::Header,
+    names::OwnedUniqueName, object_server::SignalEmitter,
 };
 
 pub(super) const NAME: &str = "org.freedesktop.impl.portal.desktop.fileexplorer";
@@ -13,11 +16,17 @@ pub(super) type Reply = (u32, Dict);
 
 pub(super) struct Request {
     pub options: Options,
+    pub ready: oneshot::Sender<()>,
     pub reply: oneshot::Sender<Reply>,
+    pub closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub cancel: Receiver<()>,
 }
 
-struct Handle(Sender<()>);
+struct Handle {
+    owner: OwnedUniqueName,
+    closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancel: Sender<()>,
+}
 
 #[zbus::interface(name = "org.freedesktop.impl.portal.Request")]
 impl Handle {
@@ -27,22 +36,48 @@ impl Handle {
     }
     #[zbus(signal)]
     async fn created(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
-    fn close(&self) {
-        let _ = self.0.try_send(());
+    #[zbus(signal)]
+    async fn ready(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+
+    fn close(&self, #[zbus(header)] header: Header<'_>) -> zbus::fdo::Result<()> {
+        if header.sender().map(|name| name.as_str()) != Some(self.owner.as_str()) {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "Only the requesting portal can close this picker".into(),
+            ));
+        }
+        self.closed
+            .store(true, std::sync::atomic::Ordering::Release);
+        let _ = self.cancel.try_send(());
+        Ok(())
     }
 }
 
 struct Backend(Sender<Request>);
 
+async fn portal_owner(connection: &Connection, header: &Header<'_>) -> Option<OwnedUniqueName> {
+    let caller = header.sender()?;
+    let bus = zbus::fdo::DBusProxy::new(connection).await.ok()?;
+    let owner = bus
+        .get_name_owner("org.freedesktop.portal.Desktop".try_into().ok()?)
+        .await
+        .ok()?;
+    (caller.as_str() == owner.as_str()).then_some(owner)
+}
+
 impl Backend {
     async fn choose(
         &self,
-        server: &ObjectServer,
+        connection: &Connection,
+        header: Header<'_>,
         handle: OwnedObjectPath,
-        options: Result<Options, ()>,
+        parse: impl FnOnce() -> Result<Options, ()>,
     ) -> Reply {
         let failure = || (2, Dict::new());
-        let Ok(options) = options else {
+        let Some(owner) = portal_owner(connection, &header).await else {
+            return failure();
+        };
+        let server = connection.object_server();
+        let Ok(options) = parse() else {
             return failure();
         };
         if !handle
@@ -52,23 +87,50 @@ impl Backend {
             return failure();
         }
         let (sender, cancel) = async_channel::bounded(1);
-        if !matches!(server.at(&handle, Handle(sender)).await, Ok(None)) {
+        let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if !matches!(
+            server
+                .at(
+                    &handle,
+                    Handle {
+                        owner,
+                        closed: closed.clone(),
+                        cancel: sender
+                    }
+                )
+                .await,
+            Ok(None)
+        ) {
             return failure();
         }
         if let Ok(interface) = server.interface::<_, Handle>(&handle).await {
             let _ = Handle::created(interface.signal_emitter()).await;
         }
+        let (ready, painted) = oneshot::channel();
         let (reply, receiver) = oneshot::channel();
         let result = if self
             .0
             .try_send(Request {
                 options,
+                ready,
+                closed,
                 reply,
                 cancel,
             })
             .is_ok()
         {
-            receiver.await.unwrap_or_else(|_| failure())
+            match select(receiver, painted).await {
+                Either::Left((result, _)) => result,
+                Either::Right((ready, receiver)) => {
+                    if ready.is_ok()
+                        && let Ok(interface) = server.interface::<_, Handle>(&handle).await
+                    {
+                        let _ = Handle::ready(interface.signal_emitter()).await;
+                    }
+                    receiver.await
+                }
+            }
+            .unwrap_or_else(|_| failure())
         } else {
             failure()
         };
@@ -77,6 +139,8 @@ impl Backend {
     }
 }
 
+// The five wire arguments are fixed by FileChooser. zbus injects the caller and connection.
+#[allow(clippy::too_many_arguments)]
 #[zbus::interface(name = "org.freedesktop.impl.portal.FileChooser")]
 impl Backend {
     #[zbus(out_args("response", "results"))]
@@ -87,13 +151,12 @@ impl Backend {
         parent_window: String,
         title: String,
         options: Dict,
-        #[zbus(object_server)] server: &ObjectServer,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
     ) -> (u32, HashMap<String, OwnedVariant>) {
-        self.choose(
-            server,
-            handle,
-            Options::parse(Mode::Open, app_id, parent_window, title, options),
-        )
+        self.choose(connection, header, handle, || {
+            Options::parse(Mode::Open, app_id, parent_window, title, options)
+        })
         .await
     }
 
@@ -105,13 +168,12 @@ impl Backend {
         parent_window: String,
         title: String,
         options: Dict,
-        #[zbus(object_server)] server: &ObjectServer,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
     ) -> (u32, HashMap<String, OwnedVariant>) {
-        self.choose(
-            server,
-            handle,
-            Options::parse(Mode::Save, app_id, parent_window, title, options),
-        )
+        self.choose(connection, header, handle, || {
+            Options::parse(Mode::Save, app_id, parent_window, title, options)
+        })
         .await
     }
 
@@ -123,13 +185,12 @@ impl Backend {
         parent_window: String,
         title: String,
         options: Dict,
-        #[zbus(object_server)] server: &ObjectServer,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
     ) -> (u32, HashMap<String, OwnedVariant>) {
-        self.choose(
-            server,
-            handle,
-            Options::parse(Mode::SaveMany, app_id, parent_window, title, options),
-        )
+        self.choose(connection, header, handle, || {
+            Options::parse(Mode::SaveMany, app_id, parent_window, title, options)
+        })
         .await
     }
 }
