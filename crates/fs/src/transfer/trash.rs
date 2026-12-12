@@ -19,6 +19,23 @@ pub(super) fn retire(source: &Path, cancel: &CancelFlag) -> Result<(), FsError> 
 }
 
 #[cfg(target_os = "linux")]
+pub(super) fn retire_checked(
+    anchored: &Path,
+    original: &Path,
+    stamp: crate::recovery::Stamp,
+    cancel: &CancelFlag,
+) -> Result<(), FsError> {
+    use crate::recovery::{Bin, guarded};
+    super::check_cancel(cancel)?;
+    require_rename_to_trash(original).map_err(|error| FsError::Trash(error.to_string()))?;
+    let bin = Bin::for_entry(original, stamp)?;
+    guarded::take(anchored, stamp, |slot| {
+        super::check_cancel(cancel)?;
+        bin.store(slot)
+    })
+}
+
+#[cfg(target_os = "linux")]
 fn require_rename_to_trash(source: &Path) -> std::io::Result<()> {
     use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
     use std::{env, io, path};

@@ -76,6 +76,9 @@ impl Work {
                 }
                 affected.extend(entry.original().parent().map(Path::to_owned));
                 entry.restore().map_err(|error| {
+                    if matches!(error, FsError::TrashCleanup(_)) {
+                        return error;
+                    }
                     FsError::Trash(format!(
                         "Cannot restore {}. {error}",
                         entry.original().display()
@@ -217,7 +220,10 @@ impl FileOpsQueue {
                             if undo.available() && queue.undo.is_none() {
                                 queue.undo = Some(UndoRecord::Files(undo));
                             }
-                        } else if status.is_ok() || matches!(work, Work::Empty(_)) {
+                        } else if status.is_ok()
+                            || matches!(status, Err(FsError::TrashCleanup(_)))
+                            || matches!(work, Work::Empty(_))
+                        {
                             queue.undo = log.filter(Undo::available).map(UndoRecord::Files);
                         }
                         cx.emit(Finished {
@@ -231,6 +237,11 @@ impl FileOpsQueue {
                 match status {
                     Ok(()) => queue.summary.completed += 1,
                     Err(FsError::Cancelled) => queue.summary.cancelled += 1,
+                    Err(FsError::TrashCleanup(message)) => {
+                        queue.summary.completed += 1;
+                        queue.issues.push(message);
+                        queue.show_details = true;
+                    }
                     Err(error) => {
                         queue.summary.failed += 1;
                         queue.issues.push(format!("{title} failed. {error}"));

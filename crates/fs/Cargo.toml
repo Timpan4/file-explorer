@@ -25,6 +25,7 @@ time = "0.3.47"
 zip = { version = "=9.6.1", default-features = false, features = ["deflate-flate2", "time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 git2 = { version = "0.21.0", default-features = false }
 sha2 = "0.11.3"
 rusqlite = { version = "0.44.0", features = ["bundled", "hooks"] }

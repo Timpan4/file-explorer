@@ -64,6 +64,76 @@ fn restore_refuses_overwrite_and_empty_checks_the_snapshot() {
             .find(|e| e.original() == path)
             .unwrap();
         new_entry.purge().unwrap();
+        let tree = dir.join("tree");
+        fs::create_dir_all(tree.join("nested")).unwrap();
+        fs::write(tree.join("nested/child"), "first").unwrap();
+        trash::delete(&tree).unwrap();
+        let listed = || {
+            trash_entries()
+                .unwrap()
+                .into_iter()
+                .find(|e| e.original() == tree)
+                .unwrap()
+        };
+        let saved = listed();
+        let nested = dir.join("Trash/files/tree/nested/child");
+        fs::write(&nested, "updated contents").unwrap();
+        assert!(saved.purge().is_err());
+        assert_eq!(fs::read(&nested).unwrap(), b"updated contents");
+        listed().purge().unwrap();
+        assert!(!nested.exists());
+
+        // The original parent can change without altering the payload in Trash.
+        let original = dir.join("original");
+        fs::create_dir(&original).unwrap();
+        let restore_file = original.join("restore-me");
+        fs::write(&restore_file, "contents").unwrap();
+        trash::delete(&restore_file).unwrap();
+        let entry = trash_entries()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.original() == restore_file)
+            .unwrap();
+        fs::rename(&original, dir.join("moved-parent")).unwrap();
+        fs::create_dir(&original).unwrap();
+        assert!(entry.restore().is_err());
+        assert!(!restore_file.exists());
+        assert_eq!(
+            fs::read(dir.join("Trash/files/restore-me")).unwrap(),
+            b"contents"
+        );
+
+        // A post-publication metadata error must retire the completed Undo step.
+        if !rustix::process::geteuid().is_root() {
+            use std::os::unix::fs::PermissionsExt;
+            let file = dir.join("cleanup");
+            fs::write(&file, b"sample").unwrap();
+            let request = TransferRequest {
+                id: 1,
+                kind: TransferKind::Trash,
+                sources: vec![file.clone()],
+                destination: None,
+            };
+            let cancel = CancelFlag::default();
+            let (_, mut undo) = execute_recoverable(
+                &request,
+                &cancel,
+                |_| {},
+                |_, _, _| -> ConflictChoice { unreachable!() },
+            );
+            assert!(undo.available());
+            let info = dir.join("Trash/info");
+            let previous = fs::metadata(&info).unwrap().permissions();
+            fs::set_permissions(&info, fs::Permissions::from_mode(0o500)).unwrap();
+            let error = undo.execute(&cancel).unwrap_err();
+            fs::set_permissions(&info, previous).unwrap();
+            assert!(
+                matches!(error, file_explorer_fs::FsError::TrashCleanup(_)),
+                "{error}"
+            );
+            assert_eq!(fs::read(&file).unwrap(), b"sample");
+            assert!(!undo.available());
+        }
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -216,4 +286,135 @@ fn partial_merge_reports_nested_changes_and_prompts_at_canonical_paths() {
             .contains(&alias.join("tree/nested"))
     );
     assert_eq!(fs::read(to.join("nested/new")).unwrap(), b"copied");
+}
+
+#[test]
+#[ignore = "uses Bubblewrap to give both Trash locations their own disposable filesystems"]
+fn cross_device_replace_and_undo() {
+    const TEST: &str = "EXPLORER_TEST_REPLACE_SANDBOX";
+    if std::env::var_os(TEST).is_none() {
+        let run = std::process::Command::new("/usr/bin/bwrap")
+            .args([
+                "--unshare-all",
+                "--die-with-parent",
+                "--ro-bind",
+                "/",
+                "/",
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--tmpfs",
+                "/tmp",
+                "--dir",
+                "/tmp/replace-test",
+                "--tmpfs",
+                "/tmp/volume",
+                "--setenv",
+                TEST,
+                "1",
+                "--setenv",
+                "XDG_DATA_HOME",
+                "/tmp/replace-test",
+                "--setenv",
+                "HOME",
+                "/tmp/replace-test",
+                "--",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "cross_device_replace_and_undo",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert!(String::from_utf8_lossy(&run.stdout).contains("1 passed"));
+        return;
+    }
+    use std::{os::unix::fs::MetadataExt, path::Path};
+    let root = Path::new("/tmp/replace-test");
+    let volume = Path::new("/tmp/volume");
+    assert_eq!(
+        std::env::var("XDG_DATA_HOME").unwrap(),
+        root.to_str().unwrap()
+    );
+    assert_ne!(
+        root.metadata().unwrap().dev(),
+        volume.metadata().unwrap().dev()
+    );
+    let source = root.join("a file");
+    let dest = volume.join("a file");
+    fs::write(&source, b"new").unwrap();
+    fs::write(&dest, b"old").unwrap();
+    let request = TransferRequest {
+        id: 1,
+        kind: TransferKind::Move,
+        sources: vec![source.clone()],
+        destination: Some(volume.into()),
+    };
+    let cancel = CancelFlag::default();
+    let (reports, mut undo) = execute_recoverable(
+        &request,
+        &cancel,
+        |_| {},
+        |_, _, extra| {
+            assert_eq!(extra, Some(ConflictChoice::Replace));
+            ConflictChoice::Replace
+        },
+    );
+    assert!(
+        matches!(reports[0].outcome, ItemOutcome::Completed { .. }),
+        "{reports:?}"
+    );
+    assert_eq!(fs::read(&dest).unwrap(), b"new");
+    assert!(!source.exists());
+    assert!(undo.available());
+    undo.execute(&cancel).unwrap();
+    assert_eq!(fs::read(&source).unwrap(), b"new");
+    assert_eq!(fs::read(&dest).unwrap(), b"old");
+    assert!(!undo.available());
+}
+
+#[test]
+fn replace_refuses_an_arrival_while_the_new_payload_is_being_staged() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("item");
+    let dest = dir.path().join("to/item");
+    let saved = dir.path().join("saved");
+    fs::create_dir(dir.path().join("to")).unwrap();
+    fs::write(&source, b"next").unwrap();
+    fs::write(&dest, b"approved").unwrap();
+    let request = TransferRequest {
+        id: 1,
+        kind: TransferKind::Copy,
+        sources: vec![source.clone()],
+        destination: dest.parent().map(Into::into),
+    };
+    let mut swapped = false;
+    let (reports, undo) = execute_recoverable(
+        &request,
+        &CancelFlag::default(),
+        |progress| {
+            if progress.bytes_copied > 0 && !swapped {
+                swapped = true;
+                fs::rename(&dest, &saved).unwrap();
+                fs::write(&dest, b"arrival").unwrap();
+            }
+        },
+        |_, _, _| ConflictChoice::Replace,
+    );
+    assert!(swapped);
+    assert!(matches!(reports[0].outcome, ItemOutcome::Failed { .. }));
+    assert!(!undo.available());
+    assert_eq!(fs::read(&saved).unwrap(), b"approved");
+    assert_eq!(fs::read(&dest).unwrap(), b"arrival");
+    assert_eq!(fs::read(&source).unwrap(), b"next");
 }

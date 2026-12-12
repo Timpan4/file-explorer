@@ -1910,6 +1910,7 @@ dependencies = [
 name = "file-explorer-fs"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "file-explorer-core",
  "flate2",
  "git2",

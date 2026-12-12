@@ -3,7 +3,8 @@
 use super::{check_cancel, publish::rename_noreplace, transfer_item, trash};
 use crate::{
     CancelFlag, FsError,
-    recovery::{Stamp, Undo},
+    recovery::{Bin, Stamp, Undo, guarded},
+    transfer::publish::fd_path,
 };
 use file_explorer_core::{ConflictChoice, ItemOutcome, TransferKind};
 use std::fs;
@@ -151,7 +152,14 @@ impl Job<'_> {
                 match choice {
                     ConflictChoice::KeepBoth => keep_both = true,
                     ConflictChoice::Replace if extra == Some(choice) => {
-                        return self.replace(source, &dest, source_stamp, stamp);
+                        return self.replace(
+                            source,
+                            &dest,
+                            source_stamp,
+                            stamp,
+                            &source_dir,
+                            &dest_dir,
+                        );
                     }
                     ConflictChoice::Merge if extra == Some(choice) => {
                         stamp.check(&dest)?;
@@ -211,48 +219,77 @@ impl Job<'_> {
         dest: &Path,
         source_stamp: Stamp,
         old: Stamp,
+        from: &PromptFolder<'_>,
+        guard: &PromptFolder<'_>,
     ) -> Result<ItemOutcome, FsError> {
-        let folder = dest
-            .parent()
-            .ok_or(FsError::InvalidName("missing destination folder"))?;
+        let name = dest
+            .file_name()
+            .ok_or(FsError::InvalidName("missing destination name"))?;
+        let original = guard.path.canonicalize()?.join(name);
+        let source_name = source
+            .file_name()
+            .ok_or(FsError::InvalidName("missing source name"))?;
+        let selected = fd_path(&from.directory).join(source_name);
+        let folder = fd_path(&guard.directory);
+        let target = folder.join(name);
         let direct = self.kind == TransferKind::Move && source_stamp.id.0 == old.id.0;
-        let guard = PromptFolder::open(folder, false)?;
-        let from = PromptFolder::open(source.parent().unwrap_or(Path::new(".")), false)?;
-        // Never put the old destination into a self-cleaning temporary directory.
         let staged = if direct {
             None
         } else {
             let temp = tempfile::Builder::new()
                 .prefix(".file-explorer-replace-")
-                .tempdir_in(folder)?;
+                .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                .tempdir_in(&folder)?;
             let result = transfer_item(
                 TransferKind::Copy,
-                source,
+                &selected,
                 Some(temp.path()),
                 self.cancel,
                 &mut self.copied,
                 &mut |_| ConflictChoice::Skip,
             )?;
-            let ItemOutcome::Completed { dest: Some(path) } = result else {
+            let ItemOutcome::Completed { dest: Some(_) } = result else {
                 return Err(io::Error::other("cannot stage replacement").into());
             };
-            Some((temp, path))
+            let path = temp.path().join(name);
+            if self.kind == TransferKind::Move {
+                fs::File::open(&path)?.sync_all()?;
+                fs::File::open(temp.path())?.sync_all()?;
+            }
+            let stamp = Stamp::read(&path)?;
+            Some((temp, path, stamp))
         };
         check_cancel(self.cancel)?;
         guard.verify()?;
         from.verify()?;
-        source_stamp.check(source)?;
-        old.check(dest)?;
-        trash::trash_item(dest)?;
-        let replacement = staged.as_ref().map_or(source, |(_, p)| p.as_path());
-        if let Err(error) = guard
-            .verify()
-            .and_then(|_| from.verify())
-            .and_then(|_| source_stamp.check(source))
-            .and_then(|_| rename_noreplace(replacement, dest))
-        {
+        source_stamp.check(&selected)?;
+        old.check(&target)?;
+        let bin = Bin::for_entry(&original, old)?;
+        guarded::take(&target, old, |slot| {
+            guard.verify()?;
+            from.verify()?;
+            source_stamp.check(&selected)?;
+            bin.store(slot)
+        })?;
+        let (replacement, expected) = staged
+            .as_ref()
+            .map_or((selected.as_path(), source_stamp), |(_, path, stamp)| {
+                (path.as_path(), *stamp)
+            });
+        let publish = || -> Result<(), FsError> {
+            guard.verify()?;
+            from.verify()?;
+            source_stamp.check(&selected)?;
+            guarded::take(replacement, expected, |slot| {
+                guard.verify()?;
+                from.verify()?;
+                rename_noreplace(slot, &target)?;
+                Ok(())
+            })
+        };
+        if let Err(error) = publish() {
             let mut restore = Undo::default();
-            restore.trashed(dest.to_owned(), old);
+            restore.trashed(original.clone(), old);
             if let Err(reason) = restore.execute(&CancelFlag::default()) {
                 return Err(io::Error::other(format!(
                     "Cannot publish {}. {error}. Prior version in Trash. {reason}",
@@ -260,16 +297,19 @@ impl Job<'_> {
                 ))
                 .into());
             }
-            return Err(error.into());
+            return Err(error);
         }
-        self.undo.trashed(dest.to_owned(), old);
+        self.undo.trashed(original.clone(), old);
         if self.kind == TransferKind::Move && !direct {
-            let retire = source_stamp
-                .check(source)
-                .map_err(FsError::from)
-                .and_then(|()| trash::retire(source, self.cancel));
-            if let Err(error) = retire {
-                self.undo.transferred(dest, None, self.cancel);
+            let retire = || -> Result<(), FsError> {
+                fs::File::open(&folder)?.sync_all()?;
+                guard.verify()?;
+                from.verify()?;
+                source_stamp.check(&selected)?;
+                trash::retire_checked(&selected, source, source_stamp, self.cancel)
+            };
+            if let Err(error) = retire() {
+                self.undo.transferred(&original, None, self.cancel);
                 return Ok(ItemOutcome::CopiedSourceRetained {
                     source: source.into(),
                     dest: dest.into(),
@@ -277,9 +317,9 @@ impl Job<'_> {
                 });
             }
         }
-        self.record(source, dest, source_stamp);
+        self.record(source, &original, source_stamp);
         Ok(ItemOutcome::Completed {
-            dest: Some(dest.into()),
+            dest: Some(original),
         })
     }
 

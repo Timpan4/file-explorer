@@ -1,11 +1,15 @@
 //! Snapshots of XDG Trash records and in-memory undo for file operations.
-use crate::transfer::publish::rename_noreplace;
+mod bin;
+pub(crate) mod guarded;
+use crate::transfer::publish::{fd_path, rename_noreplace};
 use crate::{CancelFlag, FsError};
+pub(crate) use bin::Bin;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,6 +17,8 @@ pub(crate) struct Stamp {
     pub(crate) id: (u64, u64),
     changed: (i64, i64),
     len: u64,
+    modified: (i64, i64),
+    mode: u32,
 }
 
 impl Stamp {
@@ -21,7 +27,17 @@ impl Stamp {
             id: (meta.dev(), meta.ino()),
             changed: (meta.ctime(), meta.ctime_nsec()),
             len: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            mode: meta.mode(),
         }
+    }
+
+    // The holding rename itself changes ctime. All other fields must match.
+    fn same_after_move(self, before: Self) -> bool {
+        Self {
+            changed: before.changed,
+            ..self
+        } == before
     }
 
     pub(crate) fn read(path: &Path) -> io::Result<Self> {
@@ -44,6 +60,8 @@ pub struct TrashEntry {
     pub deleted: i64,
     info_stamp: Stamp,
     stamp: Stamp,
+    tree: Option<Arc<BTreeMap<PathBuf, Stamp>>>,
+    original_parent: Option<(u64, u64)>,
 }
 
 impl TrashEntry {
@@ -67,7 +85,14 @@ impl TrashEntry {
         }
         let info_stamp = Stamp::read(&info).ok()?;
         let stamp = Stamp::read(&file).ok()?;
+        let original_parent = original
+            .parent()?
+            .metadata()
+            .ok()
+            .map(|m| Stamp::from(&m).id);
         Some(Self {
+            original_parent,
+            tree: None,
             info,
             file,
             original,
@@ -90,34 +115,96 @@ impl TrashEntry {
     }
 
     pub fn restore(&self) -> Result<(), FsError> {
+        self.restore_payload()?;
+        self.finish_restore()
+    }
+
+    fn restore_payload(&self) -> Result<(), FsError> {
         self.verify()?;
-        if let Some(parent) = self.original.parent() {
-            fs::create_dir_all(parent)?;
+        let (parent, target) = guarded::target(&self.original, self.original_parent.is_none())?;
+        if self
+            .original_parent
+            .is_some_and(|id| !parent.metadata().is_ok_and(|m| Stamp::from(&m).id == id))
+        {
+            return Err(io::Error::other("original folder changed").into());
         }
-        self.verify()?;
-        rename_noreplace(&self.file, &self.original)?;
-        self.remove_info()
+        if target.symlink_metadata().is_ok() {
+            return Err(FsError::AlreadyExists(self.original.display().to_string()));
+        }
+        let (_files, source) = guarded::target(&self.file, false)?;
+        guarded::take(&source, self.stamp, |slot| {
+            self.info_stamp.check(&self.info)?;
+            rename_noreplace(slot, &target)?;
+            Ok(())
+        })
+    }
+
+    fn finish_restore(&self) -> Result<(), FsError> {
+        self.remove_info().map_err(|error| {
+            FsError::TrashCleanup(format!(
+                "Restored {}. Cannot remove the old Trash record {}. {error}",
+                self.original.display(),
+                self.info.display()
+            ))
+        })
     }
 
     fn remove_info(&self) -> Result<(), FsError> {
-        self.info_stamp.check(&self.info)?;
-        fs::remove_file(&self.info)?;
-        Ok(())
+        let (_info, path) = guarded::target(&self.info, false)?;
+        guarded::take(&path, self.info_stamp, |slot| {
+            fs::remove_file(slot)?;
+            Ok(())
+        })
     }
 
     /// The caller confirms the displayed snapshot before invoking this.
     pub fn purge(&self) -> Result<(), FsError> {
         self.verify()?;
-        if self.file.symlink_metadata()?.is_dir() {
-            fs::remove_dir_all(&self.file)?;
-        } else {
-            fs::remove_file(&self.file)?;
+        let (_files, source) = guarded::target(&self.file, false)?;
+        let cancel = CancelFlag::default();
+        if source.symlink_metadata()?.is_dir() {
+            let tree = self
+                .tree
+                .as_deref()
+                .ok_or_else(|| io::Error::other("cannot verify every item in this folder"))?;
+            verify_tree(&source, tree, false, &cancel)?;
         }
+        guarded::take(&source, self.stamp, |slot| {
+            self.info_stamp.check(&self.info)?;
+            if let Some(tree) = self.tree.as_deref() {
+                verify_tree(slot, tree, true, &cancel)?;
+                let root = fs::File::open(slot)?;
+                for (relative, stamp) in tree.iter().rev() {
+                    if !relative.as_os_str().is_empty() {
+                        guarded::remove_descendant(&root, relative, *stamp)?;
+                    }
+                }
+                fs::remove_dir(slot)?;
+            } else {
+                fs::remove_file(slot)?;
+            }
+            Ok(())
+        })?;
         self.remove_info()
     }
 }
 
 pub fn trash_entries() -> Result<Vec<TrashEntry>, FsError> {
+    let mut entries = records()?;
+    let mut remaining = MAX_STAMPS;
+    for entry in &mut entries {
+        if entry.file.symlink_metadata().is_ok_and(|m| m.is_dir())
+            && remaining > 0
+            && let Ok(tree) = snapshot(&entry.file, remaining, &CancelFlag::default())
+        {
+            remaining -= tree.len();
+            entry.tree = Some(Arc::new(tree));
+        }
+    }
+    Ok(entries)
+}
+
+fn records() -> Result<Vec<TrashEntry>, FsError> {
     let items = trash::os_limited::list().map_err(|e| FsError::Trash(e.to_string()))?;
     let mut entries: Vec<_> = items
         .into_iter()
@@ -186,24 +273,98 @@ fn snapshot(
     budget: usize,
     cancel: &CancelFlag,
 ) -> io::Result<BTreeMap<PathBuf, Stamp>> {
-    let mut pending = vec![root.to_owned()];
+    use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let pinned =
+        fs::File::from(rustix::fs::open(root, flags, Mode::empty()).map_err(io::Error::from)?);
+    let mut pending = vec![PathBuf::new()];
     let mut stamps = BTreeMap::new();
-    while let Some(path) = pending.pop() {
+    while let Some(relative) = pending.pop() {
         if cancel.load(Ordering::Relaxed) || stamps.len() >= budget {
             return Err(io::Error::other("cannot verify the entire operation"));
         }
-        let meta = path.symlink_metadata()?;
-        stamps.insert(path.clone(), Stamp::from(&meta));
-        if meta.is_dir() {
-            for entry in fs::read_dir(path)? {
-                if pending.len() + stamps.len() >= budget {
+        let entry = if relative.as_os_str().is_empty() {
+            pinned.try_clone()?
+        } else {
+            fs::File::from(openat2(
+                &pinned,
+                &relative,
+                flags,
+                Mode::empty(),
+                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+            )?)
+        };
+        let stat = entry.metadata()?;
+        if stat.is_dir() {
+            for child in fs::read_dir(fd_path(&entry))? {
+                if pending.len() + stamps.len() + 1 >= budget {
                     return Err(io::Error::other("too many entries for undo"));
                 }
-                pending.push(entry?.path());
+                pending.push(relative.join(child?.file_name()));
             }
         }
+        stamps.insert(relative, Stamp::from(&stat));
     }
     Ok(stamps)
+}
+
+fn verify_tree(
+    root: &Path,
+    expected: &BTreeMap<PathBuf, Stamp>,
+    moved: bool,
+    cancel: &CancelFlag,
+) -> io::Result<()> {
+    let mut current = snapshot(root, expected.len(), cancel)?;
+    if moved
+        && let (Some(stamp), Some(before)) =
+            (current.get_mut(Path::new("")), expected.get(Path::new("")))
+    {
+        stamp.changed = before.changed;
+    }
+    if current != *expected {
+        return Err(io::Error::other(format!("{} has changed", root.display())));
+    }
+    Ok(())
+}
+
+fn undo_entry(
+    path: &Path,
+    stamp: Stamp,
+    back: Option<&Path>,
+    tree: Option<&BTreeMap<PathBuf, Stamp>>,
+    cancel: &CancelFlag,
+) -> Result<(), FsError> {
+    stamp.check(path)?;
+    if let Some(tree) = tree {
+        verify_tree(path, tree, false, cancel)?;
+    }
+    let to = back.map(|path| guarded::target(path, false)).transpose()?;
+    if let Some((_, target)) = &to
+        && target.symlink_metadata().is_ok()
+    {
+        return Err(FsError::AlreadyExists(
+            back.unwrap_or(target).display().to_string(),
+        ));
+    }
+    let bin = if to.is_none() {
+        Some(Bin::for_entry(path, stamp)?)
+    } else {
+        None
+    };
+    guarded::take(path, stamp, |slot| {
+        if let Some(tree) = tree {
+            verify_tree(slot, tree, true, cancel)?;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(FsError::Cancelled);
+        }
+        if let Some((_, target)) = &to {
+            rename_noreplace(slot, target)?;
+        } else if let Some(bin) = bin {
+            bin.store(slot)?;
+        }
+        Ok(())
+    })
 }
 
 impl Undo {
@@ -297,7 +458,7 @@ impl Undo {
             return Err(FsError::InvalidName("no complete operation to undo"));
         }
         let trash = if self.steps.iter().any(|s| matches!(s, Step::Restore { .. })) {
-            trash_entries()?
+            records()?
         } else {
             Vec::new()
         };
@@ -337,27 +498,32 @@ impl Undo {
             }
             match step {
                 Step::Inline(edit) => {
-                    edit.stamp.check(&edit.path)?;
-                    if let Some(original) = &edit.previous {
-                        rename_noreplace(&edit.path, original)?;
-                    } else {
-                        if edit.path.symlink_metadata()?.is_dir()
-                            && fs::read_dir(&edit.path)?.next().is_some()
-                        {
-                            return Err(io::Error::other(format!(
-                                "Cannot undo. {} is no longer empty.",
-                                edit.path.display()
-                            ))
-                            .into());
-                        }
-                        trash::delete(&edit.path).map_err(|e| FsError::Trash(e.to_string()))?;
+                    if edit.previous.is_none()
+                        && edit.path.symlink_metadata()?.is_dir()
+                        && fs::read_dir(&edit.path)?.next().is_some()
+                    {
+                        return Err(io::Error::other(format!(
+                            "Cannot undo. {} is no longer empty.",
+                            edit.path.display()
+                        ))
+                        .into());
                     }
+                    undo_entry(
+                        &edit.path,
+                        edit.stamp,
+                        edit.previous.as_deref(),
+                        None,
+                        cancel,
+                    )?;
                 }
                 Step::Mode(entry, mode) => entry.set(*mode)?,
                 Step::Restore { original, id } => {
-                    restore_entry(original, *id)?.restore().map_err(|e| {
-                        FsError::Trash(format!("Cannot restore {}. {e}", original.display()))
-                    })?;
+                    let entry = restore_entry(original, *id)?;
+                    entry.restore_payload()?;
+                    // Publication committed. A metadata error must not replay the move.
+                    self.steps.pop();
+                    entry.finish_restore()?;
+                    continue;
                 }
                 Step::Recreate(path, mode) => {
                     use std::os::unix::fs::DirBuilderExt as _;
@@ -368,27 +534,10 @@ impl Undo {
                     source,
                     stamps,
                 } => {
-                    if snapshot(destination, stamps.len(), cancel)? != *stamps {
-                        return Err(io::Error::other(format!(
-                            "Cannot undo. {} has changed.",
-                            destination.display()
-                        ))
-                        .into());
-                    }
-                    if let Some(source) = source {
-                        rename_noreplace(destination, source).map_err(|e| {
-                            io::Error::new(
-                                e.kind(),
-                                format!(
-                                    "Cannot move {} back to {}. {e}",
-                                    destination.display(),
-                                    source.display()
-                                ),
-                            )
-                        })?;
-                    } else {
-                        trash::delete(destination).map_err(|e| FsError::Trash(e.to_string()))?;
-                    }
+                    let stamp = *stamps
+                        .get(Path::new(""))
+                        .ok_or(FsError::InvalidName("missing undo identity"))?;
+                    undo_entry(destination, stamp, source.as_deref(), Some(stamps), cancel)?;
                 }
             }
             self.steps.pop();
