@@ -46,7 +46,7 @@ mkdir "$HOME/three/selected"
 touch "$HOME/three/a file"
 trap 'kill ${service:-} ${window:-} ${applet:-} 2>/dev/null || true' EXIT
 owner() {
-    gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+    timeout 2 gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
         --method org.freedesktop.DBus.GetConnectionUnixProcessID org.freedesktop.FileManager1
 }
 if command -v cosmic-files-applet >/dev/null; then
@@ -60,9 +60,16 @@ service=$!
 gdbus wait --session -t 10 org.freedesktop.FileManager1
 if [[ -n ${applet:-} ]]; then
     # The name already existed when we started. Wait for the new owner.
-    for i in {1..100}; do
-        if [[ $(owner) == "(uint32 $service,)" ]]; then break; fi
+    deadline=$((SECONDS + 12))
+    while true; do
+        current=$(owner 2>/dev/null || true)
+        if [[ $current == "(uint32 $service,)" ]]; then break; fi
+        if (( SECONDS >= deadline )); then
+            echo "Timed out waiting for FileManager1, last owner ${current:-none}" >&2
+            exit 1
+        fi
         kill -0 "$service"
+        sleep 0.05
     done
     kill -0 "$applet"
 fi

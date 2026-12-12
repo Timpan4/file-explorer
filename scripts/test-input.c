@@ -65,18 +65,24 @@ int main(int argc, char **argv) {
         XCloseDisplay(d);
         return 0;
     }
+    KeyCode *codes = calloc((size_t)argc, sizeof(*codes));
+    if (!codes) {
+        XCloseDisplay(d);
+        return 1;
+    }
     for (int i=1;i<argc;++i) {
-        KeyCode code = XKeysymToKeycode(d,XStringToKeysym(argv[i]));
-        if (!code) {
+        KeySym symbol = XStringToKeysym(argv[i]);
+        if (symbol == NoSymbol || !(codes[i] = XKeysymToKeycode(d, symbol))) {
+            free(codes);
             XCloseDisplay(d);
             return 2;
         }
-        XTestFakeKeyEvent(d,code,True,10);
     }
-    for (int i=argc-1;i>=1;--i) {
-        KeyCode code = XKeysymToKeycode(d,XStringToKeysym(argv[i]));
-        XTestFakeKeyEvent(d,code,False,10);
-    }
+    for (int i=1;i<argc;++i)
+        XTestFakeKeyEvent(d,codes[i],True,10);
+    for (int i=argc-1;i>=1;--i)
+        XTestFakeKeyEvent(d,codes[i],False,10);
+    free(codes);
     XSync(d,False);
     XCloseDisplay(d);
     return 0;

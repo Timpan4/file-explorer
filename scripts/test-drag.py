@@ -131,7 +131,7 @@ GLib.timeout_add(500, start)
 GLib.timeout_add_seconds(8, lambda: loop.quit())
 try:
     loop.run()
-    if set(received) != expected:
+    if len(received) != len(expected) or set(received) != expected:
         raise AssertionError((received, expected))
     if not previews:
         raise AssertionError("The files arrived but the external drag label was invisible")
