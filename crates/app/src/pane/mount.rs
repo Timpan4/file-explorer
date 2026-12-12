@@ -173,13 +173,16 @@ pub(crate) async fn read_location<T: Send + 'static>(
 
 // Only two libgit2 scans can be in blocking calls at a time. Waiting for
 // capacity is asynchronous, so a dropped pane also drops its queued scan.
-struct GitSlots(async_channel::Sender<()>, async_channel::Receiver<()>);
-impl GitSlots {
-    fn new() -> Self {
+#[derive(Clone)]
+pub(super) struct GitSlots(async_channel::Sender<()>, async_channel::Receiver<()>);
+impl gpui_kit::Global for GitSlots {}
+impl Default for GitSlots {
+    fn default() -> Self {
         let (send, receive) = async_channel::bounded(2);
         Self(send, receive)
     }
-
+}
+impl GitSlots {
     async fn acquire(&self) -> GitSlot {
         self.0.send(()).await.expect("slot receiver stays open");
         GitSlot(self.1.clone())
@@ -193,11 +196,11 @@ impl Drop for GitSlot {
 }
 
 pub(super) async fn read_git<T: Send + 'static>(
+    slots: GitSlots,
     isolate: bool,
     read: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, FsError> {
-    static GIT: std::sync::LazyLock<GitSlots> = std::sync::LazyLock::new(GitSlots::new);
-    let permit = GIT.acquire().await;
+    let permit = slots.acquire().await;
     if !isolate {
         return Ok(read());
     }
@@ -292,7 +295,7 @@ mod tests {
     #[test]
     fn git_scans_wait_for_a_slot_without_losing_a_request() {
         use futures::{FutureExt as _, executor::block_on};
-        let slots = GitSlots::new();
+        let slots = GitSlots::default();
         let first = block_on(slots.acquire());
         let _second = block_on(slots.acquire());
         let mut queued = Box::pin(slots.acquire());
@@ -369,7 +372,10 @@ mod tests {
             events.recv_timeout(Duration::from_secs(4)).unwrap();
         }
         assert!(block_on(read_location(true, || Ok(()))).is_err());
-        assert_eq!(block_on(read_git(true, || 23)).unwrap(), 23);
+        assert_eq!(
+            block_on(read_git(GitSlots::default(), true, || 23)).unwrap(),
+            23
+        );
         assert_eq!(block_on(read_location(false, || Ok(42))).unwrap(), 42);
         for send in releases {
             send.send(()).unwrap();

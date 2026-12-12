@@ -308,9 +308,12 @@ impl Pane {
         let dir = self.listing.dir.clone();
         let generation = self.generation;
         let cancel = self.cancel.clone();
-        let work = cx.background_spawn(super::mount::read_git(self.isolate_reads(cx), move || {
-            file_explorer_fs::git::changes(&dir, &cancel)
-        }));
+        let slots = cx.default_global::<super::mount::GitSlots>().clone();
+        let work = cx.background_spawn(super::mount::read_git(
+            slots,
+            self.isolate_reads(cx),
+            move || file_explorer_fs::git::changes(&dir, &cancel),
+        ));
         self._git = Some(cx.spawn(async move |this, cx| {
             let Ok(changes) = work.await else { return };
             this.update(cx, |this, cx| {
