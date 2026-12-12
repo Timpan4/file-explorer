@@ -2,7 +2,6 @@ use file_explorer::Workspace;
 use file_explorer::glass::Backdrop;
 use file_explorer::persistence::{AppLocations, StartupState};
 use file_explorer_fs::state_store::Locations;
-use gpui_kit::AppContext as _;
 mod desktop_bus;
 use desktop_bus::{Instance, Request};
 use std::process::ExitCode;
@@ -62,10 +61,17 @@ fn main() -> ExitCode {
                 cx.set_global(AppLocations(locations));
             }
             let startup = StartupState::load(file_explorer_fs::home_dir(), None, cx);
-            let initial = cx.background_spawn(async move { request.resolve() });
+            let executor = cx.background_executor().clone();
+            let initial = cx.spawn(async move |_| request.resolve(&executor).await);
             cx.spawn(async move |cx| {
                 let mut startup = startup.await;
-                let initial = initial.await;
+                let initial =
+                    initial
+                        .await
+                        .unwrap_or_else(|error| file_explorer_fs::launch::Targets {
+                            errors: vec![error],
+                            ..Default::default()
+                        });
                 startup.start_in(initial.folders.first().map(|(dir, _)| dir.clone()));
                 let opened = cx.update(|cx| Workspace::open_main(startup, initial, cx));
                 if let Err(error) = opened.await {
@@ -75,9 +81,20 @@ fn main() -> ExitCode {
                     return;
                 }
                 if let Some(instance) = instance {
-                    while let Ok(request) = instance.requests.recv().await {
-                        let targets = cx.background_spawn(async move { request.resolve() }).await;
-                        cx.update(|cx| Workspace::route_targets(targets, cx));
+                    while let Ok(delivery) = instance.requests.recv().await {
+                        cx.spawn(async move |cx| {
+                            let targets = delivery.request.resolve(cx.background_executor()).await;
+                            let result = targets.and_then(|targets| {
+                                if delivery.reply.is_canceled() {
+                                    return Err("The caller left before the folder opened".into());
+                                }
+                                cx.update(|cx| Workspace::route_targets(targets, cx))
+                                    .then_some(())
+                                    .ok_or_else(|| "No Explorer window is available".into())
+                            });
+                            let _ = delivery.reply.send(result);
+                        })
+                        .detach();
                     }
                 }
             })

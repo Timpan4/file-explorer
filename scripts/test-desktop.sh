@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Run the real binary on a private session bus and headless Wayland display.
+# Run the real binary on a private session bus and isolated Xvfb/Wayland display.
 set -euo pipefail
 if [[ ${1:-} != --inside ]]; then
-    fixture=$(mktemp -d /tmp/explorer-desktop.XXXXXXXX)
+    fixture=$(mktemp -d /tmp/explorer-portal.XXXXXXXX)
     trap 'rm -rf -- "$fixture"' EXIT
     export HOME="$fixture" XDG_RUNTIME_DIR="$fixture" XDG_STATE_HOME="$fixture/state" XDG_CONFIG_HOME="$fixture/stage/.config"
     export XDG_CACHE_HOME="$fixture/cache" XDG_DATA_HOME="$fixture/stage/.local/share"
@@ -29,14 +29,20 @@ if [[ ${1:-} != --inside ]]; then
   </policy>
 </busconfig>
 BUS
-    dbus-run-session --config-file="$fixture/bus.conf" -- weston --no-config --backend=headless --renderer=pixman --fake-seat \
-        --width=1440 --height=960 --socket="explorer-test-$$" --log="$fixture/weston.log" \
+    cc -O2 -DNDEBUG scripts/test-input.c -o "$fixture/input" -lX11 -lXtst
+    WAYLAND_DISPLAY=wayland-test dbus-run-session --config-file="$fixture/bus.conf" -- \
+        xvfb-run -a -s '-extension GLX -screen 0 1640x1060x24' \
+        weston --no-config --backend=x11 --renderer=pixman --idle-time=0 \
+        --width=1440 --height=960 --socket=wayland-test --log="$fixture/weston.log" \
         -- bash "$0" --inside
     test -f "$fixture/passed"
     exit
 fi
-[[ $HOME == /tmp/explorer-desktop.* && $XDG_RUNTIME_DIR == "$HOME" && $WAYLAND_DISPLAY == explorer-test-* ]]
+[[ $HOME == /tmp/explorer-portal.* && $XDG_RUNTIME_DIR == "$HOME" && $WAYLAND_DISPLAY == wayland-test ]]
+export EXPLORER_TEST_DISPLAY="$DISPLAY"
+unset DISPLAY
 mkdir -p "$HOME"/{one,two,three,four} "$XDG_STATE_HOME/file-explorer"
+mkdir "$HOME/three/selected"
 touch "$HOME/three/a file"
 trap 'kill ${service:-} ${window:-} ${applet:-} 2>/dev/null || true' EXIT
 owner() {
@@ -69,32 +75,55 @@ if [[ $EXPLORER_TEST_BIN == "$HOME/stage/.cargo/bin/file-explorer" ]]; then
 else
     [[ $EXPLORER_TEST_BIN == /usr/bin/file-explorer ]]
 fi
-"$EXPLORER_TEST_BIN" "$HOME/one" &
-window=$!
-gdbus wait --session -t 10 dev.file_explorer.Application
-timeout 15 "$EXPLORER_TEST_BIN" "$HOME/two"
-gio open "$HOME/four"
 fm() {
     gdbus call --session --dest org.freedesktop.FileManager1 \
         --object-path /org/freedesktop/FileManager1 --method "org.freedesktop.FileManager1.$1" "['$2']" ''
 }
-fm ShowItems "file://$HOME/three/a%20file"
-fm ShowFolders "file://$HOME/one"
-fm ShowItemProperties "file://$HOME/three/a%20file"
-if fm ShowItems 'file://remote.invalid/path' 2>/dev/null; then exit 1; fi
-timeout 25 bun -e '
+await_tab() {
+    EXPECT="$1" COUNT="$2" INSPECTOR="${3:-false}" timeout 12 bun -e '
 const fs = require("node:fs");
 const root = process.env.XDG_STATE_HOME + "/file-explorer";
 function check() {
   if (!fs.existsSync(root+"/session.json")) return;
   const s = JSON.parse(fs.readFileSync(root+"/session.json"));
-  const text = JSON.stringify(s);
-  if (!["one","two","three","four"].every(dir=>text.includes(process.env.HOME+"/"+dir))) return;
-  if (!s.inspector_open || s.panels[0].tabs.length !== 4) return;
-  console.log("Four tabs and properties in one window, including the default folder handler");
+  const panel = s.panels[s.active_panel];
+  if (s.windows?.length || s.panels.length !== 1 || panel.tabs.length !== Number(process.env.COUNT)) return;
+  if (panel.tabs[panel.active_tab].dir.display !== process.env.HOME+"/"+process.env.EXPECT) return;
+  if (Boolean(s.inspector_open) !== (process.env.INSPECTOR === "true")) return;
+  console.log("Active tab", process.env.EXPECT, "of", panel.tabs.length, "inspector", Boolean(s.inspector_open));
   process.exit(0);
 }
 fs.watch(root,check);
 check();'
+}
+
+# Exercise the cold launch after replacing the executable, then the live route.
+fm ShowFolders "file://$HOME/one"
+gdbus wait --session -t 10 dev.file_explorer.Application
+pid=$(gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+    --method org.freedesktop.DBus.GetConnectionUnixProcessID dev.file_explorer.Application |
+    sed -n 's/^(uint32 \([0-9]*\),)$/\1/p')
+[[ $pid =~ ^[0-9]+$ && /proc/$pid/exe -ef $EXPLORER_TEST_BIN ]]
+window=$pid
+await_tab one 1
+timeout 15 "$EXPLORER_TEST_BIN" "$HOME/two"
+await_tab two 2
+gio open "$HOME/four"
+await_tab four 3
+fm ShowFolders "file://$HOME/one"
+await_tab one 3
+fm ShowItems "file://$HOME/three/selected"
+await_tab three 4
+# Enter with no row selected does nothing. Only the revealed row can
+# navigate into this directory. Nothing else touches selection here.
+"$HOME/input" Return
+await_tab three/selected 4
+"$HOME/input" Alt_L Left
+await_tab three 4
+fm ShowItemProperties "file://$HOME/three/a%20file"
+await_tab three 4 true
+if fm ShowItems 'file://remote.invalid/path' 2>/dev/null; then exit 1; fi
+if gdbus call --session --dest org.freedesktop.FileManager1 --object-path /org/freedesktop/FileManager1 \
+    --method org.freedesktop.FileManager1.ShowItemProperties "['file://$HOME/three/a%20file','file://$HOME/two']" '' 2>/dev/null; then exit 1; fi
 kill -0 "$window"
 touch "$HOME/passed"

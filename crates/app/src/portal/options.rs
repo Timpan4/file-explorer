@@ -178,7 +178,11 @@ impl Options {
 
     pub fn finish(&self, paths: &[PathBuf]) -> Result<Dict, zbus::Error> {
         let mut result = Dict::new();
-        let uris = paths.iter().map(|p| file_uri(p)).collect::<Vec<_>>();
+        let uris = paths
+            .iter()
+            .map(|p| file_uri(p))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| zbus::Error::Failure(e.into()))?;
         result.insert("uris".into(), OwnedVariant::try_from(Variant::from(uris))?);
         if self.mode == Mode::Open {
             result.insert("writable".into(), self.writable.into());

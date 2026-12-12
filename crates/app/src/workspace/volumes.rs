@@ -328,7 +328,7 @@ mod tests {
                     id: "local".into(),
                     uuid: Some(uuid.into()),
                     label: "Drive".into(),
-                    location: Some(file_uri(root)),
+                    location: Some(file_uri(root).unwrap()),
                     mount: false,
                     unmount: true,
                     eject: true,

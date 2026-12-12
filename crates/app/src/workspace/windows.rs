@@ -223,9 +223,9 @@ impl Workspace {
         }
     }
 
-    pub fn route_targets(targets: Targets, cx: &mut App) {
+    pub fn route_targets(targets: Targets, cx: &mut App) -> bool {
         let Some(windows) = cx.try_global::<Windows>() else {
-            return;
+            return false;
         };
         let active = cx.active_window();
         let mut members = windows.members.clone();
@@ -250,9 +250,11 @@ impl Workspace {
                     member
                         .view
                         .update(cx, |ws, cx| ws.show_targets(targets, window, cx))
-                        .ok();
+                        .is_ok()
                 })
-                .ok();
+                .unwrap_or(false)
+        } else {
+            false
         }
     }
 

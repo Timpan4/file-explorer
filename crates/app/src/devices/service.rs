@@ -51,7 +51,7 @@ fn list(monitor: &VolumeMonitor) {
         devices.push(Device {
             id: root.uri().into(),
             label: mount.name().into(),
-            location: root.path().map(|p| file_uri(&p)),
+            location: root.path().and_then(|p| file_uri(&p).ok()),
             uuid: mount
                 .uuid()
                 .or_else(|| mount.volume()?.uuid())
@@ -157,7 +157,7 @@ fn operation(challenge: &Challenge, serial: &Rc<Cell<u64>>) -> MountOperation {
 
 fn location(file: gio::File) -> Result<Option<String>, String> {
     file.path()
-        .map(|path| Some(file_uri(&path)))
+        .and_then(|path| file_uri(&path).ok().map(Some))
         .ok_or_else(|| "Mounted, but no local path is available. Enable GVfs FUSE.".into())
 }
 

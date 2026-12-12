@@ -610,7 +610,7 @@ async fn a_foreign_archive_member_is_refused_before_dispatch(cx: &mut TestAppCon
     let member = archive.join("inside.txt");
     let (workspace, recorder, cx) = open_recorded(cx, &folders.destination);
     let errors = errors(&workspace, cx);
-    let uri = file_explorer_core::clipboard_formats::file_uri(&member);
+    let uri = file_explorer_core::clipboard_formats::file_uri(&member).unwrap();
     recorder.set_foreign(None, Some(uri.into_bytes()), None);
     cx.simulate_keystrokes("ctrl-v");
     cx.run_until_parked();
@@ -641,7 +641,11 @@ async fn foreign_archive_member_does_not_block_regular_files(cx: &mut TestAppCon
     let member = folders.write("archive.zip").join("inside.txt");
     let file = folders.write("regular.txt");
     let (workspace, recorder, cx) = open_recorded(cx, &folders.destination);
-    let list = format!("{}\r\n{}\r\n", file_uri(&member), file_uri(&file));
+    let list = format!(
+        "{}\r\n{}\r\n",
+        file_uri(&member).unwrap(),
+        file_uri(&file).unwrap()
+    );
     recorder.set_foreign(None, Some(list.into_bytes()), None);
     cx.simulate_keystrokes("ctrl-v");
     wait_for_row(&workspace, "regular.txt", cx).await;

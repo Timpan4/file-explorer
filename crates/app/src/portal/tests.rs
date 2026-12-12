@@ -114,7 +114,10 @@ async fn open_multiple_exact_filter_choices_and_access(cx: &mut TestAppContext) 
     assert_eq!(status, 0);
     assert_eq!(
         Vec::<String>::try_from(result.remove("uris").unwrap()).unwrap(),
-        vec![file_uri(&dir.join("a.txt")), file_uri(&dir.join("b c.txt"))]
+        vec![
+            file_uri(&dir.join("a.txt")).unwrap(),
+            file_uri(&dir.join("b c.txt")).unwrap()
+        ]
     );
     assert_eq!(
         Filter::try_from(result.remove("current_filter").unwrap()).unwrap(),
@@ -159,7 +162,7 @@ async fn saving_needs_an_explicit_replace_and_leaves_the_file_alone(cx: &mut Tes
     assert_eq!(status, 0);
     assert_eq!(
         Vec::<String>::try_from(result.remove("uris").unwrap()).unwrap(),
-        vec![file_uri(&path)]
+        vec![file_uri(&path).unwrap()]
     );
     assert_eq!(fs::read(&path).unwrap(), b"old");
 }
@@ -195,8 +198,8 @@ async fn save_many_in_a_selected_folder(cx: &mut TestAppContext) {
     assert_eq!(
         Vec::<String>::try_from(result.remove("uris").unwrap()).unwrap(),
         vec![
-            file_uri(&folder.join("a (1).txt")),
-            file_uri(&folder.join("b"))
+            file_uri(&folder.join("a (1).txt")).unwrap(),
+            file_uri(&folder.join("b")).unwrap()
         ]
     );
 }
@@ -215,7 +218,7 @@ async fn open_by_typing_a_full_path_in_the_location_field(cx: &mut TestAppContex
     assert_eq!(status, 0);
     assert_eq!(
         Vec::<String>::try_from(result.remove("uris").unwrap()).unwrap(),
-        vec![file_uri(&path)]
+        vec![file_uri(&path).unwrap()]
     );
 }
 

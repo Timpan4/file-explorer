@@ -134,10 +134,18 @@ fn parse_uris<'a>(mode: ClipboardMode, lines: impl Iterator<Item = &'a [u8]>) ->
 }
 
 /// Encodes an absolute local path, including non-UTF-8 names, for desktop protocols.
-pub fn file_uri(path: &Path) -> String {
+pub fn file_uri(path: &Path) -> Result<String, &'static str> {
+    if !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err("Expected an absolute local path");
+    }
     let mut bytes = Vec::new();
     encode_uri(path, &mut bytes);
-    String::from_utf8(bytes).expect("percent-encoding produces ASCII")
+    String::from_utf8(bytes).map_err(|_| "Cannot encode file URI")
+}
+
+#[test]
+fn relative_paths_cannot_be_desktop_uris() {
+    assert!(file_uri(Path::new("docs/a")).is_err());
 }
 
 /// Accept only local file URIs.
