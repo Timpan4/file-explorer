@@ -57,10 +57,13 @@ struct Options {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let options = parse_args(std::env::args().skip(1))?;
-    if let Some(root) = &options.create {
-        fs::create_dir(root)?;
+    if let Some(root) = options.create {
+        fs::create_dir(&root)?;
         let files = options.files.unwrap_or(DEFAULT_FILES);
-        populate(root, files)?;
+        if let Err(error) = populate(&root, files) {
+            drop(Fixture { root });
+            return Err(error);
+        }
         println!("{}", files + FIXTURE_FOLDERS);
         return Ok(());
     }

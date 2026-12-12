@@ -33,6 +33,7 @@ refresh=${EXPLORER_BENCH_REFRESH_MHZ:-165000}
 renderer=${EXPLORER_BENCH_RENDERER:-gl}
 [[ $# -le 2 && $files =~ ^[1-9][0-9]*$ && $runs =~ ^[1-9][0-9]*$ && $files -ge 1000 && $runs -ge 2 ]] || usage
 [[ $width =~ ^[1-9][0-9]{2,3}$ && $height =~ ^[1-9][0-9]{2,3}$ && $refresh =~ ^[1-9][0-9]{4,6}$ ]] || usage
+(( width >= 640 && width <= 8192 && height >= 480 && height <= 4096 )) || usage
 [[ $renderer == gl || $renderer == vulkan || $renderer == pixman ]] || usage
 examples=$(realpath "${CARGO_TARGET_DIR:-target}/release/examples")
 for bin in bench_listing bench_workspace; do

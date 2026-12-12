@@ -87,12 +87,16 @@ impl Render for Probe {
             settled: !p.is_loading() && !p.projection_pending(),
             failed: matches!(p.load_state(), LoadState::Failed(_)),
         };
-        if self.dispatched_step.is_some() {
-            self.recorder
+        if self.dispatched_step.is_some()
+            && let Err(error) = self
+                .recorder
                 .as_mut()
                 .expect("scroll timer")
                 .request(window)
-                .expect("request presentation timestamp");
+        {
+            eprintln!("Cannot request presentation timestamp: {error:#}");
+            cx.quit();
+            return div().size_full().child(self.workspace.clone());
         }
         let this = cx.weak_entity();
         // GPUI drains deferred callbacks after the draw. Keep the observations
@@ -292,17 +296,20 @@ impl Probe {
     }
 
     fn drain_feedback(&mut self, cx: &mut Context<Self>) {
-        let pending = self
-            .recorder
-            .as_mut()
-            .expect("scroll recorder")
-            .pending()
-            .expect("read Wayland presentation feedback");
+        let pending = match self.recorder.as_mut().expect("scroll recorder").pending() {
+            Ok(pending) => pending,
+            Err(error) => {
+                eprintln!("Cannot read Wayland presentation feedback: {error:#}");
+                cx.quit();
+                return;
+            }
+        };
         if pending > 0 {
-            assert!(
-                self.started.elapsed() < Duration::from_secs(2),
-                "timed out waiting for {pending} presentation results"
-            );
+            if self.started.elapsed() >= Duration::from_secs(2) {
+                eprintln!("Timed out waiting for {pending} presentation results");
+                cx.quit();
+                return;
+            }
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .timer(Duration::from_millis(5))
@@ -312,15 +319,16 @@ impl Probe {
             .detach();
             return;
         }
-        let fps = self.report_frames();
-        if fps >= f64::from(self.min_fps) {
-            self.passed.set(true);
-            println!("BENCHMARK_COMPLETE");
-        } else {
-            println!(
+        match self.report_frames() {
+            Ok(fps) if fps >= f64::from(self.min_fps) => {
+                self.passed.set(true);
+                println!("BENCHMARK_COMPLETE");
+            }
+            Ok(fps) => println!(
                 "Presented {fps:.3} fps, below the requested {} fps",
                 self.min_fps
-            );
+            ),
+            Err(error) => eprintln!("Cannot measure presentation timing: {error:#}"),
         }
         cx.quit();
     }
@@ -333,9 +341,16 @@ impl Probe {
             cx.power_mode(),
             cx.thermal_state()
         );
-        self.recorder =
-            Some(presentation::Recorder::new(window).expect("attach presentation timing"));
-        self.scroll(window, cx);
+        match presentation::Recorder::new(window) {
+            Ok(recorder) => {
+                self.recorder = Some(recorder);
+                self.scroll(window, cx);
+            }
+            Err(error) => {
+                eprintln!("Cannot attach presentation timing: {error:#}");
+                cx.quit();
+            }
+        }
     }
 
     fn scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -389,14 +404,9 @@ impl Probe {
         });
     }
 
-    fn report_frames(&mut self) -> f64 {
+    fn report_frames(&mut self) -> anyhow::Result<f64> {
         let n = self.frames.len();
-        let stats = self
-            .recorder
-            .take()
-            .expect("scroll recorder")
-            .finish(n)
-            .expect("Wayland presentation timing");
+        let stats = self.recorder.take().expect("scroll recorder").finish(n)?;
         let mut draws: Vec<_> = self.frames.iter().map(|f| f.1).collect();
         let mut intervals = stats.intervals;
         let distinct = intervals.len() + 1;
@@ -437,7 +447,7 @@ impl Probe {
             pct(&intervals, 99),
             over(&intervals)
         );
-        fps.min(delivered)
+        Ok(fps.min(delivered))
     }
 }
 
