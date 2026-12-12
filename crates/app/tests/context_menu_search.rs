@@ -202,6 +202,40 @@ fn open_with_apps_are_reachable_in_the_submenu_and_search(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn enter_does_not_launch_a_submenu_before_it_has_an_anchor(cx: &mut TestAppContext) {
+    use gpui_kit::Keystroke;
+    let (dir, _, _) = files();
+    let (_, cx, recorder) = open(cx, dir.path(), &[("editor.desktop", "Text Editor")]);
+    cx.simulate_resize(size(px(960.), px(230.)));
+    keys(cx, "down shift-f10");
+    let trigger = bounds(cx, "context-menu-item-open-with");
+    cx.simulate_event(ScrollEvent {
+        position: trigger.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-400.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert!(
+        bounds(cx, "context-menu-item-open-with").bottom()
+            <= bounds(cx, "context-menu-search").bottom()
+    );
+    cx.update(|window, cx| {
+        for key in ["down", "right", "enter"] {
+            window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
+        }
+    });
+    cx.run_until_parked();
+    let before_anchor = recorder.take();
+    assert!(before_anchor.is_empty(), "{before_anchor:?}");
+    assert!(cx.debug_bounds("context-menu-submenu").is_some());
+    keys(cx, "enter");
+    assert!(matches!(
+        recorder.take().as_slice(),
+        [DesktopLaunch::With { .. }]
+    ));
+}
+
+#[gpui_kit::test]
 fn late_open_with_apps_keep_the_search_highlight(cx: &mut TestAppContext) {
     let (dir, _, _) = files();
     let (_, cx, _) = open(cx, dir.path(), &[("editor.desktop", "Text Editor")]);

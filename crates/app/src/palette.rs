@@ -10,7 +10,7 @@ use gpui_kit::component::h_flex;
 use gpui_kit::component::input::{Escape, IndentInline, OutdentInline};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
-    IntoElement, Keystroke, ParentElement as _, Render, Styled as _, Subscription, Window, div,
+    IntoElement, ParentElement as _, Render, Styled as _, Subscription, Window, div,
     prelude::FluentBuilder as _, px, rems,
 };
 use std::rc::Rc;
@@ -166,14 +166,9 @@ fn command_row(
     cx: &gpui_kit::App,
 ) -> gpui_kit::AnyElement {
     let highlight = overlay::active_row(cx);
-    let keys = if let Some(custom) = crate::actions::shortcut(spec, cx) {
-        vec![custom]
-    } else {
-        spec.keys.iter().map(|(_, key)| *key).collect()
-    };
-    let keys = keys
-        .into_iter()
-        .filter_map(|key| Keystroke::parse_with_os(key, cx.platform_info().os).ok())
+    let keys = crate::actions::hints(spec, cx)
+        .iter()
+        .cloned()
         .map(|keystroke| overlay::keycap_for(keystroke, cx));
     h_flex()
         .relative()

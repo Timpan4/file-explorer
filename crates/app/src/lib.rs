@@ -32,8 +32,6 @@ pub fn init(cx: &mut gpui_kit::App) {
     gpui_kit::init(cx);
     actions::remember_base(cx);
     actions::bind_keys(cx);
-    actions::bind_search_keys(cx);
-    actions::bind_batch_keys(cx);
 }
 
 /// Use the compositor's cadence for active Explorer and picker windows. GPUI

@@ -119,8 +119,7 @@ pub struct CommandSpec {
     pub action: fn() -> Box<dyn Action>,
 }
 
-/// Declares every command once. Generates [`COMMANDS`] for the palette and
-/// [`bind_keys`] for the keymap, so a new action is added in one place.
+/// Commands shared by the palette and the keymap.
 macro_rules! commands {
     ($($name:literal => $action:ident @ $scope:ident [$($context:ident: $key:literal),* $(,)?]),* $(,)?) => {
         pub const COMMANDS: &[CommandSpec] = &[
@@ -133,26 +132,6 @@ macro_rules! commands {
             }),*
         ];
 
-        pub fn bind_keys(cx: &mut App) {
-            let keys=crate::preferences::current(cx).map(|p|&p.shortcuts);
-            let mut bindings=Vec::new();
-            for spec in COMMANDS{
-                if let Some(keys)=keys && let Some(key)=keys.get(spec.id)
-                    && valid_shortcut(spec,key,keys,cx).is_ok()
-                    && let Some(binding)=binding(spec,key,cx){
-                    bindings.push(binding);
-                }else{
-                    for (context,key) in spec.keys{
-                        if let Some(binding)=load_binding(spec,context,key,cx){bindings.push(binding);}
-                    }
-                }
-            }
-            cx.bind_keys(bindings);
-            bind_context_menu_keys(cx);
-            bind_trash_keys(cx);
-            bind_sheet_keys(cx);
-            bind_file_ops_keys(cx);
-        }
     };
 }
 
@@ -243,23 +222,80 @@ commands! {
     "Extend selection to last" => ExtendLast @ LIST [LIST: "shift-end"],
 }
 
-struct BaseKeys(Vec<KeyBinding>);
+struct BaseKeys {
+    bindings: Vec<KeyBinding>,
+    fixed: Vec<KeyBinding>,
+}
+
+#[derive(Default)]
+struct EffectiveKeys {
+    custom: BTreeMap<&'static str, String>,
+    hints: BTreeMap<&'static str, Vec<Keystroke>>,
+}
+
+impl Global for EffectiveKeys {}
+
 impl Global for BaseKeys {}
 
 pub(crate) fn remember_base(cx: &mut App) {
     let keys = cx.key_bindings().borrow().bindings().cloned().collect();
-    cx.set_global(BaseKeys(keys));
+    cx.set_global(BaseKeys {
+        bindings: keys,
+        fixed: fixed_bindings(),
+    });
 }
 
 pub(crate) fn rebind(cx: &mut App) {
-    let Some(base) = cx.try_global::<BaseKeys>().map(|base| base.0.clone()) else {
+    let Some(base) = cx
+        .try_global::<BaseKeys>()
+        .map(|base| base.bindings.clone())
+    else {
         return;
     };
     cx.clear_key_bindings();
     cx.bind_keys(base);
     bind_keys(cx);
-    bind_search_keys(cx);
-    bind_batch_keys(cx);
+}
+
+pub fn bind_keys(cx: &mut App) {
+    let custom = crate::preferences::current(cx).map(|p| &p.shortcuts);
+    let mut bindings = Vec::new();
+    let mut effective = EffectiveKeys::default();
+    for spec in COMMANDS {
+        let start = bindings.len();
+        if let Some(keys) = custom
+            && let Some(key) = keys.get(spec.id)
+            && valid_shortcut(spec, key, keys, cx).is_ok()
+            && let Some(binding) = binding(spec, key, cx)
+        {
+            bindings.push(binding);
+            effective.custom.insert(spec.id, key.clone());
+        } else {
+            bindings.extend(
+                spec.keys
+                    .iter()
+                    .filter_map(|(context, key)| load_binding(spec, context, key, cx)),
+            );
+        }
+        let hints = bindings[start..]
+            .iter()
+            .filter_map(|binding| {
+                let [stroke] = binding.keystrokes() else {
+                    return None;
+                };
+                Some(stroke.inner().clone())
+            })
+            .collect();
+        effective.hints.insert(spec.id, hints);
+    }
+    if let Some(base) = cx.try_global::<BaseKeys>() {
+        bindings.extend(base.fixed.iter().cloned());
+    } else {
+        bindings.extend(fixed_bindings());
+    }
+    cx.set_global(effective);
+    cx.bind_keys(bindings);
+    bind_context_menu_keys(cx);
 }
 
 fn load_binding(spec: &CommandSpec, context: &str, key: &str, cx: &App) -> Option<KeyBinding> {
@@ -294,6 +330,17 @@ pub(crate) fn valid_shortcut(
     {
         return Err("Add a modifier like Ctrl or Alt".into());
     }
+    // Search, conflicts and dialogs nest under Workspace. Their fixed
+    // bindings must stay reachable when the focused child changes.
+    if spec.custom_scope == WORKSPACE
+        && cx.try_global::<BaseKeys>().is_some_and(|base| {
+            base.fixed.iter().any(
+                |binding| matches!(binding.keystrokes(), [fixed] if fixed.inner() == keystroke),
+            )
+        })
+    {
+        return Err("Already assigned in a search, dialog or file operation".into());
+    }
     for other in COMMANDS.iter().filter(|item| item.id != spec.id) {
         let matches = |key: &str| {
             Keystroke::parse_with_os(key, cx.platform_info().os)
@@ -309,10 +356,16 @@ pub(crate) fn valid_shortcut(
 }
 
 pub(crate) fn shortcut<'a>(spec: &CommandSpec, cx: &'a App) -> Option<&'a str> {
-    let keys = &crate::preferences::current(cx)?.shortcuts;
-    let key = keys.get(spec.id)?;
-    valid_shortcut(spec, key, keys, cx).ok()?;
-    Some(key.as_str())
+    cx.try_global::<EffectiveKeys>()?
+        .custom
+        .get(spec.id)
+        .map(String::as_str)
+}
+
+pub(crate) fn hints<'a>(spec: &CommandSpec, cx: &'a App) -> &'a [Keystroke] {
+    cx.try_global::<EffectiveKeys>()
+        .and_then(|keys| keys.hints.get(spec.id))
+        .map_or(&[], Vec::as_slice)
 }
 
 /// Key context of the recursive search overlay.
@@ -323,14 +376,35 @@ actions!(
     [ToggleSearchIgnored, ToggleSearchHidden, RefreshSearchIndex]
 );
 
-/// Search filter toggles. They act only inside the search overlay, so they stay out
-/// of [`COMMANDS`] and the palette.
-pub fn bind_search_keys(cx: &mut App) {
-    cx.bind_keys([
+/// Use one set of bindings for registration and conflict checks.
+fn fixed_bindings() -> Vec<KeyBinding> {
+    vec![
         KeyBinding::new("alt-r", RefreshSearchIndex, Some(SEARCH)),
         KeyBinding::new("alt-i", ToggleSearchIgnored, Some(SEARCH)),
         KeyBinding::new("alt-h", ToggleSearchHidden, Some(SEARCH)),
-    ]);
+        KeyBinding::new("escape", FocusList, Some(FILE_OPS)),
+        KeyBinding::new("alt-k", KeepBoth, Some(CONFLICT)),
+        KeyBinding::new("alt-s", SkipConflict, Some(CONFLICT)),
+        KeyBinding::new("alt-m", MergeFolders, Some(CONFLICT)),
+        KeyBinding::new("alt-r", ReplaceFile, Some(CONFLICT)),
+        KeyBinding::new("alt-a", ApplyRemaining, Some(CONFLICT)),
+        KeyBinding::new("up", ChoiceUp, Some(SHEET)),
+        KeyBinding::new("down", ChoiceDown, Some(SHEET)),
+        KeyBinding::new("enter", ChoiceApply, Some(SHEET)),
+        KeyBinding::new("escape", ChoiceCancel, Some(SHEET)),
+        KeyBinding::new("up", TrashUp, Some(TRASH)),
+        KeyBinding::new("down", TrashDown, Some(TRASH)),
+        KeyBinding::new("enter", RestoreTrash, Some(TRASH)),
+        KeyBinding::new("ctrl-e", EmptyTrash, Some(TRASH)),
+        KeyBinding::new("ctrl-enter", ConfirmEmpty, Some(TRASH)),
+        KeyBinding::new("escape", CloseTrash, Some(TRASH)),
+        KeyBinding::new("tab", BatchNextField, Some(BATCH_RENAME)),
+        KeyBinding::new("shift-tab", BatchPreviousField, Some(BATCH_RENAME)),
+        KeyBinding::new("escape", BatchCancel, Some(BATCH_RENAME)),
+        KeyBinding::new("enter", BatchApply, Some(BATCH_RENAME)),
+        KeyBinding::new("up", BatchPreviewUp, Some(BATCH_RENAME_PREVIEW)),
+        KeyBinding::new("down", BatchPreviewDown, Some(BATCH_RENAME_PREVIEW)),
+    ]
 }
 
 pub(crate) const FILE_OPS: &str = "FileOperations";
@@ -346,27 +420,8 @@ actions!(
     ]
 );
 
-fn bind_file_ops_keys(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("escape", FocusList, Some(FILE_OPS)),
-        KeyBinding::new("alt-k", KeepBoth, Some(CONFLICT)),
-        KeyBinding::new("alt-s", SkipConflict, Some(CONFLICT)),
-        KeyBinding::new("alt-m", MergeFolders, Some(CONFLICT)),
-        KeyBinding::new("alt-r", ReplaceFile, Some(CONFLICT)),
-        KeyBinding::new("alt-a", ApplyRemaining, Some(CONFLICT)),
-    ]);
-}
-
 pub const SHEET: &str = "ExplorerChoice";
 actions!(sheet, [ChoiceUp, ChoiceDown, ChoiceApply, ChoiceCancel]);
-fn bind_sheet_keys(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("up", ChoiceUp, Some(SHEET)),
-        KeyBinding::new("down", ChoiceDown, Some(SHEET)),
-        KeyBinding::new("enter", ChoiceApply, Some(SHEET)),
-        KeyBinding::new("escape", ChoiceCancel, Some(SHEET)),
-    ]);
-}
 
 pub const TRASH: &str = "TrashBrowser";
 actions!(
@@ -380,17 +435,6 @@ actions!(
         CloseTrash
     ]
 );
-
-fn bind_trash_keys(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("up", TrashUp, Some(TRASH)),
-        KeyBinding::new("down", TrashDown, Some(TRASH)),
-        KeyBinding::new("enter", RestoreTrash, Some(TRASH)),
-        KeyBinding::new("ctrl-e", EmptyTrash, Some(TRASH)),
-        KeyBinding::new("ctrl-enter", ConfirmEmpty, Some(TRASH)),
-        KeyBinding::new("escape", CloseTrash, Some(TRASH)),
-    ]);
-}
 
 pub const CONTEXT_MENU: &str = "ContextMenu";
 pub const PIN_MENU_ACTION_KEY: &str = "alt-p";
@@ -421,17 +465,6 @@ actions!(
         BatchPreviewDown
     ]
 );
-
-pub fn bind_batch_keys(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("tab", BatchNextField, Some(BATCH_RENAME)),
-        KeyBinding::new("shift-tab", BatchPreviousField, Some(BATCH_RENAME)),
-        KeyBinding::new("escape", BatchCancel, Some(BATCH_RENAME)),
-        KeyBinding::new("enter", BatchApply, Some(BATCH_RENAME)),
-        KeyBinding::new("up", BatchPreviewUp, Some(BATCH_RENAME_PREVIEW)),
-        KeyBinding::new("down", BatchPreviewDown, Some(BATCH_RENAME_PREVIEW)),
-    ]);
-}
 
 pub(crate) const PICKER: &str = "ExplorerFilePicker";
 actions!(
@@ -485,4 +518,34 @@ pub(crate) fn bind_picker(cx: &mut App) {
         KeyBinding::new("ctrl-shift-n", PickNewFolder, any),
         KeyBinding::new("f5", PickRefresh, any),
     ]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[gpui_kit::test]
+    fn overlay_bindings_are_reserved_and_palette_hints_follow_the_installed_binding(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            crate::init(cx);
+            let command = COMMANDS.iter().find(|c| c.id == "NewTab").unwrap();
+            let mut prefs = file_explorer_core::state::Preferences::default();
+            for key in ["alt-r", "alt-i", "alt-k", "ctrl-enter", "shift-tab"] {
+                assert!(
+                    valid_shortcut(command, key, &prefs.shortcuts, cx).is_err(),
+                    "{key}"
+                );
+            }
+            prefs.shortcuts.insert(command.id.into(), "alt-r".into());
+            crate::preferences::install(prefs, None, cx);
+            assert_eq!(shortcut(command, cx), None);
+            assert_eq!(hints(command, cx), [Keystroke::parse("ctrl-t").unwrap()]);
+            crate::preferences::change(cx, |p| {
+                p.shortcuts.insert(command.id.into(), "ctrl-j".into());
+            });
+            assert_eq!(shortcut(command, cx), Some("ctrl-j"));
+            assert_eq!(hints(command, cx), [Keystroke::parse("ctrl-j").unwrap()]);
+        });
+    }
 }

@@ -45,6 +45,7 @@ pub(super) struct SearchMenu {
     submenu_open: bool,
     /// A keyboard move has requested a scroll that GPUI applies during prepaint.
     pending_scroll: bool,
+    submenu_requested: Option<usize>,
     submenu_active: Option<usize>,
     /// The window size of the last render, to recheck the flyout after a resize.
     rendered_size: Option<Size<Pixels>>,
@@ -101,6 +102,7 @@ impl SearchMenu {
             active: None,
             submenu_open: false,
             pending_scroll: false,
+            submenu_requested: None,
             submenu_active: None,
             rendered_size: None,
             scroll: ScrollHandle::new(),
@@ -156,10 +158,14 @@ impl SearchMenu {
 
     pub(super) fn close_submenu(&mut self) {
         self.submenu_open = false;
+        self.submenu_requested = None;
         self.submenu_active = None;
     }
 
     fn step(&mut self, down: bool, cx: &mut Context<Self>) {
+        if self.submenu_requested.is_some() {
+            return;
+        }
         self.live_submenu(cx);
         let specs: Vec<_> = self.items.iter().map(Item::spec).collect();
         let in_submenu = self.submenu_active.is_some();
@@ -202,7 +208,10 @@ impl SearchMenu {
 
     /// Opens the flyout of the highlighted trigger and highlights its first item.
     fn open_submenu(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.submenu_active.is_some() || !self.can_open_submenu() {
+        if self.submenu_active.is_some()
+            || self.submenu_requested.is_some()
+            || !self.can_open_submenu()
+        {
             return false;
         }
         let Some(first) = self.rows.submenu.iter().find_map(|row| match *row {
@@ -212,7 +221,7 @@ impl SearchMenu {
             return false;
         };
         self.submenu_open = true;
-        self.submenu_active = Some(first);
+        self.submenu_requested = Some(first);
         self.submenu_scroll.scroll_to_item(0);
         cx.notify();
         true
@@ -226,6 +235,7 @@ impl SearchMenu {
     }
 
     fn hover(&mut self, index: usize, in_submenu: bool, cx: &mut Context<Self>) {
+        self.submenu_requested = None;
         if in_submenu {
             if self.submenu_active != Some(index) {
                 self.submenu_active = Some(index);
@@ -333,6 +343,19 @@ impl Render for SearchMenu {
             }
         }
         let submenu = anchor.map(|target| {
+            // Enter cannot activate a keyboard request until the flyout has
+            // an actual visible trigger and is included in this frame.
+            if let Some(first) = self.submenu_requested {
+                cx.defer_in(window, move |menu, _, cx| {
+                    if menu.submenu_requested == Some(first)
+                        && menu.visible_active_bounds().is_some()
+                    {
+                        menu.submenu_requested = None;
+                        menu.submenu_active = Some(first);
+                        cx.notify();
+                    }
+                });
+            }
             anchored()
                 .attach(target, Anchor::TopRight)
                 .snap_to_window_with_margin(px(MARGIN))
@@ -372,6 +395,9 @@ impl Render for SearchMenu {
             }))
             .capture_action(cx.listener(|menu, _: &InputEnter, _, cx| {
                 cx.stop_propagation();
+                if menu.submenu_requested.is_some() {
+                    return;
+                }
                 if let Some(index) = menu.live_submenu(cx).or(menu.active) {
                     menu.run(index, cx);
                 }
