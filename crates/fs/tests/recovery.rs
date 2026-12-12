@@ -1,7 +1,9 @@
 #![cfg(target_os = "linux")]
+mod support;
 use file_explorer_core::{ConflictChoice, ItemOutcome, TransferKind, TransferRequest};
 use file_explorer_fs::{CancelFlag, recovery::trash_entries, transfer::execute_recoverable};
 use std::fs;
+use support as fixture;
 
 #[test]
 fn merge_keeps_unrelated_files_and_undo_refuses_edited_copies() {
@@ -42,9 +44,9 @@ fn merge_keeps_unrelated_files_and_undo_refuses_edited_copies() {
 
 #[test]
 fn restore_refuses_overwrite_and_empty_checks_the_snapshot() {
-    const TEST: &str = "EXPLORER_TEST_RESTORE";
-    if let Some(root) = std::env::var_os(TEST) {
-        let dir = std::path::PathBuf::from(root);
+    const TEST: &str = "restore_refuses_overwrite_and_empty_checks_the_snapshot";
+    if let Some(root) = fixture::child(TEST) {
+        let dir = root;
         let path = dir.join("item");
         fs::write(&path, "old").unwrap();
         trash::delete(&path).unwrap();
@@ -169,22 +171,7 @@ fn restore_refuses_overwrite_and_empty_checks_the_snapshot() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "restore_refuses_overwrite_and_empty_checks_the_snapshot",
-            "--nocapture",
-        ])
-        .env(TEST, dir.path())
-        .env("HOME", dir.path())
-        .env("XDG_DATA_HOME", dir.path())
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    fixture::run(&mut fixture::command(TEST, dir.path()));
     assert_eq!(fs::read(dir.path().join("item")).unwrap(), b"new");
     assert!(!dir.path().join("Trash/files/item").exists());
     assert!(!dir.path().join("Trash/info/item.trashinfo").exists());
@@ -228,9 +215,9 @@ fn replacing_a_merge_parent_while_answering_a_child_conflict_aborts() {
 
 #[test]
 fn undo_replace_keeps_the_current_file_if_the_old_copy_was_purged() {
-    const FIXTURE: &str = "EXPLORER_TEST_PRIOR_MISSING";
-    if let Some(root) = std::env::var_os(FIXTURE) {
-        let dir = std::path::PathBuf::from(root);
+    const TEST: &str = "undo_replace_keeps_the_current_file_if_the_old_copy_was_purged";
+    if let Some(root) = fixture::child(TEST) {
+        let dir = root;
         let source = dir.join("from");
         let target = dir.join("to");
         fs::create_dir(&source).unwrap();
@@ -258,22 +245,7 @@ fn undo_replace_keeps_the_current_file_if_the_old_copy_was_purged() {
         return;
     }
     let temp = tempfile::tempdir().unwrap();
-    let run = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "undo_replace_keeps_the_current_file_if_the_old_copy_was_purged",
-            "--nocapture",
-        ])
-        .env(FIXTURE, temp.path())
-        .env("HOME", temp.path())
-        .env("XDG_DATA_HOME", temp.path())
-        .output()
-        .unwrap();
-    assert!(
-        run.status.success(),
-        "{}",
-        String::from_utf8_lossy(&run.stderr)
-    );
+    fixture::run(&mut fixture::command(TEST, temp.path()));
     assert_eq!(fs::read(temp.path().join("to/a")).unwrap(), b"next");
 }
 
@@ -323,8 +295,8 @@ fn partial_merge_reports_nested_changes_and_prompts_at_canonical_paths() {
 #[test]
 #[ignore = "uses Bubblewrap to give both Trash locations their own disposable filesystems"]
 fn cross_device_replace_and_undo() {
-    const TEST: &str = "EXPLORER_TEST_REPLACE_SANDBOX";
-    if std::env::var_os(TEST).is_none() {
+    const BIN: &str = "/tmp/replace-test/test-bin";
+    if std::env::current_exe().unwrap() != std::path::Path::new(BIN) {
         let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let run = std::process::Command::new("/usr/bin/bwrap")
             .args([
@@ -349,9 +321,11 @@ fn cross_device_replace_and_undo() {
                 "--bind",
                 second.path().to_str().unwrap(),
                 "/tmp/mount-two",
-                "--setenv",
-                TEST,
-                "1",
+                "--ro-bind",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                BIN,
                 "--setenv",
                 "XDG_DATA_HOME",
                 "/tmp/replace-test",
@@ -360,7 +334,7 @@ fn cross_device_replace_and_undo() {
                 "/tmp/replace-test",
                 "--",
             ])
-            .arg(std::env::current_exe().unwrap())
+            .arg(BIN)
             .args([
                 "--ignored",
                 "--exact",
@@ -492,32 +466,16 @@ fn replace_refuses_an_arrival_while_the_new_payload_is_being_staged() {
 #[test]
 fn linked_trash_entries_undo_and_purge_as_a_batch() {
     use std::os::unix::fs::{MetadataExt, symlink};
-    const TEST: &str = "EXPLORER_LINKED_TRASH_FIXTURE";
-    let Some(base) = std::env::var_os(TEST) else {
+    const TEST: &str = "linked_trash_entries_undo_and_purge_as_a_batch";
+    let Some(base) = fixture::child(TEST) else {
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().join("data");
         fs::create_dir(&data).unwrap();
         let alias = temp.path().join("alias");
         symlink(&data, &alias).unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "linked_trash_entries_undo_and_purge_as_a_batch",
-                "--nocapture",
-            ])
-            .env(TEST, temp.path())
-            .env("HOME", temp.path())
-            .env("XDG_DATA_HOME", alias)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        fixture::run(fixture::command(TEST, temp.path()).env("XDG_DATA_HOME", alias));
         return;
     };
-    let base = std::path::PathBuf::from(base);
     let first = base.join("first");
     let second = base.join("second");
     let external = base.join("external");

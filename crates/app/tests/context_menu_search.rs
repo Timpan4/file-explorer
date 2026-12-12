@@ -449,6 +449,8 @@ fn right_after_scrolling_to_the_trigger_opens_it_in_the_same_key_sequence(cx: &m
     cx.run_until_parked();
     assert!(bounds(cx, "context-menu-item-open-with").bottom() <= search.bottom());
     keys(cx, "down right");
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.run_until_parked();
     assert!(cx.debug_bounds("context-menu-submenu").is_some());
     highlight(cx, "context-menu-item-open-with:editor.desktop");
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::transfer::fixture;
 
 #[test]
 fn a_merge_child_never_uses_a_replacement_parent() {
@@ -29,7 +30,10 @@ fn a_merge_child_never_uses_a_replacement_parent() {
             merged_children: &mut false,
         };
         let result = job.run_at(&source.join("item"), Some(&target), 1, Some((&from, &to)));
-        assert!(result.is_err());
+        assert!(
+            matches!(result,Err(ref err) if err.to_string().contains("a folder changed during transfer")),
+            "{result:?}"
+        );
         assert!(!undo.available());
         assert!(!target.join("item").exists());
         if replacing_source {
@@ -44,17 +48,10 @@ fn a_merge_child_never_uses_a_replacement_parent() {
 
 #[test]
 fn a_blocked_rollback_keeps_the_restore_step_and_reports_the_changed_parent() {
-    const TEST: &str = "EXPLORER_ROLLBACK_TEST";
-    let Some(path) = std::env::var_os(TEST) else {
+    const TEST: &str = "transfer::conflicts::tests::a_blocked_rollback_keeps_the_restore_step_and_reports_the_changed_parent";
+    let Some(path) = fixture::child(TEST) else {
         let dir = tempfile::tempdir().unwrap();
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "transfer::conflicts::tests::a_blocked_rollback_keeps_the_restore_step_and_reports_the_changed_parent", "--nocapture"])
-            .env(TEST, dir.path()).env("HOME", dir.path()).env("XDG_DATA_HOME", dir.path()).output().unwrap();
-        assert!(
-            child.status.success(),
-            "{}",
-            String::from_utf8_lossy(&child.stderr)
-        );
+        fixture::run(&mut fixture::command(TEST, dir.path()));
         assert_eq!(fs::read(dir.path().join("target")).unwrap(), b"old");
         return;
     };
@@ -89,7 +86,10 @@ fn a_blocked_rollback_keeps_the_restore_step_and_reports_the_changed_parent() {
     assert!(changed.contains(folder));
     assert!(!merged_children);
     assert!(undo.available());
-    assert!(undo.execute(&cancel).is_err());
+    assert!(matches!(
+        undo.execute(&cancel),
+        Err(FsError::AlreadyExists(_))
+    ));
     assert_eq!(fs::read(&target).unwrap(), b"unrelated arrival");
     fs::remove_file(&target).unwrap();
     undo.execute(&cancel).unwrap();
@@ -130,7 +130,12 @@ fn a_blocked_rollback_keeps_the_restore_step_and_reports_the_changed_parent() {
         "{error}"
     );
     assert!(!original.exists());
-    assert!(undo.execute(&cancel).is_err());
+    assert!(
+        undo.execute(&cancel)
+            .unwrap_err()
+            .to_string()
+            .contains("original destination directory changed")
+    );
     assert!(undo.available());
     assert!(!original.exists());
     fs::remove_dir(&parent).unwrap();

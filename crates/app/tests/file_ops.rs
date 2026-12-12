@@ -1,5 +1,8 @@
 #![cfg(target_os = "linux")]
 
+#[path = "../../fs/tests/support/mod.rs"]
+mod fixture;
+
 use file_explorer::{NativeClipboard, Workspace, pane::LiveRefresh};
 use file_explorer_core::clipboard_formats::{GNOME_FILES, KDE_CUT_SELECTION, PLAIN_TEXT, URI_LIST};
 use gpui_kit::base::Root;
@@ -393,8 +396,16 @@ async fn keyboard_conflicts_respect_focus_and_offered_actions(cx: &mut TestAppCo
     wait_for_conflict(&ws, &target, cx).await;
     // Outside the bar, after Escape or for incompatible conflict types,
     // no key should release the waiting worker.
-    cx.simulate_keystrokes("alt-k f6 alt-m escape alt-s");
-    cx.run_until_parked();
+    for keys in ["alt-k", "f6 alt-m", "escape alt-s"] {
+        cx.simulate_keystrokes(keys);
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(
+                ws.read(cx).file_operations().read(cx).conflict(),
+                Some(target.as_path())
+            )
+        });
+    }
     assert!(cx.debug_bounds("file-ops-keep").is_some());
     cx.simulate_keystrokes("f6 alt-a alt-k");
     wait_for_outcome(&ws, cx).await;
@@ -447,9 +458,9 @@ async fn cancel_wakes_the_conflict_worker_and_starts_the_next_job(cx: &mut TestA
 
 #[gpui_kit::test]
 async fn delete_uses_the_queue_and_refreshes_the_cursor(cx: &mut TestAppContext) {
-    const FIXTURE: &str = "FILE_EXPLORER_APP_TEST_TRASH";
-    if let Some(root) = std::env::var_os(FIXTURE) {
-        let source = PathBuf::from(root).join("source");
+    const TEST: &str = "delete_uses_the_queue_and_refreshes_the_cursor";
+    if let Some(root) = fixture::child(TEST) {
+        let source = root.join("source");
         let (workspace, cx) = open(cx, &source);
         cx.simulate_keystrokes("home delete");
         wait_for_outcome(&workspace, cx).await;
@@ -469,19 +480,7 @@ async fn delete_uses_the_queue_and_refreshes_the_cursor(cx: &mut TestAppContext)
     let root = folders.source.parent().unwrap();
     fs::write(folders.source.join("first.txt"), "first").unwrap();
     fs::write(folders.source.join("second.txt"), "second").unwrap();
-    let child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "delete_uses_the_queue_and_refreshes_the_cursor"])
-        .env(FIXTURE, root)
-        .env("XDG_DATA_HOME", root)
-        .env("HOME", root)
-        .output()
-        .unwrap();
-    assert!(
-        child.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&child.stdout),
-        String::from_utf8_lossy(&child.stderr)
-    );
+    fixture::run(&mut fixture::command(TEST, root));
     assert_eq!(
         fs::read_to_string(root.join("Trash/files/first.txt")).unwrap(),
         "first"
@@ -494,13 +493,22 @@ async fn delete_uses_the_queue_and_refreshes_the_cursor(cx: &mut TestAppContext)
 
 #[gpui_kit::test]
 async fn conflict_replace_then_keyboard_undo_and_trash_restore(cx: &mut TestAppContext) {
-    const FIXTURE: &str = "EXPLORER_RESTORE_FIXTURE";
-    if let Some(root) = std::env::var_os(FIXTURE) {
-        let root = PathBuf::from(root);
+    const TEST: &str = "conflict_replace_then_keyboard_undo_and_trash_restore";
+    if let Some(root) = fixture::child(TEST) {
         let source = root.join("source");
         let dest = root.join("destination");
         let file = dest.join("a");
         let (workspace, cx) = open(cx, &source);
+        // Restore the only item via the browser, independent of the Undo shortcut.
+        cx.simulate_keystrokes("home delete");
+        wait_for_outcome(&workspace, cx).await;
+        assert!(!source.join("a").exists());
+        cx.simulate_keystrokes("ctrl-shift-delete");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down enter");
+        wait_for_outcome(&workspace, cx).await;
+        assert!(cx.debug_bounds("trash-browser").is_none());
+        assert_eq!(fs::read(source.join("a")).unwrap(), b"new");
         cx.simulate_keystrokes("home ctrl-c");
         navigate(&workspace, &dest, cx);
         cx.simulate_keystrokes("ctrl-v");
@@ -531,28 +539,7 @@ async fn conflict_replace_then_keyboard_undo_and_trash_restore(cx: &mut TestAppC
     let root = folders.source.parent().unwrap();
     fs::write(folders.source.join("a"), b"new").unwrap();
     fs::write(folders.destination.join("a"), b"old").unwrap();
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "conflict_replace_then_keyboard_undo_and_trash_restore",
-            "--nocapture",
-        ])
-        .env(FIXTURE, root)
-        .env("XDG_DATA_HOME", root)
-        .env("HOME", root)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let remains = fs::read_dir(root.join("Trash/files"))
-        .unwrap()
-        .map(|e| fs::read(e.unwrap().path()).unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(remains, [b"new"]);
+    fixture::run(&mut fixture::command(TEST, root));
 }
 
 #[ignore = "scripts/test-clipboard.sh provides a private wlroots seat and a separate peer"]
@@ -653,9 +640,9 @@ async fn wayland_clipboard_interoperability(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn keyboard_undo_applies_to_the_latest_inline_or_archive_operation(cx: &mut TestAppContext) {
     use std::os::unix::fs::PermissionsExt;
-    const TEST: &str = "FILE_EXPLORER_EDIT_UNDO";
-    if let Some(root) = std::env::var_os(TEST) {
-        let dir = PathBuf::from(root).join("source");
+    const TEST: &str = "keyboard_undo_applies_to_the_latest_inline_or_archive_operation";
+    if let Some(root) = fixture::child(TEST) {
+        let dir = root.join("source");
         let original = dir.join("a");
         let permissions = || fs::metadata(&original).unwrap().permissions().mode() & 0o777;
         let mode = permissions();
@@ -692,23 +679,7 @@ async fn keyboard_undo_applies_to_the_latest_inline_or_archive_operation(cx: &mu
     let folders = Folders::new();
     let root = folders.source.parent().unwrap();
     fs::write(folders.source.join("a"), b"source").unwrap();
-    let run = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "keyboard_undo_applies_to_the_latest_inline_or_archive_operation",
-            "--nocapture",
-        ])
-        .env(TEST, root)
-        .env("HOME", root)
-        .env("XDG_DATA_HOME", root)
-        .output()
-        .unwrap();
-    assert!(
-        run.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&run.stdout),
-        String::from_utf8_lossy(&run.stderr)
-    );
+    fixture::run(&mut fixture::command(TEST, root));
     assert_eq!(
         fs::read(root.join("Trash/files/a (2)/a")).unwrap(),
         b"source"

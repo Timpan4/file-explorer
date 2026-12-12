@@ -139,7 +139,9 @@ fn desktop_reveal_groups_hidden_items_and_keeps_the_locked_tab(cx: &mut TestAppC
         let targets = resolve(Intent::Properties, paths.clone());
         cx.update(|window, cx| workspace.update(cx, |w, cx| w.show_targets(targets, window, cx)));
         cx.run_until_parked();
-        assert_eq!(selected(&workspace, cx), paths);
+        let mut revealed = selected(&workspace, cx);
+        revealed.sort();
+        assert_eq!(revealed, paths);
         cx.update(|_, cx| {
             let w = workspace.read(cx);
             assert!(w.inspector().is_some());

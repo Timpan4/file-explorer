@@ -532,14 +532,9 @@ async fn checksum_follows_one_entry_and_drops_on_navigation(cx: &mut TestAppCont
         Some(dir.path().join("notes.txt"))
     );
     cx.update(|_, cx| {
-        assert!(
-            workspace
-                .read(cx)
-                .inspector()
-                .unwrap()
-                .read(cx)
-                .checksum()
-                .is_some()
+        assert_eq!(
+            workspace.read(cx).inspector().unwrap().read(cx).checksum(),
+            Some("e4078bc2d702296df11a8d0e26ef334e7d25eab72a88f5c36036136c8cec0349")
         )
     });
     cx.simulate_keystrokes("down");

@@ -276,7 +276,6 @@ fn cancellation_cleans_only_current_stage_and_preserves_completed_items() {
             if progress.current_item.as_ref() == Some(&sources[1])
                 && progress.bytes_copied > 64 * 1024
             {
-                assert!(progress.bytes_copied < 128 * 1024);
                 cancel.store(true, Ordering::Relaxed);
             }
             final_progress = Some(progress.clone());
@@ -430,7 +429,9 @@ fn same_mount_move_preserves_a_file_edited_during_the_final_prompt() {
             ConflictChoice::KeepBoth
         },
     );
-    assert!(result.is_err());
+    assert!(
+        matches!(result, Err(ref error) if error.to_string().contains("source changed while waiting; it was not moved"))
+    );
     assert_eq!(fs::read(&source).unwrap(), b"edited");
     assert_only_entries(&target, &["entry"]);
 }

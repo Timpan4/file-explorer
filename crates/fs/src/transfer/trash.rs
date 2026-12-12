@@ -35,19 +35,19 @@ pub(super) fn retire_checked(
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    use crate::transfer::fixture;
     use crate::{CancelFlag, execute_transfer};
     use file_explorer_core::{ConflictChoice, ItemOutcome, TransferKind, TransferRequest};
     use std::fs;
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
 
     #[test]
     fn xdg_trash_and_cross_device_move_use_isolated_trash() {
-        const FIXTURE: &str = "FILE_EXPLORER_TEST_TRASH_FIXTURE";
+        const TEST: &str =
+            "transfer::trash::tests::xdg_trash_and_cross_device_move_use_isolated_trash";
         const SECOND_MOUNT: &str = "FILE_EXPLORER_TEST_TRASH_SECOND_MOUNT";
-        if let Some(root) = std::env::var_os(FIXTURE) {
-            let root = PathBuf::from(root);
+        if let Some(root) = fixture::child(TEST) {
             check_explicit_trash(&root);
             if let Some(mount) = std::env::var_os(SECOND_MOUNT) {
                 check_cross_device_move(&root, &PathBuf::from(mount));
@@ -60,27 +60,12 @@ mod tests {
         let other_mount = tempfile::tempdir_in("/dev/shm").ok().filter(|dir| {
             root.path().metadata().unwrap().dev() != dir.path().metadata().unwrap().dev()
         });
-        let mut child = Command::new(std::env::current_exe().unwrap());
-        child
-            .args([
-                "--exact",
-                "transfer::trash::tests::xdg_trash_and_cross_device_move_use_isolated_trash",
-            ])
-            .env(FIXTURE, root.path())
-            .env("XDG_DATA_HOME", root.path())
-            .env("HOME", root.path())
-            .env_remove(SECOND_MOUNT);
+        let mut child = fixture::command(TEST, root.path());
+        child.env_remove(SECOND_MOUNT);
         if let Some(dir) = &other_mount {
             child.env(SECOND_MOUNT, dir.path());
         }
-        let output = child.output().unwrap();
-        assert!(
-            output.status.success(),
-            "isolated Trash test failed:\n{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        fixture::run(&mut child);
         if other_mount.is_some() {
             assert!(root.path().join("cross-device-verified").exists());
         }

@@ -46,7 +46,11 @@ fn rejects_unsafe_or_ambiguous_names_without_publishing_a_partial_tree() {
             zip.write_all(b"payload").unwrap();
         }
         zip.finish().unwrap();
-        assert!(extract(&path, &CancelFlag::default()).is_err(), "{name}");
+        let error = extract(&path, &CancelFlag::default()).unwrap_err();
+        assert!(
+            matches!(&error, file_explorer_fs::FsError::Archive {reason,..} if reason.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind()==std::io::ErrorKind::InvalidData)),
+            "{name}: {error}"
+        );
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }
@@ -140,11 +144,7 @@ fn plain_tar_seeks_beyond_the_decode_budget_and_refuses_a_truncated_skip() {
     file.set_len(512).unwrap();
     let result = open_member(&path.join("next"), &cancel);
     assert!(
-        result
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("unexpected EOF during skip")
+        matches!(result, Err(file_explorer_fs::FsError::Archive {reason,..}) if reason.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind()==std::io::ErrorKind::UnexpectedEof))
     );
 }
 
@@ -192,7 +192,13 @@ fn archive_undo_preserves_changes_made_before_registration() {
     let changed = tree.path().join("note");
     fs::write(&changed, "edited after extraction").unwrap();
     cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-    assert!(Undo::archive_output(archive).unwrap().available());
+    let path = archive.path().to_owned();
+    let mut undo = Undo::archive_output(archive).unwrap();
+    assert!(undo.available());
+    fs::rename(&path, root.path().join("saved")).unwrap();
+    fs::write(&path, b"unrelated").unwrap();
+    assert!(undo.execute(&CancelFlag::default()).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"unrelated");
     let mut undo = Undo::archive_output(tree).unwrap();
     assert!(undo.available());
     assert!(undo.execute(&CancelFlag::default()).is_err());

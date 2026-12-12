@@ -2,6 +2,9 @@
 
 #[cfg(target_os = "linux")]
 mod conflicts;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../tests/support/mod.rs"]
+mod fixture;
 pub(crate) mod publish;
 mod trash;
 #[cfg(target_os = "linux")]
