@@ -8,7 +8,7 @@ Recursive on-demand search, image previews and a single session cover only part 
 
 ## Decision
 
-Index names and paths locally under XDG cache on explicit request. Scope indexes to a chosen root, avoid linked trees and filesystem crossings, and keep a previous completed generation available until a replacement is ready. Indexes are rebuildable, contain no file contents and can be removed. A stale hit must still navigate through the normal listing. Keep ordinary folder search available without an index.
+Index names and paths locally under XDG cache on explicit request. Scope indexes to a chosen root, avoid linked trees and filesystem crossings, and keep a previous completed generation available until a replacement is ready. Indexes are rebuildable, contain no file contents and can be removed. An unreadable index can be forgotten explicitly from the index manager. Identify it by the generated cache ID and observed file state, so cleanup never deletes a newer rebuild or arbitrary files in the cache. A stale hit must still navigate through the normal listing. Keep ordinary folder search available without an index.
 
 Store layout and view preferences in versioned local state, using the existing atomic writer. Treat cached thumbnails as bounded, disposable data. Keep user documents and portal requests out of preference records.
 

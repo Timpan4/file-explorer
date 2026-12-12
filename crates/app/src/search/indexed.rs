@@ -2,6 +2,12 @@ use super::*;
 use file_explorer_fs::index::{Index, Results};
 use gpui_kit::Global;
 
+pub(crate) enum IndexAction {
+    Refresh(PathBuf),
+    Forget(PathBuf),
+    ForgetUnavailable(file_explorer_fs::index::UnavailableIndex),
+}
+
 struct Installed(Entity<IndexManager>);
 impl Global for Installed {}
 
@@ -50,7 +56,7 @@ impl IndexManager {
         }
     }
 
-    pub fn update_root(&mut self, root: PathBuf, forget: bool, cx: &mut Context<Self>) -> bool {
+    pub fn start(&mut self, action: IndexAction, cx: &mut Context<Self>) -> bool {
         if self.running() {
             return false;
         }
@@ -58,23 +64,28 @@ impl IndexManager {
         let cancel = Arc::<CancelFlag>::default();
         let stop = cancel.clone();
         self.failed = false;
-        self.status = if forget {
+        self.status = if !matches!(action, IndexAction::Refresh(_)) {
             "Removing index…"
         } else {
             "Indexing… "
         }
         .to_owned();
         let (sender, mut receiver) = futures::channel::mpsc::unbounded();
-        let path = root.clone();
+        let label = match &action {
+            IndexAction::Refresh(root) | IndexAction::Forget(root) => root.display().to_string(),
+            IndexAction::ForgetUnavailable(file) => format!("index {}", &file.id()[..12]),
+        };
         let worker = cx.background_spawn(async move {
-            let result = if forget {
-                index.forget(&path).map(|_| None)
-            } else {
-                index
-                    .rebuild(&path, stop, |count| {
+            let result = match action {
+                IndexAction::Forget(root) => index.forget(&root).map(|_| None),
+                IndexAction::ForgetUnavailable(snapshot) => {
+                    index.forget_unavailable(&snapshot).map(|_| None)
+                }
+                IndexAction::Refresh(root) => index
+                    .rebuild(&root, stop, |count| {
                         let _ = sender.unbounded_send(count);
                     })
-                    .map(Some)
+                    .map(Some),
             };
             drop(sender);
             result
@@ -102,7 +113,7 @@ impl IndexManager {
                     }
                     Ok(None) => "Index removed".into(),
                     Err(_) if cancelled.load(Ordering::Relaxed) => "Index update stopped".into(),
-                    Err(error) => format!("Cannot update {}. {error}", root.display()),
+                    Err(error) => format!("Cannot update {label}. {error}"),
                 };
                 this.job = None;
                 this.revision += 1;
@@ -159,7 +170,7 @@ impl Search {
             if manager.running() {
                 manager.stop(cx);
             } else {
-                manager.update_root(self.root.clone(), false, cx);
+                manager.start(IndexAction::Refresh(self.root.clone()), cx);
             }
         });
     }
@@ -214,6 +225,7 @@ impl Search {
                         hits: found,
                         failed,
                         limited,
+                        ..
                     }) => {
                         let count = roots.iter().map(|s| s.count).sum::<usize>();
                         session.empty = roots.is_empty();

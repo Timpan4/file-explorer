@@ -161,3 +161,28 @@ fn prefix_covers_the_last_unicode_scalar_and_unbounded_ranges() {
         Err(FsError::Cancelled)
     ));
 }
+
+#[test]
+fn unavailable_snapshot_cleanup_is_scoped_to_the_file_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Index::new(dir.path());
+    fs::create_dir(&db.directory).unwrap();
+    let file = db.path(Path::new("/no-longer-mounted"));
+    let other = db.directory.join("unrelated.sqlite");
+    fs::write(&file, b"broken").unwrap();
+    fs::write(&other, b"other").unwrap();
+    let unavailable = || {
+        db.query("", Default::default(), Arc::default())
+            .unwrap()
+            .unavailable
+    };
+    let first = unavailable();
+    assert_eq!(first.len(), 1);
+    fs::rename(&file, dir.path().join("old")).unwrap();
+    fs::write(&file, b"newer").unwrap();
+    assert!(db.forget_unavailable(&first[0]).is_err());
+    assert_eq!(fs::read(&file).unwrap(), b"newer");
+    db.forget_unavailable(&unavailable()[0]).unwrap();
+    assert!(!file.exists());
+    assert_eq!(fs::read(&other).unwrap(), b"other");
+}

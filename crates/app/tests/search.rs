@@ -372,3 +372,34 @@ fn indexed_search_refreshes_explicitly_and_reveals_across_roots(cx: &mut TestApp
         )
     });
 }
+
+#[gpui_kit::test]
+fn the_index_manager_can_forget_a_damaged_snapshot(cx: &mut TestAppContext) {
+    let (_temp, root) = tree(&["one/needle.txt"]);
+    let cache = root.join("cache");
+    let index = file_explorer_fs::index::Index::new(&cache);
+    let home = root.join("one");
+    index.rebuild(&home, Default::default(), |_| {}).unwrap();
+    let file = std::fs::read_dir(cache.join("indexes"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::write(&file, b"broken").unwrap();
+    cx.update(|cx| file_explorer::search::install_index(&cache, cx));
+    let (_, cx) = open(cx, &home);
+    cx.simulate_keystrokes("ctrl-alt-i");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("choice-sheet").is_some());
+    cx.simulate_keystrokes("down down down enter");
+    cx.run_until_parked();
+    assert!(!file.exists());
+    assert_eq!(
+        index
+            .query("", Default::default(), Default::default())
+            .unwrap()
+            .failed,
+        0
+    );
+}

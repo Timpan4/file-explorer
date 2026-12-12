@@ -4,8 +4,8 @@
 //! from an older walk are dropped. Enter reveals the highlighted entry in its folder.
 
 mod indexed;
-pub(crate) use indexed::IndexManager;
 pub use indexed::install_index;
+pub(crate) use indexed::{IndexAction, IndexManager};
 
 use crate::actions::{RefreshSearchIndex, SEARCH, ToggleSearchHidden, ToggleSearchIgnored};
 use crate::glass::Glass;
@@ -371,7 +371,9 @@ impl Search {
     /// Reveals the highlighted hit. Returns whether a reveal was sent.
     fn confirm(&mut self, cx: &mut Context<Self>) -> bool {
         // The rows on screen belong to an earlier query until its rank lands.
-        if self.ranked_query != self.query(cx) {
+        if self.ranked_query != self.query(cx)
+            || (self.indexed.is_some() && (self.ranking || self.rank_again))
+        {
             self.confirm_when_ranked = true;
             return false;
         }

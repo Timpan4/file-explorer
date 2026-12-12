@@ -27,11 +27,36 @@ pub struct Summary {
     pub updated: i64,
 }
 
+#[derive(Clone, Debug)]
+pub struct UnavailableIndex {
+    id: String,
+    stamp: crate::recovery::Stamp,
+}
+
+impl UnavailableIndex {
+    fn capture(path: &Path) -> Option<Self> {
+        let id = path.file_stem()?.to_str()?;
+        if id.len() != 64 || !id.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f')) {
+            return None;
+        }
+        let meta = path.symlink_metadata().ok()?;
+        meta.is_file().then(|| Self {
+            id: id.to_owned(),
+            stamp: crate::recovery::Stamp::from(&meta),
+        })
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct Results {
     pub hits: Vec<SearchHit>,
     pub roots: Vec<Summary>,
     pub failed: usize,
+    pub unavailable: Vec<UnavailableIndex>,
     pub limited: bool,
 }
 
@@ -123,6 +148,15 @@ impl Index {
         Ok(())
     }
 
+    pub fn forget_unavailable(&self, snapshot: &UnavailableIndex) -> Result<(), FsError> {
+        let dir = self.exclusive()?;
+        let path = crate::transfer::publish::fd_path(&dir).join(format!("{}.sqlite", snapshot.id));
+        crate::recovery::guarded::take(&path, snapshot.stamp, |slot| {
+            fs::remove_file(slot)?;
+            Ok(())
+        })
+    }
+
     /// Prefix search for one or two characters, then substring search over
     /// normalized paths. The original Unix bytes remain the identity.
     pub fn query(
@@ -137,6 +171,11 @@ impl Index {
         let mut ranked = TopHits::new(&needle, limit);
         for path in self.databases(&cancel)? {
             check(&cancel)?;
+            let snapshot = if needle.is_empty() {
+                UnavailableIndex::capture(&path)
+            } else {
+                None
+            };
             let result = (|| {
                 let mut db = reader(&path)?;
                 check(&cancel)?;
@@ -155,11 +194,13 @@ impl Index {
             check(&cancel)?;
             let Ok((info, rows)) = result else {
                 results.failed += 1;
+                results.unavailable.extend(snapshot);
                 continue;
             };
             results.roots.push(info);
             ranked.merge(rows);
         }
+        results.unavailable.sort_by(|a, b| a.id.cmp(&b.id));
         results.roots.sort_by(|a, b| a.root.cmp(&b.root));
         check(&cancel)?;
         (results.hits, results.limited) = ranked.finish();

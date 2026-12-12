@@ -175,6 +175,7 @@ fn indexed_edits_share_one_worker_and_rebuild_failure_keeps_query_status(cx: &mu
     let root = temp.path().join("root");
     std::fs::create_dir(&root).unwrap();
     std::fs::write(root.join("alpha"), b"").unwrap();
+    std::fs::write(root.join(".also"), b"").unwrap();
     let manager = cx.update(|cx| {
         crate::init(cx);
         install_index(&cache, cx);
@@ -204,8 +205,23 @@ fn indexed_edits_share_one_worker_and_rebuild_failure_keeps_query_status(cx: &mu
         assert!(s.cancel.load(std::sync::atomic::Ordering::Relaxed));
     });
     cx.run_until_parked();
+    search.update(cx, |s, cx| s.toggle_hidden(cx));
+    cx.run_until_parked();
+    search.update(cx, |s, cx| {
+        // Use the same query when changing a filter, with old hits visible.
+        assert!(!s.hit_paths().is_empty());
+        s.toggle_hidden(cx);
+        assert!(s.ranking);
+        assert!(!s.confirm(cx));
+        assert!(s.confirm_when_ranked);
+    });
+    cx.run_until_parked();
+    search.read_with(cx, |s, _| {
+        assert!(!s.confirm_when_ranked);
+        assert_eq!(s.hit_paths(), [root.join("alpha")]);
+    });
     manager.update(cx, |manager, cx| {
-        assert!(manager.update_root(root.join("missing"), false, cx))
+        assert!(manager.start(super::IndexAction::Refresh(root.join("missing")), cx))
     });
     cx.run_until_parked();
     manager.read_with(cx, |m, _| {
