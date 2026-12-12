@@ -12,7 +12,11 @@ use std::io;
 struct StoredWindows {
     #[serde(flatten)]
     first: serde_json::Value,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "super::optional_rows",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     windows: Vec<serde_json::Value>,
 }
 
@@ -130,6 +134,23 @@ mod tests {
             let recovered = load_windows(&loc);
             assert!(recovered.warning.is_some());
             assert_eq!(recovered.value, [window("/extra")]);
+        }
+    }
+
+    #[test]
+    fn malformed_extra_windows_still_load_the_primary_with_a_warning() {
+        let root = tempfile::tempdir().unwrap();
+        let loc = test_locations(root.path());
+        save_windows(&loc, &[window("/primary")]).unwrap();
+        let path = loc.state_dir.join("session.json");
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for invalid in [serde_json::json!(null), serde_json::json!({"not":"a list"})] {
+            data["windows"] = invalid;
+            fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+            let recovered = load_windows(&loc);
+            assert_eq!(recovered.value, [window("/primary")]);
+            assert!(recovered.warning.unwrap().contains("1 invalid"));
         }
     }
 

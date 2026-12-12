@@ -131,13 +131,15 @@ pub(super) fn save_if_enabled<D: DeserializeOwned + Serialize, T>(
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
         file.write_all(&json)?;
         file.sync_all()?;
-        let corrupt = read_state(path, decode).is_err();
-        permit.publish(|| {
-            if corrupt {
-                preserve_corrupt(path)?;
+        if read_state(path, decode).is_err() {
+            if !permit.publish(|| preserve_corrupt(path))? {
+                return Ok(false);
             }
-            fs::rename(&temporary, path)
-        })
+            // The backup must survive even a failed or revoked replacement.
+            // Never make a foreground settings change wait for fsync.
+            parent.sync_all()?;
+        }
+        permit.publish(|| fs::rename(&temporary, path))
     })();
     if !matches!(publish, Ok(true)) {
         let _ = fs::remove_file(temporary);

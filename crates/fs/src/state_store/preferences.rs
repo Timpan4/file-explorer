@@ -39,8 +39,8 @@ struct Stored {
     shortcuts: BTreeMap<String, String>,
     #[serde(default)]
     layouts: BTreeMap<String, serde_json::Value>,
-    #[serde(default)]
-    folders: Vec<StoredFolder>,
+    #[serde(default, deserialize_with = "super::optional_rows")]
+    folders: Vec<serde_json::Value>,
 }
 
 fn decode(data: Stored) -> io::Result<(Preferences, usize)> {
@@ -68,7 +68,9 @@ fn decode(data: Stored) -> io::Result<(Preferences, usize)> {
     }
     let count = data.folders.len();
     for row in data.folders.into_iter().skip(count.saturating_sub(256)) {
-        if let Some(path) = row.path.decode() {
+        if let Ok(row) = serde_json::from_value::<StoredFolder>(row)
+            && let Some(path) = row.path.decode()
+        {
             settings.folders.push(FolderView {
                 path,
                 mode: row.mode,
@@ -102,12 +104,12 @@ pub fn save_preferences(locations: &Locations, preferences: &Preferences) -> Res
         .folders
         .iter()
         .map(|view| {
-            Ok(StoredFolder {
+            Ok(serde_json::to_value(StoredFolder {
                 path: StoredPath::encode(&view.path)?,
                 mode: view.mode,
                 sort: view.sort,
                 hidden: view.hidden,
-            })
+            })?)
         })
         .collect::<io::Result<_>>()?;
     let stored = Stored {
@@ -181,6 +183,16 @@ mod tests {
         let file = loc.config_dir.join("settings.json");
         let mut data: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let valid = data["folders"][0].clone();
+        for field in ["mode", "hidden"] {
+            let mut bad = valid.clone();
+            bad[field] = serde_json::json!("old setting");
+            data["folders"].as_array_mut().unwrap().push(bad);
+        }
+        std::fs::write(&file, serde_json::to_vec(&data).unwrap()).unwrap();
+        let recovered = load_preferences(&loc);
+        assert!(recovered.warning.unwrap().contains("2 invalid"));
+        assert_eq!(recovered.value, prefs);
         data["layouts"]["broken"] = serde_json::Value::Null;
         std::fs::write(&file, serde_json::to_vec(&data).unwrap()).unwrap();
         let recovered = load_preferences(&loc);
