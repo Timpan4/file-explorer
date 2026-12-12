@@ -87,6 +87,8 @@ A new folder may show a first group of rows while loading. The order can change 
 
 ## Search and local storage
 
+Building an index or creating a ZIP requires Linux 5.6 or newer and permission to use `openat2`. If unavailable, Explorer stops before publishing the new archive or index. Existing indexes remain searchable.
+
 Ctrl+Shift+F walks the current tree on demand. Ctrl+Alt+I manages persistent indexes. Select the current folder, home directory or filesystem root, or navigate to another mounted drive and add it separately. The walker stays on one mount, skips linked trees, and records names and paths, including hidden names. It never indexes file contents.
 
 Ctrl+Alt+F searches completed indexes across roots. Switching between live and indexed search keeps the query. The first two characters search name prefixes. Three or more characters also match inside names and paths. Results are limited to 500. Alt+H includes hidden entries and Alt+I includes ignored development folders. Alt+R builds or refreshes the current folder's index, or stops an update in progress. Updates run in the background. The old snapshot remains usable until the new one is published. Results can be stale between refreshes. Forget a root from the index manager to remove its snapshot.

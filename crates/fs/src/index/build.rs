@@ -13,6 +13,26 @@ const CREATE: &str = "
     CREATE VIRTUAL TABLE paths USING fts5(path, content='', tokenize='trigram case_sensitive 1');
 ";
 
+fn open_root(root: &Path, selected: &File) -> io::Result<File> {
+    use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+    use std::os::unix::fs::MetadataExt;
+    let dir = File::from(
+        openat2(
+            CWD,
+            root,
+            OFlags::DIRECTORY | OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
+        )
+        .map_err(crate::openat2_error)?,
+    );
+    let id = |meta: fs::Metadata| (meta.dev(), meta.ino());
+    if id(dir.metadata()?) != id(selected.metadata()?) {
+        return Err(io::Error::other("the selected index folder changed"));
+    }
+    Ok(dir)
+}
+
 impl Index {
     pub fn rebuild(
         &self,
@@ -21,10 +41,17 @@ impl Index {
         mut progress: impl FnMut(usize),
     ) -> Result<Summary, FsError> {
         check(&cancel)?;
+        use rustix::fs::{Mode, OFlags, open};
+        let selected = File::from(
+            open(
+                root,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(io::Error::from)?,
+        );
         let root = root.canonicalize()?;
-        if !root.is_dir() {
-            return Err(io::Error::other("select a directory to index").into());
-        }
+        let anchor = open_root(&root, &selected)?;
         let _lock = self.exclusive()?;
         let temp = tempfile::NamedTempFile::new_in(&self.directory)?;
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
@@ -34,7 +61,8 @@ impl Index {
             .map_err(sql)?;
         db.execute_batch(CREATE).map_err(sql)?;
         let transaction = db.transaction().map_err(sql)?;
-        let (count, skipped) = self.populate(&transaction, &root, &cancel, &mut progress)?;
+        let (count, skipped) =
+            self.populate(&transaction, &root, &anchor, &cancel, &mut progress)?;
         check(&cancel)?;
         transaction
             .execute_batch("CREATE INDEX names ON entries(name);")
@@ -58,6 +86,7 @@ impl Index {
         db.close().map_err(|(_, err)| sql(err))?;
         temp.as_file().sync_all()?;
         check(&cancel)?;
+        open_root(&root, &anchor)?;
         temp.persist(self.path(&root))
             .map_err(|error| error.error)?;
         Ok(Summary {
@@ -72,10 +101,10 @@ impl Index {
         &self,
         db: &Connection,
         root: &Path,
+        anchor: &File,
         cancel: &CancelFlag,
         progress: &mut impl FnMut(usize),
     ) -> Result<(usize, usize), FsError> {
-        let anchor = File::open(root)?;
         let mut insert = db
             .prepare("INSERT INTO entries VALUES(?1,?2,?3,?4,?5,?6)")
             .map_err(sql)?;
@@ -88,7 +117,7 @@ impl Index {
         let cache = self.directory.parent().and_then(|d| d.canonicalize().ok());
         while let Some((relative, hidden, ignored)) = pending.pop() {
             check(cancel)?;
-            let (handle, entries) = match read_folder(&anchor, &relative) {
+            let (handle, entries) = match read_folder(anchor, &relative) {
                 Ok(result) => result,
                 Err(error) if relative.as_os_str().is_empty() => return Err(error.into()),
                 Err(_) => {
@@ -156,18 +185,42 @@ fn read_folder(root: &File, relative: &Path) -> io::Result<(File, fs::ReadDir)> 
     } else {
         relative
     };
-    let handle = File::from(openat2(
-        root,
-        relative,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
-    )?);
+    let handle = File::from(
+        openat2(
+            root,
+            relative,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+        )
+        .map_err(crate::openat2_error)?,
+    );
     let entries = fs::read_dir(format!("/proc/self/fd/{}", handle.as_raw_fd()))?;
     Ok((handle, entries))
 }
 
-#[cfg(not(target_os = "linux"))]
-fn read_folder(_root: &File, _relative: &Path) -> io::Result<(File, fs::ReadDir)> {
-    Err(io::Error::unsupported("filesystem indexing requires Linux"))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn opening_the_canonical_root_rejects_replacements_and_ancestor_links() {
+        let home = tempfile::tempdir().unwrap();
+        let top = home.path().join("top");
+        let root = top.join("root");
+        let moved = home.path().join("old");
+        fs::create_dir_all(&root).unwrap();
+        let selected = File::open(&root).unwrap();
+        assert!(open_root(&root, &selected).is_ok());
+        fs::rename(&top, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &top).unwrap();
+        assert!(open_root(&root, &selected).is_err());
+        fs::remove_file(&top).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        assert!(open_root(&root, &selected).is_err());
+        assert!(
+            crate::openat2_error(rustix::io::Errno::NOSYS)
+                .to_string()
+                .contains("openat2")
+        );
+    }
 }

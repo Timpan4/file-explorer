@@ -90,8 +90,10 @@ impl Index {
     fn exclusive(&self) -> Result<File, FsError> {
         cache::prepare(&self.directory)?;
         let dir = File::open(&self.directory)?;
-        dir.try_lock()
-            .map_err(|_| io::Error::other("an index update is already running"))?;
+        dir.try_lock().map_err(|error| match error {
+            fs::TryLockError::WouldBlock => io::Error::other("an index update is already running"),
+            fs::TryLockError::Error(error) => error,
+        })?;
         Ok(dir)
     }
 
