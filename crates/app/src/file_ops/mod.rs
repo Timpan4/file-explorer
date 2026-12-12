@@ -278,6 +278,7 @@ impl FileOpsQueue {
                         .sources
                         .iter()
                         .map(|source| ItemReport {
+                            changed_directories: Vec::new(),
                             source: source.clone(),
                             outcome: ItemOutcome::Failed {
                                 message: format!(
@@ -323,11 +324,13 @@ impl FileOpsQueue {
         let mut trashed = HashSet::new();
         let result = TransferSummary::from_reports(&reports);
         self.summary.completed += result.completed;
+        self.summary.partial_merges += result.partial_merges;
         self.summary.skipped += result.skipped;
         self.summary.cancelled += result.cancelled;
         self.summary.copied_source_retained += result.copied_source_retained;
         self.summary.failed += result.failed;
         for report in reports {
+            affected.extend(report.changed_directories);
             match report.outcome {
                 ItemOutcome::Completed { dest: Some(dest) } => {
                     affected.extend(dest.parent().map(Path::to_path_buf))
@@ -347,7 +350,9 @@ impl FileOpsQueue {
                         dest.display()
                     ));
                 }
-                ItemOutcome::Failed { message } => self.issues.push(message),
+                ItemOutcome::PartialMerge { message } | ItemOutcome::Failed { message } => {
+                    self.issues.push(message)
+                }
                 _ => {}
             }
         }
@@ -555,6 +560,7 @@ impl FileOpsQueue {
         let summary = self.summary;
         let text = [
             (summary.completed, "completed"),
+            (summary.partial_merges, "partially merged"),
             (summary.skipped, "skipped"),
             (summary.cancelled, "cancelled"),
             (summary.copied_source_retained, "copied, source retained"),

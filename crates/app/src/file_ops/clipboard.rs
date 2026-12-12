@@ -130,10 +130,12 @@ mod tests {
         assert_eq!(sources, *paths);
         let reports = [
             ItemReport {
+                changed_directories: Vec::new(),
                 source: paths[1].clone(),
                 outcome: ItemOutcome::Completed { dest: None },
             },
             ItemReport {
+                changed_directories: Vec::new(),
                 source: paths[2].clone(),
                 outcome: ItemOutcome::Skipped,
             },

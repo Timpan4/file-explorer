@@ -80,6 +80,7 @@ pub(super) struct Job<'a> {
     pub copied: &'a mut dyn FnMut(u64),
     pub conflict: &'a mut dyn FnMut(&Path, &Path, Option<ConflictChoice>) -> ConflictChoice,
     pub undo: &'a mut Undo,
+    pub changed: &'a mut std::collections::BTreeSet<std::path::PathBuf>,
 }
 
 impl Job<'_> {
@@ -135,7 +136,9 @@ impl Job<'_> {
                 let _selected = pin(source, source_stamp)?;
                 #[cfg(target_os = "linux")]
                 let _existing = pin(&dest, stamp)?;
-                let choice = (self.conflict)(source, &dest, extra);
+                let prompt = folder.canonicalize()?.join(name);
+                dest_dir.verify()?;
+                let choice = (self.conflict)(source, &prompt, extra);
                 check_cancel(self.cancel)?;
                 if choice == ConflictChoice::Skip {
                     return Ok(ItemOutcome::Skipped);
@@ -308,10 +311,17 @@ impl Job<'_> {
             check_cancel(self.cancel)?;
             check_dirs()?;
             let path = child?.path();
-            if !matches!(
-                self.run(&path, Some(dest), depth + 1)?,
-                ItemOutcome::Completed { .. }
+            let outcome = self.run(&path, Some(dest), depth + 1)?;
+            if matches!(
+                outcome,
+                ItemOutcome::Completed { .. } | ItemOutcome::CopiedSourceRetained { .. }
             ) {
+                self.changed.insert(dest.to_owned());
+                if self.kind == TransferKind::Move {
+                    self.changed.insert(source.to_owned());
+                }
+            }
+            if !matches!(outcome, ItemOutcome::Completed { .. }) {
                 partial = true;
             }
         }

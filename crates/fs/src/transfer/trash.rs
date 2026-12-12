@@ -198,11 +198,13 @@ mod tests {
             sources: vec![source.clone()],
             ..request
         };
+        let mut inserted = false;
         let reports = execute_transfer(
             &request,
             &CancelFlag::default(),
             |progress| {
-                if progress.bytes_copied > 0 {
+                if progress.bytes_copied > 0 && !inserted {
+                    inserted = true;
                     fs::write(dest.join("changed"), "competing publication").unwrap();
                 }
             },
@@ -211,6 +213,7 @@ mod tests {
                 ConflictChoice::KeepBoth
             },
         );
+        assert!(inserted);
         let published = dest.join("changed (2)");
         assert!(
             matches!(&reports[0].outcome, ItemOutcome::CopiedSourceRetained { source: old, dest, reason } if *old == source && *dest == published && reason.contains("Source changed"))
@@ -221,6 +224,30 @@ mod tests {
             fs::read(dest.join("changed")).unwrap(),
             b"competing publication"
         );
+
+        let source = root.join("preexisting");
+        fs::write(&source, "initial").unwrap();
+        fs::write(dest.join("preexisting"), "competing").unwrap();
+        let preflight = TransferRequest {
+            sources: vec![source.clone()],
+            ..request.clone()
+        };
+        let mut bytes = 0;
+        let reports = execute_transfer(
+            &preflight,
+            &CancelFlag::default(),
+            |p| bytes = p.bytes_copied,
+            |_, target| {
+                assert_eq!(target, dest.canonicalize().unwrap().join("preexisting"));
+                fs::write(&source, "changed before staging").unwrap();
+                ConflictChoice::KeepBoth
+            },
+        );
+        assert!(matches!(reports[0].outcome, ItemOutcome::Failed { .. }));
+        assert_eq!(bytes, 0);
+        assert_eq!(fs::read(&source).unwrap(), b"changed before staging");
+        assert_eq!(fs::read(dest.join("preexisting")).unwrap(), b"competing");
+        assert!(!dest.join("preexisting (2)").exists());
 
         let source = root.join("trash-blocked");
         fs::write(&source, "payload").unwrap();

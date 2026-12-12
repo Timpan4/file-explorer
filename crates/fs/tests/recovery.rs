@@ -174,3 +174,46 @@ fn undo_replace_keeps_the_current_file_if_the_old_copy_was_purged() {
     );
     assert_eq!(fs::read(temp.path().join("to/a")).unwrap(), b"next");
 }
+
+#[test]
+fn partial_merge_reports_nested_changes_and_prompts_at_canonical_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let from = dir.path().join("from/tree");
+    let to = dir.path().join("to/tree");
+    for folder in [&from, &to] {
+        fs::create_dir_all(folder.join("nested")).unwrap();
+        fs::write(folder.join("nested/clash"), b"conflict").unwrap();
+    }
+    fs::write(from.join("nested/new"), b"copied").unwrap();
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(to.parent().unwrap(), &alias).unwrap();
+    let request = TransferRequest {
+        id: 1,
+        kind: TransferKind::Copy,
+        sources: vec![from],
+        destination: Some(alias.clone()),
+    };
+    let (reports, _) = execute_recoverable(
+        &request,
+        &CancelFlag::default(),
+        |_| {},
+        |_, dest, extra| {
+            assert!(dest.starts_with(&to));
+            if extra == Some(ConflictChoice::Merge) {
+                ConflictChoice::Merge
+            } else {
+                ConflictChoice::Skip
+            }
+        },
+    );
+    assert!(matches!(
+        reports[0].outcome,
+        ItemOutcome::PartialMerge { .. }
+    ));
+    assert!(
+        reports[0]
+            .changed_directories
+            .contains(&alias.join("tree/nested"))
+    );
+    assert_eq!(fs::read(to.join("nested/new")).unwrap(), b"copied");
+}

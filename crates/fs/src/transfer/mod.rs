@@ -58,6 +58,10 @@ pub fn execute_recoverable<R: Into<ConflictResolution>>(
         bytes_copied: 0,
     };
     for source in &request.sources {
+        #[cfg(target_os = "linux")]
+        let mut changed_directories = std::collections::BTreeSet::new();
+        #[cfg(not(target_os = "linux"))]
+        let changed_directories = Vec::new();
         let result = if check_cancel(cancel).is_err() {
             Err(FsError::Cancelled)
         } else if let Err(error) = check_locations(source, request.destination.as_deref()) {
@@ -79,6 +83,7 @@ pub fn execute_recoverable<R: Into<ConflictResolution>>(
                 copied: &mut copied,
                 conflict: &mut conflict,
                 undo: &mut undo,
+                changed: &mut changed_directories,
             }
             .run(source, request.destination.as_deref(), 0);
             #[cfg(not(target_os = "linux"))]
@@ -110,7 +115,22 @@ pub fn execute_recoverable<R: Into<ConflictResolution>>(
                 }
             }
         };
+        let outcome =
+            if changed_directories.is_empty() || matches!(outcome, ItemOutcome::Completed { .. }) {
+                outcome
+            } else {
+                let reason = match outcome {
+                    ItemOutcome::Cancelled => "Cancelled".into(),
+                    ItemOutcome::Failed { message } => message,
+                    ItemOutcome::CopiedSourceRetained { reason, .. } => reason,
+                    _ => "Some entries were skipped".into(),
+                };
+                ItemOutcome::PartialMerge {
+                    message: format!("Partially merged {}. {reason}", source.display()),
+                }
+            };
         reports.push(ItemReport {
+            changed_directories: changed_directories.into_iter().collect(),
             source: source.clone(),
             outcome,
         });

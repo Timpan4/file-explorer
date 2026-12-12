@@ -82,6 +82,9 @@ impl ConflictPolicy {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ItemOutcome {
+    PartialMerge {
+        message: String,
+    },
     Completed {
         dest: Option<PathBuf>,
     },
@@ -99,6 +102,8 @@ pub enum ItemOutcome {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ItemReport {
+    /// Descendant folders changed by a merge, even if a later child failed.
+    pub changed_directories: Vec<PathBuf>,
     pub source: PathBuf,
     pub outcome: ItemOutcome,
 }
@@ -116,6 +121,7 @@ pub struct TransferProgress {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TransferSummary {
+    pub partial_merges: usize,
     pub completed: usize,
     pub skipped: usize,
     pub copied_source_retained: usize,
@@ -130,6 +136,7 @@ impl TransferSummary {
             match report.outcome {
                 ItemOutcome::Completed { .. } => summary.completed += 1,
                 ItemOutcome::Skipped => summary.skipped += 1,
+                ItemOutcome::PartialMerge { .. } => summary.partial_merges += 1,
                 ItemOutcome::CopiedSourceRetained { .. } => summary.copied_source_retained += 1,
                 ItemOutcome::Cancelled => summary.cancelled += 1,
                 ItemOutcome::Failed { .. } => summary.failed += 1,
@@ -217,6 +224,9 @@ mod tests {
                 dest: Some(dest.clone()),
             },
             ItemOutcome::Skipped,
+            ItemOutcome::PartialMerge {
+                message: "partial".into(),
+            },
             ItemOutcome::CopiedSourceRetained {
                 source: source.clone(),
                 dest,
@@ -228,6 +238,7 @@ mod tests {
             },
         ]
         .map(|outcome| ItemReport {
+            changed_directories: Vec::new(),
             source: source.clone(),
             outcome,
         });
@@ -235,6 +246,7 @@ mod tests {
             TransferSummary::from_reports(&reports),
             TransferSummary {
                 completed: 2,
+                partial_merges: 1,
                 skipped: 1,
                 copied_source_retained: 1,
                 cancelled: 1,
