@@ -307,4 +307,21 @@ fn grid_resize_and_tab_switch_preserve_a_viewport_scrolled_away_from_the_cursor(
     assert!(cx.debug_bounds(tile).is_some());
     assert!(cx.debug_bounds("grid-tile-entry-0000").is_none());
     cx.update(|_, cx| assert_eq!(pane.read(cx).selected_paths(), [selected]));
+
+    // A real single-row viewport and the row used for measurement can
+    // both render the range 0..1. Only prepaint has the final scroll.
+    cx.simulate_resize(size(px(750.), px(225.)));
+    cx.run_until_parked();
+    let body = cx.debug_bounds("file-list-body").unwrap();
+    let row = cx.debug_bounds(tile).unwrap();
+    assert!(body.size.height < row.size.height);
+    assert!(cx.update(|_, cx| pane.read(cx).first_visible()) > 0);
+    cx.simulate_event(ScrollEvent {
+        position: body.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(5000.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("grid-tile-entry-0000").is_some());
+    cx.update(|_, cx| assert_eq!(pane.read(cx).first_visible(), 0));
 }

@@ -95,18 +95,22 @@ impl GridLayout {
         let bottom = f32::from(rect.bottom()) - PADDING;
         let height = self.row_height();
         let stride = self.tile + GAP;
+        let first_col = ((left - self.tile) / stride).ceil() as usize;
+        let last_col = ((right / stride).floor() as usize).min(self.cols - 1);
+        if len == 0 || right < 0. || first_col > last_col {
+            return Vec::new();
+        }
         let first = (top / height).floor() as usize;
         let end = (bottom / height).floor() as usize;
         let mut hits = Vec::new();
-        for row in first..=end.min(len.div_ceil(self.cols)) {
+        for row in first..=end.min((len - 1) / self.cols) {
             let y = row as f32 * height;
             if top > y + height - GAP || bottom < y {
                 continue;
             }
-            for col in 0..self.cols {
-                let x = col as f32 * stride;
+            for col in first_col..=last_col {
                 let index = row * self.cols + col;
-                if index < len && left <= x + self.tile && right >= x {
+                if index < len {
                     hits.push(index);
                 }
             }
@@ -162,9 +166,8 @@ pub(crate) fn body(
         let row_count = state.rows().len().div_ceil(layout.cols);
         let pane = pane.clone();
         let thumbnails = thumbnails.clone();
-        let viewport = scroll.clone();
+        let viewport = Pane::viewport(&pane, scroll, layout.cols);
         uniform_list("file-grid-rows", row_count, move |range, window, cx| {
-            Pane::track_viewport(&pane, &viewport, &range, layout.cols, window, cx);
             let max_edge = layout.max_edge(window);
             let chrome = TileChrome {
                 layout,
@@ -230,6 +233,7 @@ pub(crate) fn body(
                 })
                 .collect()
         })
+        .with_decoration(viewport)
         .track_scroll(scroll)
         .size_full()
         .p(px(PADDING))
@@ -429,6 +433,25 @@ fn thumbnail_card(image: Arc<RenderImage>, edge: f32, chrome: &TileChrome) -> An
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marquee_skips_gutters_and_only_visits_intersecting_columns() {
+        use gpui_kit::{Bounds, point, size};
+        let layout = GridLayout {
+            cols: 5,
+            tile: 100.,
+            inset: 20.,
+        };
+        let sweep = |left, width| {
+            let at = point(px(left + PADDING + layout.inset), px(PADDING));
+            layout.intersect(Bounds::new(at, size(px(width), px(1000.))), 12)
+        };
+        assert_eq!(sweep(-12., 10.), Vec::<usize>::new());
+        assert!(sweep(100. + GAP / 2., 0.).is_empty());
+        assert!(sweep(5. * (100. + GAP), 40.).is_empty());
+        assert_eq!(sweep(100., GAP), [0, 1, 5, 6, 10, 11]);
+        assert_eq!(sweep(2. * (100. + GAP), 1.), [2, 7]);
+    }
 
     #[test]
     fn layout_counts_whole_tiles_inside_the_padding() {

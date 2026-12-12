@@ -469,7 +469,7 @@ impl Workspace {
                     }
                     PanelEvent::Closed => this.close_panel(panel, window, cx),
                     PanelEvent::CloseWindow => this.close_window(window, cx),
-                    PanelEvent::Scrolled => this.remember_session(cx),
+                    PanelEvent::Scrolled(pane) => this.record_scroll(panel, *pane, cx),
                     PanelEvent::Visited(origin, dir) => {
                         this.recent.visit(dir);
                         if this

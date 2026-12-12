@@ -108,8 +108,12 @@ struct AppWriters(Entity<Persistence>);
 
 impl Global for AppWriters {}
 
+/// Shared only by the UI and its debounce timer. The worker always gets
+/// an immutable owned copy, including the final scroll before window close.
+pub(crate) type WindowSnapshot = std::rc::Rc<std::cell::RefCell<SessionSnapshot>>;
+
 struct PendingSession {
-    windows: Vec<Arc<SessionSnapshot>>,
+    windows: Vec<WindowSnapshot>,
     due: Instant,
 }
 
@@ -177,7 +181,7 @@ impl Persistence {
 
     pub(crate) fn schedule_session(
         &mut self,
-        snapshot: Vec<Arc<SessionSnapshot>>,
+        snapshot: Vec<WindowSnapshot>,
         cx: &mut Context<Self>,
     ) {
         self.pending_session = Some(PendingSession {
@@ -215,7 +219,7 @@ impl Persistence {
             let snapshot = pending
                 .windows
                 .into_iter()
-                .map(Arc::unwrap_or_clone)
+                .map(|window| window.borrow().clone())
                 .collect();
             let locations = self.locations.clone();
             if let Some(task) = self.session.enqueue(

@@ -168,10 +168,9 @@ pub(crate) fn body(
         } else {
             let row_count = state.rows().len();
             let scroll = state.scroll.clone();
-            let viewport = scroll.clone();
+            let viewport = Pane::viewport(pane, &scroll, 1);
             let pane = pane.clone();
-            uniform_list("file-rows", row_count, move |range, window, cx| {
-                Pane::track_viewport(&pane, &viewport, &range, 1, window, cx);
+            uniform_list("file-rows", row_count, move |range, _, cx| {
                 let rows = pane.read(cx).rows();
                 let glass = Glass::of(cx);
                 range
@@ -189,6 +188,7 @@ pub(crate) fn body(
                     })
                     .collect()
             })
+            .with_decoration(viewport)
             .track_scroll(&scroll)
             .size_full()
             .px(px(LIST_PADDING))

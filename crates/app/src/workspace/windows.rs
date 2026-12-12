@@ -1,5 +1,6 @@
 use super::*;
 use crate::panel::TabDrag;
+use crate::persistence::WindowSnapshot;
 use file_explorer_fs::{launch::Targets, state_store::Locations};
 use gpui_kit::base::Root;
 use gpui_kit::{
@@ -12,7 +13,7 @@ use gpui_kit::{
 struct Member {
     handle: AnyWindowHandle,
     view: WeakEntity<Workspace>,
-    snapshot: Option<Arc<SessionSnapshot>>,
+    snapshot: Option<WindowSnapshot>,
 }
 struct Windows {
     exiting: bool,
@@ -137,13 +138,65 @@ impl Workspace {
         else {
             return;
         };
-        if member.snapshot.as_deref() == Some(&snapshot) {
+        if member
+            .snapshot
+            .as_ref()
+            .is_some_and(|last| *last.borrow() == snapshot)
+        {
             return;
         }
-        member.snapshot = Some(Arc::new(snapshot));
+        member.snapshot = Some(WindowSnapshot::new(std::cell::RefCell::new(snapshot)));
         if changed || additional {
             Self::publish_windows(cx);
         }
+    }
+
+    pub(super) fn record_scroll(
+        &self,
+        panel: &Entity<Panel>,
+        pane_id: gpui_kit::EntityId,
+        cx: &mut Context<Self>,
+    ) {
+        if self.persistence.is_none() {
+            return;
+        }
+        let Some(index) = self.panels.iter().position(|slot| &slot.panel == panel) else {
+            return;
+        };
+        let Some((tab, pane)) = panel
+            .read(cx)
+            .panes()
+            .enumerate()
+            .find(|(_, p)| p.entity_id() == pane_id)
+        else {
+            return;
+        };
+        let pane = pane.read(cx);
+        let windows = cx.global::<Windows>();
+        let snapshot = windows
+            .members
+            .iter()
+            .find(|member| member.view.entity_id() == cx.entity_id())
+            .and_then(|member| member.snapshot.as_ref());
+        // Update one scalar on the UI thread. The writer copies the layout
+        // once after the quiet period, or on quit if the window closed first.
+        if let Some(snapshot) = snapshot
+            && let Some(saved) = snapshot
+                .borrow_mut()
+                .panels
+                .get_mut(index)
+                .and_then(|p| p.tabs.get_mut(tab))
+            && saved.dir == pane.dir()
+        {
+            if saved.first_visible == pane.first_visible() {
+                return;
+            }
+            saved.first_visible = pane.first_visible();
+        } else {
+            self.record_window(true, cx);
+            return;
+        }
+        Self::publish_windows(cx);
     }
 
     // Snapshot each member at its own change boundary. Reading other windows

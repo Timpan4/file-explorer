@@ -44,7 +44,7 @@ pub(crate) enum PanelEvent {
     CloseWindow,
     /// One of the panel's tabs arrived at a folder.
     Visited(gpui_kit::EntityId, PathBuf),
-    Scrolled,
+    Scrolled(gpui_kit::EntityId),
     FileOperation(FileCommand),
     DropTransfer(TransferRequest),
     /// Show a folder in the other panel, splitting the window first. The other panel
@@ -367,7 +367,7 @@ impl Panel {
                 }
             }
             // Prepaint already showed the new viewport. Saving it needs no redraw.
-            PaneEvent::Scrolled => return cx.emit(PanelEvent::Scrolled),
+            PaneEvent::Scrolled => return cx.emit(PanelEvent::Scrolled(pane.entity_id())),
             PaneEvent::ViewChanged => {
                 if pane == self.active_pane() {
                     self.save_view(cx);
