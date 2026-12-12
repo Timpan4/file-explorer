@@ -67,6 +67,7 @@ impl Workspace {
                 } else {
                     let _ = first.update(cx, |_, window, _| window.activate_window());
                 }
+                Self::publish_windows(cx);
             });
             Ok(first)
         })
@@ -93,6 +94,18 @@ impl Workspace {
                 persistence,
                 members: Vec::new(),
             });
+            App::on_window_closed(cx, |cx, id| {
+                let Some(windows) = cx.try_global::<Windows>() else {
+                    return;
+                };
+                if windows.members.iter().any(|m| m.handle.window_id() == id) {
+                    cx.global_mut::<Windows>()
+                        .members
+                        .retain(|m| m.handle.window_id() != id);
+                    Self::publish_windows(cx);
+                }
+            })
+            .detach();
             App::on_app_quit(cx, |cx| {
                 cx.global_mut::<Windows>().exiting = true;
                 async {}
@@ -106,8 +119,11 @@ impl Workspace {
                 return;
             }
             let windows = cx.global_mut::<Windows>();
+            let count = windows.members.len();
             windows.members.retain(|m| m.view.entity_id() != id);
-            Self::publish_windows(cx);
+            if windows.members.len() != count {
+                Self::publish_windows(cx);
+            }
         })
         .detach();
         let windows = cx.global_mut::<Windows>();
@@ -351,13 +367,34 @@ impl Workspace {
         false
     }
 
+    fn transferable_tab(&self, window: &Window, cx: &mut Context<Self>) -> Option<TabDrag> {
+        let drag = TabDrag::active(self.active_panel(), window, cx);
+        if drag.source(cx).is_some() {
+            return Some(drag);
+        }
+        self.active_panel().update(cx, |panel, cx| {
+            panel.show_action_error(
+                "Finish or cancel the rename before moving this tab".into(),
+                cx,
+            );
+        });
+        None
+    }
+
     pub(super) fn new_window(&mut self, detach: bool, window: &mut Window, cx: &mut Context<Self>) {
         let pane = self.active_pane(cx);
         let mut startup = StartupState::at(file_explorer_fs::home_dir());
         startup.cli_dir = Some(pane.read(cx).dir().to_owned());
         startup.bookmarks = self.bookmarks.clone();
         startup.unavailable = self.unavailable_bookmarks.clone();
-        let drag = detach.then(|| TabDrag::active(self.active_panel(), window, cx));
+        let drag = if detach {
+            let Some(drag) = self.transferable_tab(window, cx) else {
+                return;
+            };
+            Some(drag)
+        } else {
+            None
+        };
         let opened = open_window(startup, Targets::default(), drag, cx);
         cx.spawn(async move |this, cx| {
             if let Err(error) = opened.await {
@@ -373,7 +410,9 @@ impl Workspace {
     }
 
     pub(super) fn send_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ticket = TabDrag::active(self.active_panel(), window, cx);
+        let Some(ticket) = self.transferable_tab(window, cx) else {
+            return;
+        };
         let split = self.panels.len() == 1;
         if split {
             let dir = self.active_pane(cx).read(cx).dir().to_owned();
@@ -466,7 +505,9 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         cx.update(|cx| {
-            assert_eq!(cx.global::<Windows>().members.len(), 2);
+            let members = &cx.global::<Windows>().members;
+            assert_eq!(members.len(), 1);
+            assert_eq!(members[0].view.entity_id(), live.entity_id());
             let request = Targets {
                 folders: vec![(matching.clone(), vec![])],
                 ..Default::default()
@@ -475,6 +516,44 @@ mod tests {
             assert_eq!(live.read(cx).active_pane(cx).read(cx).dir(), matching);
             assert_eq!(closed.read(cx).active_panel().read(cx).tab_count(), 1);
         });
+    }
+
+    #[gpui_kit::test]
+    fn a_rename_blocks_detach_and_split_before_the_destination_is_created(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("entry"), "sample").unwrap();
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.set_global(crate::pane::LiveRefresh(false));
+        });
+        let mut ws = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Workspace::new(dir.path().to_owned(), window, cx));
+            ws = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let ws = ws.unwrap();
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down f2");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                assert!(ws.active_pane(cx).read(cx).renaming().is_some());
+                ws.new_window(true, window, cx);
+                ws.send_tab(window, cx);
+                assert_eq!(ws.panel_count(), 1);
+                assert!(
+                    ws.active_panel()
+                        .read(cx)
+                        .action_error()
+                        .unwrap()
+                        .contains("rename")
+                );
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| assert_eq!(cx.global::<Windows>().members.len(), 1));
     }
 
     #[gpui_kit::test]

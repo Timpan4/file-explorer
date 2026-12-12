@@ -22,7 +22,7 @@ impl TabDrag {
         }
     }
 
-    fn source(&self, cx: &App) -> Option<Entity<Pane>> {
+    pub(crate) fn source(&self, cx: &App) -> Option<Entity<Pane>> {
         let source = self.panel.upgrade()?;
         let source = source.read(cx);
         let pane = source.tabs.get(source.tab_index(self.pane)?)?.pane.clone();
