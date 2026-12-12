@@ -21,13 +21,33 @@ pub(crate) fn mount_id(path: &Path, flags: AtFlags) -> io::Result<u64> {
     Ok(info.stx_mnt_id)
 }
 
-fn trash_root(original: &Path, mount: u64) -> io::Result<PathBuf> {
-    let data = std::env::var_os("XDG_DATA_HOME")
+fn data_home() -> io::Result<PathBuf> {
+    std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .ok_or_else(|| io::Error::other("cannot locate the home Trash"))?;
-    let home = data.join("Trash");
+        .ok_or_else(|| io::Error::other("cannot locate the home Trash"))
+}
+
+pub(super) fn resolve_data_home() -> io::Result<(PathBuf, PathBuf)> {
+    let data = data_home()?;
+    // Only the configured prefix may be a symlink. Missing directories
+    // and the entire Trash subtree still go through guarded::directory.
+    for parent in data.ancestors() {
+        match parent.canonicalize() {
+            Ok(base) => {
+                let resolved = base.join(data.strip_prefix(parent).map_err(io::Error::other)?);
+                return Ok((data, resolved));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other("cannot resolve the home data directory"))
+}
+
+fn trash_root(original: &Path, mount: u64) -> io::Result<PathBuf> {
+    let home = resolve_data_home()?.1.join("Trash");
     for parent in home.ancestors() {
         match mount_id(parent, AtFlags::empty()) {
             Ok(id) if id == mount => return Ok(home),

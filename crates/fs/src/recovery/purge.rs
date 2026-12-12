@@ -3,6 +3,28 @@ use rustix::fs::{Access, AtFlags, accessat};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 
+pub fn purge_entries(
+    entries: &[TrashEntry],
+    cancel: &CancelFlag,
+    mut removed: impl FnMut(),
+) -> Result<(), FsError> {
+    let mut links = LinkUpdates::default();
+    for entry in entries {
+        check(cancel)?;
+        entry
+            .with_links(&links)
+            .purge_batch(cancel, &mut removed, &mut links)
+            .map_err(|error| match error {
+                FsError::Cancelled => error,
+                _ => FsError::Trash(format!(
+                    "Cannot remove {} from Trash. {error}",
+                    entry.original().display()
+                )),
+            })?;
+    }
+    Ok(())
+}
+
 pub fn trash_entries() -> Result<Vec<TrashEntry>, FsError> {
     let mut entries = records()?;
     let mut remaining = MAX_STAMPS;
@@ -89,7 +111,16 @@ impl TrashEntry {
     pub fn purge_with_progress(
         &self,
         cancel: &CancelFlag,
+        removed: impl FnMut(),
+    ) -> Result<(), FsError> {
+        self.purge_batch(cancel, removed, &mut LinkUpdates::default())
+    }
+
+    fn purge_batch(
+        &self,
+        cancel: &CancelFlag,
         mut removed: impl FnMut(),
+        links: &mut LinkUpdates,
     ) -> Result<(), FsError> {
         check(cancel)?;
         if let Some(reason) = self.purge_blocker() {
@@ -106,6 +137,7 @@ impl TrashEntry {
             check(cancel)?;
             result?;
         }
+        let pin = self.pin_link()?;
         let mut count = 0;
         let result = guarded::take(&source, self.stamp, |slot| {
             self.info_stamp.check(&self.info)?;
@@ -129,6 +161,7 @@ impl TrashEntry {
                         })?
                     {
                         aliases.insert(stamp.id, updated);
+                        links.record(*stamp, updated);
                     }
                 }
                 check(cancel)?;
@@ -148,6 +181,7 @@ impl TrashEntry {
             return Err(error);
         }
         removed();
+        links.finish(pin, self.stamp, true)?;
         self.remove_info()
     }
 }

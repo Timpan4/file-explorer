@@ -13,13 +13,9 @@ impl Undo {
         &mut self,
         destination: &Path,
         previous: Stamp,
-        published: &fs::File,
+        current: Stamp,
         back: Option<PathBuf>,
     ) {
-        let Ok(current) = published.metadata().map(|m| Stamp::from(&m)) else {
-            self.invalidate();
-            return;
-        };
         if current.check(destination).is_err() {
             self.invalidate();
             return;

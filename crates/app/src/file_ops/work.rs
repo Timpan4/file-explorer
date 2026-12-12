@@ -92,23 +92,7 @@ impl Work {
                 })
             }
             Self::Empty(entries) => {
-                for entry in entries {
-                    if cancel.load(Ordering::Relaxed) {
-                        return Err(FsError::Cancelled);
-                    }
-                    entry
-                        .purge_with_progress(cancel, || *trash_changed = true)
-                        .map_err(|error| {
-                            if matches!(error, FsError::Cancelled) {
-                                return error;
-                            }
-                            FsError::Trash(format!(
-                                "Cannot remove {} from Trash. {error}",
-                                entry.original().display()
-                            ))
-                        })?;
-                }
-                Ok(())
+                file_explorer_fs::recovery::purge_entries(entries, cancel, || *trash_changed = true)
             }
         }
     }

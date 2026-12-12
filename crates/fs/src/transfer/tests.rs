@@ -408,3 +408,29 @@ fn conflict_lookup_errors_name_the_destination_that_failed() {
     );
     assert_eq!(fs::read(&file).unwrap(), b"existing");
 }
+
+#[test]
+fn same_mount_move_preserves_a_file_edited_during_the_final_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("entry");
+    let target = dir.path().join("destination");
+    fs::create_dir(&target).unwrap();
+    fs::write(&source, "selected").unwrap();
+    fs::write(target.join("entry"), "prior").unwrap();
+    let original = crate::recovery::Stamp::read(&source).unwrap();
+    let result = transfer_item(
+        TransferKind::Move,
+        (&source, original),
+        Some(&target),
+        None,
+        &CancelFlag::default(),
+        &mut |_| {},
+        &mut |_| {
+            fs::write(&source, "edited").unwrap();
+            ConflictChoice::KeepBoth
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(fs::read(&source).unwrap(), b"edited");
+    assert_only_entries(&target, &["entry"]);
+}

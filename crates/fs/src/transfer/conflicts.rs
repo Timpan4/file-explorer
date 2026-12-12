@@ -320,18 +320,28 @@ impl Job<'_> {
         if let Err(error) = publish() {
             return Err(self.rollback_replacement(&original, guard.path, folder_id, old, error));
         }
+        // The holding rename changes ctime. Capture the new stamp before
+        // syncing, and never adopt a later edit as the replacement to undo.
+        let current = Stamp::from(&published.metadata()?);
+        if !current.same_after_move(expected) || current.check(&target).is_err() {
+            self.undo.invalidate();
+            return Err(FsError::PublishedElsewhere(original));
+        }
         if self.kind == TransferKind::Move && !direct {
             let retire = || -> Result<std::path::PathBuf, FsError> {
                 fs::File::open(&folder)?.sync_all()?;
                 guard.verify()?;
                 from.verify()?;
                 source_stamp.check(&selected)?;
+                current
+                    .check(&target)
+                    .map_err(|_| FsError::PublishedElsewhere(original.clone()))?;
                 trash::retire_checked(&selected, source, source_stamp, self.cancel)
             };
             match retire() {
                 Ok(path) => self.undo.trashed(path, source_stamp),
                 Err(error) => {
-                    self.undo.replaced(&original, old, &published, None);
+                    self.undo.replaced(&original, old, current, None);
                     return Ok(ItemOutcome::CopiedSourceRetained {
                         source: source.into(),
                         dest: dest.into(),
@@ -340,12 +350,8 @@ impl Job<'_> {
                 }
             }
         }
-        self.undo.replaced(
-            &original,
-            old,
-            &published,
-            direct.then(|| source.to_owned()),
-        );
+        self.undo
+            .replaced(&original, old, current, direct.then(|| source.to_owned()));
         Ok(ItemOutcome::Completed {
             dest: Some(original),
         })

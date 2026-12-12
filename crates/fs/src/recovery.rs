@@ -7,7 +7,7 @@ mod replacement;
 use crate::transfer::publish::{fd_path, rename_noreplace};
 use crate::{CancelFlag, FsError};
 pub(crate) use bin::{Bin, mount_id};
-pub use purge::trash_entries;
+pub use purge::{purge_entries, trash_entries};
 use replacement::Replacement;
 use std::collections::BTreeMap;
 use std::fs;
@@ -40,7 +40,7 @@ impl Stamp {
     }
 
     // The holding rename itself changes ctime. All other fields must match.
-    fn same_after_move(self, before: Self) -> bool {
+    pub(crate) fn same_after_move(self, before: Self) -> bool {
         Self {
             changed: before.changed,
             ..self
@@ -72,9 +72,81 @@ pub struct TrashEntry {
     original_parent: Option<(u64, u64)>,
 }
 
+// A confirmed batch may name the same inode more than once. Only advance
+// stamps for aliases that matched the same initial snapshot.
+#[derive(Default)]
+struct LinkUpdates(std::collections::HashMap<(u64, u64), (Stamp, Stamp)>);
+
+impl LinkUpdates {
+    fn current(&self, stamp: Stamp) -> Stamp {
+        self.0
+            .get(&stamp.id)
+            .filter(|(before, _)| *before == stamp)
+            .map_or(stamp, |(_, after)| *after)
+    }
+
+    fn record(&mut self, before: Stamp, after: Stamp) {
+        self.0.entry(before.id).or_insert((before, before)).1 = after;
+    }
+
+    fn finish(
+        &mut self,
+        pin: Option<fs::File>,
+        mut expected: Stamp,
+        unlinked: bool,
+    ) -> io::Result<()> {
+        let Some(pin) = pin else { return Ok(()) };
+        let now = Stamp::from(&pin.metadata()?);
+        let before = expected;
+        if unlinked {
+            expected.links -= 1;
+        }
+        if !now.same_after_move(expected) {
+            return Err(io::Error::other("a linked file changed in Trash"));
+        }
+        self.record(before, now);
+        Ok(())
+    }
+}
+
 impl TrashEntry {
-    fn from_item(item: trash::TrashItem) -> Option<Self> {
-        let info = PathBuf::from(&item.id);
+    fn with_links(&self, updates: &LinkUpdates) -> Self {
+        let mut entry = self.clone();
+        entry.stamp = updates.current(self.stamp);
+        if !updates.0.is_empty()
+            && let Some(tree) = &mut entry.tree
+        {
+            for stamp in Arc::make_mut(tree).values_mut() {
+                *stamp = updates.current(*stamp);
+            }
+        }
+        entry
+    }
+
+    fn pin_link(&self) -> io::Result<Option<fs::File>> {
+        use rustix::fs::{Mode, OFlags, open};
+        if self.stamp.links <= 1 {
+            return Ok(None);
+        }
+        let file = fs::File::from(open(
+            &self.file,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        let meta = file.metadata()?;
+        if Stamp::from(&meta) != self.stamp {
+            return Err(io::Error::other("Trash item changed"));
+        }
+        Ok((!meta.is_dir()).then_some(file))
+    }
+
+    fn from_item(item: trash::TrashItem, home: Option<&(PathBuf, PathBuf)>) -> Option<Self> {
+        let mut info = PathBuf::from(&item.id);
+        if let Some((configured, resolved)) = home
+            && let Ok(relative) = info.strip_prefix(configured)
+        {
+            info = resolved.join(relative);
+        }
         let name = info.file_stem()?;
         if Path::new(name).file_name()? != name || info.extension()? != "trashinfo" {
             return None;
@@ -174,9 +246,10 @@ impl TrashEntry {
 
 fn records() -> Result<Vec<TrashEntry>, FsError> {
     let items = trash::os_limited::list().map_err(|e| FsError::Trash(e.to_string()))?;
+    let home = bin::resolve_data_home().ok();
     let mut entries: Vec<_> = items
         .into_iter()
-        .filter_map(TrashEntry::from_item)
+        .filter_map(|item| TrashEntry::from_item(item, home.as_ref()))
         .collect();
     entries.sort_by(|a, b| {
         b.deleted
@@ -535,6 +608,7 @@ impl Undo {
                 _ => {}
             }
         }
+        let mut links = LinkUpdates::default();
         while let Some(step) = self.steps.last_mut() {
             if cancel.load(Ordering::Relaxed) {
                 return Err(FsError::Cancelled);
@@ -561,8 +635,10 @@ impl Undo {
                 }
                 Step::Mode(entry, mode) => entry.set(*mode)?,
                 Step::Replace(replacement) => {
-                    let prior = restore_entry(&replacement.destination, replacement.previous.id)?;
-                    let retained = replacement.undo(prior, cancel)?;
+                    let prior = restore_entry(&replacement.destination, replacement.previous.id)?
+                        .with_links(&links);
+                    let pin = prior.pin_link()?;
+                    let retained = replacement.undo(&prior, cancel)?;
                     self.steps.pop();
                     let cleanup = prior.finish_restore();
                     if let Some(message) = retained {
@@ -572,6 +648,7 @@ impl Undo {
                         }));
                     }
                     cleanup?;
+                    links.finish(pin, prior.stamp, false)?;
                     continue;
                 }
                 Step::Restore {
@@ -579,7 +656,8 @@ impl Undo {
                     id,
                     parent_id,
                 } => {
-                    let entry = restore_entry(original, *id)?;
+                    let entry = restore_entry(original, *id)?.with_links(&links);
+                    let pin = entry.pin_link()?;
                     if let Some(expected) = *parent_id {
                         let (parent, target) = guarded::target(original, false)?;
                         if Stamp::from(&parent.metadata()?).id != expected {
@@ -594,6 +672,7 @@ impl Undo {
                     // Publication committed. A metadata error must not replay the move.
                     self.steps.pop();
                     entry.finish_restore()?;
+                    links.finish(pin, entry.stamp, false)?;
                     continue;
                 }
                 Step::Recreate(path, mode) => guarded::recreate(path, *mode)?,

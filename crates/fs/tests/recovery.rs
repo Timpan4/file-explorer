@@ -488,3 +488,88 @@ fn replace_refuses_an_arrival_while_the_new_payload_is_being_staged() {
     assert_eq!(fs::read(&dest).unwrap(), b"arrival");
     assert_eq!(fs::read(&source).unwrap(), b"next");
 }
+
+#[test]
+fn linked_trash_entries_undo_and_purge_as_a_batch() {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    const TEST: &str = "EXPLORER_LINKED_TRASH_FIXTURE";
+    let Some(base) = std::env::var_os(TEST) else {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        fs::create_dir(&data).unwrap();
+        let alias = temp.path().join("alias");
+        symlink(&data, &alias).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "linked_trash_entries_undo_and_purge_as_a_batch",
+                "--nocapture",
+            ])
+            .env(TEST, temp.path())
+            .env("HOME", temp.path())
+            .env("XDG_DATA_HOME", alias)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    };
+    let base = std::path::PathBuf::from(base);
+    let first = base.join("first");
+    let second = base.join("second");
+    let external = base.join("external");
+    fs::write(&first, "original").unwrap();
+    fs::hard_link(&first, &second).unwrap();
+    fs::hard_link(&first, &external).unwrap();
+    let cancel = CancelFlag::default();
+    let trash = |sources| {
+        let request = TransferRequest {
+            id: 1,
+            kind: TransferKind::Trash,
+            sources,
+            destination: None,
+        };
+        let (reports, undo) = execute_recoverable(
+            &request,
+            &cancel,
+            |_| {},
+            |_, _, _| -> ConflictChoice { panic!() },
+        );
+        assert_eq!(reports.len(), request.sources.len());
+        assert!(
+            reports
+                .iter()
+                .all(|r| matches!(r.outcome, ItemOutcome::Completed { .. })),
+            "{reports:?}"
+        );
+        undo
+    };
+    let mut undo = trash(vec![first.clone(), second.clone()]);
+    assert!(!first.exists() && !second.exists());
+    undo.execute(&cancel).unwrap();
+    assert_eq!(
+        fs::metadata(&first).unwrap().ino(),
+        fs::metadata(&second).unwrap().ino()
+    );
+    let left = base.join("left");
+    let right = base.join("right");
+    for folder in [&left, &right] {
+        fs::create_dir(folder).unwrap();
+        fs::hard_link(&first, folder.join("inside")).unwrap();
+    }
+    trash(vec![first, second, left, right]);
+    let entries = trash_entries()
+        .unwrap()
+        .into_iter()
+        .filter(|item| item.original().starts_with(&base))
+        .collect::<Vec<_>>();
+    assert_eq!(entries.len(), 4);
+    let mut removed = 0;
+    file_explorer_fs::recovery::purge_entries(&entries, &cancel, || removed += 1).unwrap();
+    assert_eq!(removed, 6);
+    assert_eq!(fs::read(&external).unwrap(), b"original");
+    assert_eq!(fs::metadata(&external).unwrap().nlink(), 1);
+}

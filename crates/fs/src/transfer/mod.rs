@@ -108,6 +108,7 @@ pub fn execute_recoverable<R: Into<ConflictResolution>>(
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(FsError::Cancelled) => ItemOutcome::Cancelled,
+            Err(FsError::TrashCleanup(message)) => ItemOutcome::Failed { message },
             Err(error) => {
                 let action = match request.kind {
                     TransferKind::Copy => "copy",
@@ -241,7 +242,10 @@ mod linux {
                 Effect::Copied => None,
                 Effect::Retired(original, stamp) => {
                     undo.trashed(original, stamp);
-                    None
+                    undo.published(dest.clone(), None, proof).map_err(|error| {
+                        FsError::TrashCleanup(format!("{} is in Trash. {error}", source.display()))
+                    })?;
+                    return Ok(ItemOutcome::Completed { dest: Some(dest) });
                 }
                 Effect::Retained(reason) => {
                     undo.published(dest.clone(), None, proof)?;
@@ -317,9 +321,8 @@ mod linux {
             // keeps the replacement from taking the selected identity. The check
             // narrows that window; no syscall closes it between the check and the
             // rename.
-            let selected = identity(&metadata);
             let still_source = || match anchored.symlink_metadata() {
-                Ok(current) if identity(&current) == selected => Ok(()),
+                Ok(current) if Original::from(&current) == original => Ok(()),
                 Ok(_) => Err(io::Error::other(
                     "source changed while waiting; it was not moved",
                 )),

@@ -18,6 +18,8 @@ Treat publication of a restored payload as the commit point, even when removing 
 
 Permission changes require an explicit owner execute toggle or three octal digits on one ordinary file or directory. Validate the original device, inode and change time on the descriptor before changing its mode. Do not follow links, elevate privileges or edit special permission bits. Show numeric ownership. Calculate SHA-256 only on request, checking for file changes and cancellation throughout.
 
+Resolve the configured home data directory before entering its Trash subtree. Keep rejecting symlinks inside Trash. When several confirmed names share an inode, carry forward only the changes verified after our own rename or unlink, including link count and change time. Check the full source stamp immediately before an ordinary move. A cross-mount replacement verifies the published file again after syncing the destination directory and before retiring the source.
+
 ## Consequences
 
 Undo can refuse when files have changed. Partial work remains visible and recoverable. Folder merges are per-item operations, not an atomic replacement of a directory tree.
