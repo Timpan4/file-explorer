@@ -73,14 +73,17 @@ impl DetailColumn {
         }
     }
 
-    fn clamp_width(self, width: i64) -> u16 {
-        let minimum = match self {
+    pub const fn min_width(self) -> u16 {
+        match self {
             Self::Modified => 80,
             Self::Type => 60,
             Self::Size => 56,
-        };
+        }
+    }
+
+    fn clamp_width(self, width: i64) -> u16 {
         // The bounds fit u16 and leave room for the header label and sort arrow.
-        width.clamp(minimum, 480) as u16
+        width.clamp(i64::from(self.min_width()), 480) as u16
     }
 }
 

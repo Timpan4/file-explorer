@@ -17,7 +17,7 @@ use gpui_kit::ClipboardItem;
 #[derive(Default)]
 pub(super) struct ChecksumState {
     pub(super) requested: bool,
-    pub(super) copy: bool,
+    pub(super) copy: Option<Identity>,
     task: Option<Task<()>>,
     result: Option<Result<String, String>>,
 }
@@ -38,7 +38,13 @@ impl Inspector {
     }
 
     pub(crate) fn request_hash(&mut self, cx: &mut Context<Self>) {
-        let copy = self.checksum.copy || self.checksum().is_some();
+        if self.checksum.task.is_some() {
+            return;
+        }
+        let copy = self.checksum.copy.take().or_else(|| {
+            self.checksum()?;
+            self.snapshot.as_ref()?.details.as_ref()?.identity
+        });
         if self.loading {
             self.checksum.copy = copy;
             self.checksum.requested = true;
@@ -53,9 +59,10 @@ impl Inspector {
         let Some(identity) = details.identity else {
             return;
         };
-        if details.kind != InspectKind::File || self.checksum.task.is_some() {
+        if details.kind != InspectKind::File {
             return;
         }
+        let copy = copy.filter(|original| *original == identity);
         let path = snapshot.path.clone();
         let cancel = self.cancel.clone();
         let work = cx.background_spawn(async move {
@@ -68,8 +75,10 @@ impl Inspector {
             let result = work.await;
             this.update(cx, |this, cx| {
                 this.checksum.task = None;
-                this.checksum.copy = false;
-                if copy && let Ok(value) = &result {
+                this.checksum.copy = None;
+                if copy.is_some()
+                    && let Ok(value) = &result
+                {
                     cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
                 }
                 this.checksum.result = Some(result);

@@ -790,7 +790,7 @@ mod tests {
         inspector.update(cx, |view, cx| view.request_hash(cx));
         pane.update(cx, |pane, cx| pane.toggle_lock(cx));
         inspector.read_with(cx, |view, _| {
-            assert!(view.checksum.requested && view.checksum.copy)
+            assert!(view.checksum.requested && view.checksum.copy.is_some())
         });
         cx.run_until_parked();
         inspector.read_with(cx, |view, cx| {
@@ -801,6 +801,19 @@ mod tests {
                 view.checksum()
             );
             assert!(view.checksum().is_some());
+        });
+        inspector.update(cx, |view, cx| view.request_hash(cx));
+        std::fs::rename(dir.path().join("b"), dir.path().join("a")).unwrap();
+        pane.update(cx, |pane, cx| pane.toggle_lock(cx));
+        cx.run_until_parked();
+        inspector.read_with(cx, |view, cx| {
+            let previous = cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap();
+            assert!(previous.starts_with("ba7816bf"));
+            assert_ne!(view.checksum().unwrap(), previous);
+            assert!(view.checksum.copy.is_none());
         });
         pane.update(cx, |pane, cx| pane.toggle_lock(cx));
         inspector.update(cx, |view, cx| view.request_hash(cx));
