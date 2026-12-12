@@ -38,7 +38,6 @@ mod toolbar;
 
 pub(crate) enum PanelEvent {
     Vacated,
-    Edited(Option<file_explorer_fs::recovery::EntryEdit>),
     /// The panel's last tab was closed.
     Closed,
     /// The title bar's close control was pressed.
@@ -295,6 +294,8 @@ impl Panel {
         let (action, paths) = match &command {
             FileCommand::Capture(ClipboardMode::Copy, paths) => ("Copy", paths.as_slice()),
             FileCommand::Capture(ClipboardMode::Cut, paths) => ("Cut", paths.as_slice()),
+            FileCommand::Compress(paths) => ("Compress", paths.as_slice()),
+            FileCommand::Extract(path) => ("Extract", std::slice::from_ref(path)),
             FileCommand::Paste(dir) => ("Paste", std::slice::from_ref(dir)),
             FileCommand::Transfer(kind, paths) => {
                 let action = match kind {
@@ -365,7 +366,6 @@ impl Panel {
                     self.sync_filter(window, cx);
                 }
             }
-            PaneEvent::Edited(edit) => cx.emit(PanelEvent::Edited(edit.clone())),
             // Prepaint already showed the new viewport. Saving it needs no redraw.
             PaneEvent::Scrolled => return cx.emit(PanelEvent::Scrolled),
             PaneEvent::ViewChanged => {

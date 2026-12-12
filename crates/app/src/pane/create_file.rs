@@ -36,6 +36,7 @@ impl Pane {
         self.set_filter("", cx);
         let dir = self.dir().to_path_buf();
         let window = window.window_handle();
+        let queue = crate::Workspace::shared_queue(cx);
         cx.spawn(async move |this, cx| {
             let (name, edit) = {
                 let dir = dir.clone();
@@ -46,8 +47,10 @@ impl Pane {
                 })
                 .await?
             };
+            if let Some(queue) = queue {
+                queue.update(cx, |queue, cx| queue.record_edit(edit, cx));
+            }
             this.update(cx, |pane, cx| {
-                cx.emit(super::PaneEvent::Edited(edit));
                 if pane.dir() == dir {
                     let raw_name = OsString::from(&name);
                     pane.select_after_load = Some(raw_name.clone());

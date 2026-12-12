@@ -328,12 +328,16 @@ impl Panel {
                 }
             }
             MenuAction::Compress | MenuAction::Extract => {
-                if selection.is_some() {
+                if let Some(paths) = selection {
                     self.focus_list(window, cx);
                     if matches!(action, MenuAction::Compress) {
-                        window.dispatch_action(Box::new(CompressZip), cx);
+                        if !paths.is_empty() {
+                            self.emit_file_command(FileCommand::Compress(paths), cx);
+                        }
+                    } else if let [path] = paths.as_slice() {
+                        self.emit_file_command(FileCommand::Extract(path.clone()), cx);
                     } else {
-                        window.dispatch_action(Box::new(ExtractArchive), cx);
+                        self.show_action_error("Select one archive to extract".into(), cx);
                     }
                 }
             }

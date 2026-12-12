@@ -7,10 +7,7 @@ use super::{Workspace, overlays::Overlay};
 use crate::actions::{OpenBatchRename, Rename, UndoBatchRename};
 use crate::pane::{BatchSelection, Pane, PaneEvent};
 use file_explorer_core::batch_rename::{Plan, Rule};
-use file_explorer_fs::{
-    CancelFlag,
-    batch_rename::{Snapshot, Undo},
-};
+use file_explorer_fs::{CancelFlag, batch_rename::Snapshot};
 use gpui_kit::base::Root;
 use gpui_kit::component::{WindowExt as _, notification::NotificationType};
 use gpui_kit::*;
@@ -20,7 +17,6 @@ use std::sync::{Arc, atomic::Ordering::Relaxed};
 #[derive(Default)]
 pub(super) struct BatchRename {
     pending: Option<Arc<CancelFlag>>,
-    undo: Option<Arc<Undo>>,
 }
 
 impl Drop for BatchRename {
@@ -221,6 +217,7 @@ impl Workspace {
         let refresh = self.batch_refresh(dir, &plan, cx);
         let count = plan.changed_count();
         let dialog = dialog.downgrade();
+        let queue = self.file_ops.clone();
         cx.spawn_in(window, async move |this, cx| {
             let (result, listing) = cx
                 .background_spawn({
@@ -236,17 +233,16 @@ impl Workspace {
                     }
                 })
                 .await;
+            let result = result.map(|undo| {
+                queue.update(cx, |queue, cx| queue.record_batch(undo, cx));
+            });
             this.update_in(cx, |workspace, window, cx| {
                 if !workspace.complete_batch(&cancel) {
                     return;
                 }
                 let current = workspace.batch_dialog().is_some_and(|view| view == dialog);
                 match result {
-                    Ok(undo) => {
-                        workspace
-                            .file_ops
-                            .update(cx, |queue, cx| queue.forget_undo(cx));
-                        workspace.batch_rename.undo = Some(Arc::new(undo));
+                    Ok(()) => {
                         refresh.finish(workspace, true, cx);
                         if current {
                             workspace.close_batch_dialog(window, cx);
@@ -287,27 +283,30 @@ impl Workspace {
         if self.batch_rename.pending.is_some() || self.batch_dialog_open() {
             return;
         }
-        let Some(undo) = self.batch_rename.undo.clone() else {
+        let Some(undo) = self.file_ops.update(cx, |queue, cx| queue.take_batch(cx)) else {
             return;
         };
         let cancel = Arc::new(CancelFlag::default());
         self.batch_rename.pending = Some(cancel.clone());
         let count = undo.plan().changed_count();
         let refresh = self.batch_refresh(undo.dir(), undo.plan(), cx);
+        let queue = self.file_ops.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let result = cx
+            let (result, undo) = cx
                 .background_spawn({
                     let cancel = cancel.clone();
-                    async move { undo.execute(&cancel) }
+                    async move { (undo.execute(&cancel), undo) }
                 })
                 .await;
+            if result.is_err() {
+                queue.update(cx, |queue, cx| queue.retry_batch(undo, cx));
+            }
             this.update_in(cx, |workspace, window, cx| {
                 if !workspace.complete_batch(&cancel) {
                     return;
                 }
                 match result {
                     Ok(()) => {
-                        workspace.batch_rename.undo = None;
                         refresh.finish(workspace, true, cx);
                         notice(format!("Restored {count} names"), window, cx);
                     }

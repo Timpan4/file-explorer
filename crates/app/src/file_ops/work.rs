@@ -1,6 +1,16 @@
 //! One-off mutations share the transfer queue's busy and close guards.
 use super::*;
-use file_explorer_fs::{FsError, recovery::TrashEntry};
+use file_explorer_fs::{FsError, batch_rename::Undo as BatchUndo, recovery::TrashEntry};
+
+fn archive_error(path: &Path, error: FsError) -> FsError {
+    match error {
+        FsError::Cancelled => error,
+        _ => FsError::Archive {
+            path: path.to_owned(),
+            reason: error.into(),
+        },
+    }
+}
 
 pub(crate) enum Work {
     Permissions(file_explorer_fs::properties::Permissions, u32),
@@ -42,22 +52,15 @@ impl Work {
                 Ok(())
             }
             Self::Extract(path) => {
-                let out = file_explorer_fs::archive::extract(path, cancel).map_err(|error| {
-                    FsError::Archive {
-                        path: path.clone(),
-                        reason: error.into(),
-                    }
-                })?;
+                let out = file_explorer_fs::archive::extract(path, cancel)
+                    .map_err(|error| archive_error(path, error))?;
                 *log = Some(Undo::archive_output(&out, cancel));
                 affected.extend(out.parent().map(Path::to_owned));
                 Ok(())
             }
             Self::Compress(paths) => {
                 let out = file_explorer_fs::archive::compress(paths, cancel).map_err(|error| {
-                    FsError::Archive {
-                        path: paths.first().cloned().unwrap_or_default(),
-                        reason: error.into(),
-                    }
+                    archive_error(paths.first().map_or(Path::new(""), PathBuf::as_path), error)
                 })?;
                 *log = Some(Undo::archive_output(&out, cancel));
                 affected.extend(out.parent().map(Path::to_owned));
@@ -68,6 +71,9 @@ impl Work {
                 undo.execute(cancel)
             }
             Self::Restore(entry) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(FsError::Cancelled);
+                }
                 affected.extend(entry.original().parent().map(Path::to_owned));
                 entry.restore().map_err(|error| {
                     FsError::Trash(format!(
@@ -96,6 +102,7 @@ impl Work {
 
 pub(super) struct Running {
     title: &'static str,
+    cancellable: bool,
     cancel: Arc<CancelFlag>,
 }
 
@@ -111,7 +118,7 @@ impl FileOpsQueue {
         edit: Option<file_explorer_fs::recovery::EntryEdit>,
         cx: &mut Context<Self>,
     ) {
-        self.undo = edit.map(Undo::inline);
+        self.undo = edit.map(Undo::inline).map(UndoRecord::Files);
         cx.notify();
     }
 
@@ -119,19 +126,39 @@ impl FileOpsQueue {
         if self.is_busy() {
             return true;
         }
-        let Some(undo) = self.undo.take() else {
+        if !matches!(self.undo, Some(UndoRecord::Files(_))) {
+            return false;
+        }
+        let Some(UndoRecord::Files(undo)) = self.undo.take() else {
             return false;
         };
         self.work(Work::Undo(undo), cx);
         true
     }
 
-    pub(crate) fn forget_undo(&mut self, cx: &mut Context<Self>) {
-        self.undo = None;
+    pub(crate) fn record_batch(&mut self, undo: BatchUndo, cx: &mut Context<Self>) {
+        self.undo = Some(UndoRecord::Batch(undo));
         cx.notify();
     }
 
-    pub(crate) fn work(&mut self, mut work: Work, cx: &mut Context<Self>) {
+    pub(crate) fn take_batch(&mut self, cx: &mut Context<Self>) -> Option<BatchUndo> {
+        if self.is_busy() || !matches!(self.undo, Some(UndoRecord::Batch(_))) {
+            return None;
+        }
+        let Some(UndoRecord::Batch(undo)) = self.undo.take() else {
+            return None;
+        };
+        cx.notify();
+        Some(undo)
+    }
+
+    pub(crate) fn retry_batch(&mut self, undo: BatchUndo, cx: &mut Context<Self>) {
+        if self.undo.is_none() {
+            self.record_batch(undo, cx);
+        }
+    }
+
+    pub(crate) fn work(&mut self, work: Work, cx: &mut Context<Self>) {
         if self.is_busy() {
             self.issues
                 .push("Wait for the current file operation to finish.".into());
@@ -143,33 +170,55 @@ impl FileOpsQueue {
         let title = work.title();
         self.auxiliary = Some(Running {
             title,
+            cancellable: !matches!(work, Work::Restore(_)),
             cancel: cancel.clone(),
         });
         let (done, result) = futures::channel::oneshot::channel();
+        // Keep ownership until thread creation succeeds. A failed launch
+        // must leave the previous Undo available for another attempt.
+        let (start, receive) = blocking::channel::<Work>();
         let launch = std::thread::Builder::new()
             .name("file-transfer".into())
             .spawn(move || {
+                let Ok(mut work) = receive.recv() else {
+                    return;
+                };
                 let mut affected = HashSet::new();
                 let mut log = None;
                 let status = work.execute(&cancel, &mut affected, &mut log);
                 let _ = done.send((work, affected, status, log));
             });
+        let failed = match launch {
+            Err(error) => Some((work, error)),
+            Ok(_) => start
+                .send(work)
+                .err()
+                .map(|error| (error.0, std::io::Error::other("operation worker stopped"))),
+        };
+        if let Some((work, error)) = failed {
+            self.auxiliary = None;
+            if let Work::Undo(undo) = work {
+                self.undo = Some(UndoRecord::Files(undo));
+            }
+            self.summary.failed += 1;
+            self.issues.push(format!("Cannot start {title}. {error}"));
+            self.show_details = true;
+            cx.notify();
+            return;
+        }
         self.task = Some(cx.spawn(async move |this, cx| {
-            let result = match launch {
-                Ok(_) => result.await.map_err(std::io::Error::other),
-                Err(error) => Err(error),
-            };
+            let result = result.await.map_err(std::io::Error::other);
             this.update(cx, |queue, cx| {
                 queue.auxiliary = None;
                 queue.task = None;
                 let status = match result {
                     Ok((work, directories, status, log)) => {
                         if let Work::Undo(undo) = work {
-                            if undo.available() {
-                                queue.undo = Some(undo);
+                            if undo.available() && queue.undo.is_none() {
+                                queue.undo = Some(UndoRecord::Files(undo));
                             }
                         } else if status.is_ok() || matches!(work, Work::Empty(_)) {
-                            queue.undo = log.filter(Undo::available);
+                            queue.undo = log.filter(Undo::available).map(UndoRecord::Files);
                         }
                         cx.emit(Finished {
                             directories,
@@ -202,23 +251,41 @@ impl FileOpsQueue {
             .flex()
             .flex_1()
             .items_center()
-            .child(div().flex_1().child(if self.close_requested {
-                "Wait for the operation or cancel before closing"
-            } else {
-                job.title
-            }))
             .child(
-                Button::new("cancel-work")
-                    .small()
-                    .ghost()
-                    .label("Cancel")
-                    .track_focus(&self.focus)
-                    .on_click(cx.listener(|queue, _, _, cx| {
-                        if let Some(job) = &queue.auxiliary {
-                            job.cancel.store(true, Ordering::Relaxed);
-                        }
-                        cx.notify();
-                    })),
+                div()
+                    .flex_1()
+                    .child(if self.close_requested && job.cancellable {
+                        "Wait for the operation or cancel before closing"
+                    } else {
+                        job.title
+                    }),
             )
+            .when(job.cancellable, |row| {
+                row.child(
+                    Button::new("cancel-work")
+                        .small()
+                        .ghost()
+                        .label("Cancel")
+                        .track_focus(&self.focus)
+                        .on_click(cx.listener(|queue, _, _, cx| {
+                            if let Some(job) = &queue.auxiliary {
+                                job.cancel.store(true, Ordering::Relaxed);
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn adding_archive_context_preserves_cancellation() {
+        assert!(matches!(
+            archive_error(Path::new("input.zip"), FsError::Cancelled),
+            FsError::Cancelled
+        ));
     }
 }

@@ -38,6 +38,8 @@ use std::sync::{Arc, Mutex, PoisonError, atomic::Ordering, mpsc as blocking};
 use std::task::Poll;
 
 pub(crate) enum FileCommand {
+    Compress(Vec<PathBuf>),
+    Extract(PathBuf),
     Capture(ClipboardMode, Vec<PathBuf>),
     Paste(PathBuf),
     Transfer(TransferKind, Vec<PathBuf>),
@@ -89,6 +91,11 @@ enum WorkerEvent {
     Conflict(PathBuf, Option<ConflictChoice>),
 }
 
+enum UndoRecord {
+    Files(Undo),
+    Batch(file_explorer_fs::batch_rename::Undo),
+}
+
 pub struct FileOpsQueue {
     transfers_started: u64,
     clipboard: Entity<FileClipboard>,
@@ -96,7 +103,7 @@ pub struct FileOpsQueue {
     pending: VecDeque<Pending>,
     active: Option<ActiveJob>,
     auxiliary: Option<work::Running>,
-    undo: Option<Undo>,
+    undo: Option<UndoRecord>,
     task: Option<Task<()>>,
     summary: TransferSummary,
     issues: Vec<String>,
@@ -286,7 +293,7 @@ impl FileOpsQueue {
             });
             this.update(cx, |queue, cx| {
                 if undo.available() || undo.incomplete() {
-                    queue.undo = undo.available().then_some(undo);
+                    queue.undo = undo.available().then_some(UndoRecord::Files(undo));
                 }
                 queue.finish(&request, cut, reports, cx);
             })
@@ -580,8 +587,8 @@ impl FileOpsQueue {
                         .small()
                         .ghost()
                         .label("Undo")
-                        .on_click(cx.listener(|queue, _, _, cx| {
-                            queue.undo_transfer(cx);
+                        .on_click(cx.listener(|_, _, window, cx| {
+                            window.dispatch_action(Box::new(actions::UndoLast), cx);
                         })),
                 )
             })

@@ -373,6 +373,12 @@ impl Workspace {
                 self.file_ops
                     .update(cx, |queue, cx| queue.paste(dir.clone(), pane, cx));
             }
+            FileCommand::Compress(paths) => self.file_ops.update(cx, |queue, cx| {
+                queue.work(crate::file_ops::Work::Compress(paths.clone()), cx);
+            }),
+            FileCommand::Extract(path) => self.file_ops.update(cx, |queue, cx| {
+                queue.work(crate::file_ops::Work::Extract(path.clone()), cx);
+            }),
             FileCommand::Transfer(kind, paths) => self.enqueue(
                 TransferRequest {
                     id: 0,
@@ -456,9 +462,6 @@ impl Workspace {
                 window,
                 |this, panel, event, window, cx| match event {
                     PanelEvent::Connect(uri) => this.connect(uri.clone(), cx),
-                    PanelEvent::Edited(edit) => this
-                        .file_ops
-                        .update(cx, |queue, cx| queue.record_edit(edit.clone(), cx)),
                     PanelEvent::Vacated => {
                         if this.panels.len() > 1 {
                             this.close_panel(panel, window, cx);

@@ -675,3 +675,36 @@ fn palette_opens_batch_rename_and_case_and_counter_are_keyboard_reachable(cx: &m
         &[("ALPHA-7.txt", "alpha.txt"), ("BETA-8.txt", "beta.txt")],
     );
 }
+
+#[gpui_kit::test]
+fn undo_in_a_second_window_restores_the_latest_batch(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a.txt", "b.txt"] {
+        fs::write(dir.path().join(name), name).unwrap();
+    }
+    cx.update(|cx| {
+        file_explorer::init(cx);
+        cx.set_global(file_explorer::pane::LiveRefresh(false));
+    });
+    let make_window = |cx: &mut TestAppContext| {
+        let handle = cx.open_window(size(px(1100.), px(720.)), |window, cx| {
+            let view = cx.new(|cx| Workspace::new(dir.path().to_owned(), window, cx));
+            Root::new(view, window, cx)
+        });
+        VisualTestContext::from_window(handle.into(), cx)
+    };
+    let mut first = make_window(cx);
+    let mut second = make_window(cx);
+    first.update(|window, _| window.activate_window());
+    first.run_until_parked();
+    keys(&mut first, "ctrl-a f2");
+    type_text(&mut first, "photo-{n}");
+    keys(&mut first, "enter");
+    assert_contents(
+        dir.path(),
+        &[("photo-1.txt", "a.txt"), ("photo-2.txt", "b.txt")],
+    );
+    second.update(|window, _| window.activate_window());
+    keys(&mut second, "ctrl-z");
+    assert_contents(dir.path(), &[("a.txt", "a.txt"), ("b.txt", "b.txt")]);
+}

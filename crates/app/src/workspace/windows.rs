@@ -27,6 +27,11 @@ struct Restoring(bool);
 impl Global for Restoring {}
 
 impl Workspace {
+    pub(crate) fn shared_queue(cx: &App) -> Option<Entity<FileOpsQueue>> {
+        cx.try_global::<Windows>()
+            .map(|windows| windows.queue.clone())
+    }
+
     pub fn open_main(
         mut startup: StartupState,
         initial: Targets,

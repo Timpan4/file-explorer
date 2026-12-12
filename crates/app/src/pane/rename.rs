@@ -223,6 +223,7 @@ impl Pane {
             input: rename.input.clone(),
         };
         let window = rename.window;
+        let queue = crate::Workspace::shared_queue(cx);
         cx.spawn(async move |this, cx| {
             let result = {
                 let (dir, old_name, new_name) = (
@@ -237,6 +238,12 @@ impl Pane {
                 })
                 .await
             };
+            let result = result.map(|(target, edit)| {
+                if let Some(queue) = queue {
+                    queue.update(cx, |queue, cx| queue.record_edit(edit, cx));
+                }
+                target
+            });
             window
                 .update(cx, |_, window, cx| {
                     this.update(cx, |pane, cx| {
@@ -252,7 +259,7 @@ impl Pane {
     fn finish_rename(
         &mut self,
         request: RenameRequest,
-        result: Result<(PathBuf, Option<fs::recovery::EntryEdit>), FsError>,
+        result: Result<PathBuf, FsError>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -262,8 +269,7 @@ impl Pane {
             .as_ref()
             .is_some_and(|rename| rename.input == request.input);
         match result {
-            Ok((target, edit)) => {
-                cx.emit(PaneEvent::Edited(edit));
+            Ok(target) => {
                 if current {
                     self.close_rename(window, cx);
                 }

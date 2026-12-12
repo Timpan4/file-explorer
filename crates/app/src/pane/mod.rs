@@ -22,7 +22,6 @@ pub enum PaneEvent {
     Navigated,
     ViewChanged,
     Scrolled,
-    Edited(Option<file_explorer_fs::recovery::EntryEdit>),
     /// A filesystem action failed; the workspace shows the message.
     Failed(String),
 }
