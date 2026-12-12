@@ -176,7 +176,7 @@ fn same_folder_reveal_is_deferred_and_respects_newer_input(cx: &mut TestAppConte
     cx.run_until_parked();
     cx.update(|cx| {
         pane.update(cx, |pane, cx| {
-            assert_eq!(pane.selected_paths(), [target.clone()]);
+            assert_eq!(pane.selected_paths(), std::slice::from_ref(&target));
             pane.set_filter("hidden", cx);
         })
     });
@@ -186,7 +186,7 @@ fn same_folder_reveal_is_deferred_and_respects_newer_input(cx: &mut TestAppConte
         pane.reveal_path(dir.path().join("file"), cx);
         assert!(pane.projection_pending());
         pane.set_filter("hid", cx);
-        assert_eq!(pane.selected_paths(), [target.clone()]);
+        assert_eq!(pane.selected_paths(), std::slice::from_ref(&target));
     });
     cx.run_until_parked();
     cx.update(|cx| {

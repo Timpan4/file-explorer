@@ -128,7 +128,15 @@ try:
     assert app.wait(timeout=5) == 0
     await_tabs(2, 0, ((1, 1),))
     app = subprocess.Popen([os.environ["EXPLORER_TEST_BIN"]], env=env)
-    settle(950)
+    # Resolve a forwarded request while the saved windows are opening. The
+    # acknowledgment is the readiness signal, independent of GPU startup time.
+    name = "dev.file_explorer.Application"
+    subprocess.run(["gdbus", "wait", "--session", "-t", "8", name], check=True)
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+    bus.call_sync(name, "/dev/file_explorer/Application", name, "Open",
+                  GLib.Variant("(sas)", ("open", [folder.as_uri()])), None,
+                  Gio.DBusCallFlags.NONE, 8000, None)
+    settle()
     # Force a fresh snapshot from live restored windows. A stale disk file cannot pass.
     send("Control_L", "n")
     await_tabs(2, 0, ((1, 1), (1, 0)))
