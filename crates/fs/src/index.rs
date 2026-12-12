@@ -266,7 +266,7 @@ impl Index {
                 }
             };
             results.roots.push(info);
-            ranked.merge(rows);
+            ranked.merge(rows).map_err(FsError::InvalidName)?;
         }
         results.unavailable.sort_by(|a, b| a.id.cmp(&b.id));
         results.roots.sort_by(|a, b| a.root.cmp(&b.root));

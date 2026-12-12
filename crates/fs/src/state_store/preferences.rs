@@ -18,22 +18,29 @@ struct StoredFolder {
     hidden: bool,
 }
 
-fn enabled() -> bool {
-    true
+fn enabled() -> serde_json::Value {
+    true.into()
+}
+
+fn toggle(value: &serde_json::Value, skipped: &mut usize) -> bool {
+    value.as_bool().unwrap_or_else(|| {
+        *skipped += 1;
+        true
+    })
 }
 
 #[derive(Serialize, Deserialize)]
 struct Stored {
     #[serde(default = "enabled")]
-    restore_session: bool,
+    restore_session: serde_json::Value,
     #[serde(default = "enabled")]
-    remember_views: bool,
+    remember_views: serde_json::Value,
     #[serde(default = "enabled")]
-    git: bool,
+    git: serde_json::Value,
     #[serde(default = "enabled")]
-    media: bool,
+    media: serde_json::Value,
     #[serde(default = "enabled")]
-    disk_thumbnails: bool,
+    disk_thumbnails: serde_json::Value,
     #[serde(default = "empty_map")]
     shortcuts: serde_json::Value,
     #[serde(default = "empty_map")]
@@ -61,11 +68,11 @@ fn entries(
 fn decode(data: Stored) -> io::Result<(Preferences, usize)> {
     let mut skipped = 0;
     let mut settings = Preferences {
-        restore_session: data.restore_session,
-        remember_views: data.remember_views,
-        git: data.git,
-        media: data.media,
-        disk_thumbnails: data.disk_thumbnails,
+        restore_session: toggle(&data.restore_session, &mut skipped),
+        remember_views: toggle(&data.remember_views, &mut skipped),
+        git: toggle(&data.git, &mut skipped),
+        media: toggle(&data.media, &mut skipped),
+        disk_thumbnails: toggle(&data.disk_thumbnails, &mut skipped),
         ..Preferences::default()
     };
     for (action, shortcut) in entries(data.shortcuts, &mut skipped) {
@@ -84,14 +91,21 @@ fn decode(data: Stored) -> io::Result<(Preferences, usize)> {
                 skipped += dropped;
                 settings.layouts.insert(name, snapshot);
             }
-            _ => skipped += 1,
+            Ok((None, dropped)) => skipped += dropped.max(1),
+            Err(_) => skipped += 1,
         }
     }
-    let count = data.folders.len();
-    for row in data.folders.into_iter().skip(count.saturating_sub(256)) {
+    let mut seen = std::collections::HashSet::new();
+    for row in data.folders.into_iter().rev() {
+        if settings.folders.len() >= 256 {
+            break;
+        }
         if let Ok(row) = serde_json::from_value::<StoredFolder>(row)
             && let Some(path) = row.path.decode()
         {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
             settings.folders.push(FolderView {
                 path,
                 mode: row.mode,
@@ -102,6 +116,7 @@ fn decode(data: Stored) -> io::Result<(Preferences, usize)> {
             skipped += 1;
         }
     }
+    settings.folders.reverse();
     Ok((settings, skipped))
 }
 
@@ -121,9 +136,13 @@ pub fn save_preferences(locations: &Locations, preferences: &Preferences) -> Res
             ))
         })
         .collect::<io::Result<_>>()?;
-    let folders = preferences
+    let mut seen = std::collections::HashSet::new();
+    let mut folders = preferences
         .folders
         .iter()
+        .rev()
+        .filter(|v| seen.insert(&v.path))
+        .take(256)
         .map(|view| {
             Ok(serde_json::to_value(StoredFolder {
                 path: StoredPath::encode(&view.path)?,
@@ -132,13 +151,14 @@ pub fn save_preferences(locations: &Locations, preferences: &Preferences) -> Res
                 hidden: view.hidden,
             })?)
         })
-        .collect::<io::Result<_>>()?;
+        .collect::<io::Result<Vec<_>>>()?;
+    folders.reverse();
     let stored = Stored {
-        restore_session: preferences.restore_session,
-        remember_views: preferences.remember_views,
-        git: preferences.git,
-        media: preferences.media,
-        disk_thumbnails: preferences.disk_thumbnails,
+        restore_session: preferences.restore_session.into(),
+        remember_views: preferences.remember_views.into(),
+        git: preferences.git.into(),
+        media: preferences.media.into(),
+        disk_thumbnails: preferences.disk_thumbnails.into(),
         shortcuts: serde_json::to_value(&preferences.shortcuts).map_err(io::Error::from)?,
         folders,
         layouts: serde_json::Value::Object(layouts),
@@ -153,6 +173,41 @@ mod tests {
         PanelSnapshot, SessionSnapshot, TabSnapshot,
         layout::{PanelLayout, SplitAxis},
     };
+    #[test]
+    fn malformed_toggles_and_late_invalid_views_leave_valid_settings_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let loc = super::super::test_locations(dir.path());
+        let mut prefs = Preferences {
+            remember_views: false,
+            restore_session: false,
+            ..Default::default()
+        };
+        for i in 0..257 {
+            prefs.folders.push(FolderView {
+                path: dir.path().join(i.to_string()),
+                mode: SavedViewMode::Details,
+                sort: Default::default(),
+                hidden: false,
+            });
+        }
+        save_preferences(&loc, &prefs).unwrap();
+        let file = loc.config_dir.join("settings.json");
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        data["git"] = "false".into();
+        let rows = data["folders"].as_array_mut().unwrap();
+        assert_eq!(rows.len(), 256);
+        rows.push(rows[1].clone());
+        rows.push(serde_json::Value::Null);
+        std::fs::write(&file, data.to_string()).unwrap();
+        let result = load_preferences(&loc);
+        assert!(result.warning.unwrap().contains("2 invalid"));
+        assert!(!result.value.restore_session && !result.value.remember_views && result.value.git);
+        assert_eq!(result.value.folders.len(), 256);
+        assert_eq!(result.value.folders[0].path, dir.path().join("1"));
+        assert_eq!(result.value.folders[255].path, dir.path().join("2"));
+    }
+
     #[test]
     fn damaged_maps_never_reenable_session_restore() {
         let dir = tempfile::tempdir().unwrap();

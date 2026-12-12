@@ -183,11 +183,11 @@ impl PanelLayout {
             return false;
         };
         if matches!(**first,Self::Panel(i) if i==index) {
-            *ratio = i32::from(*ratio).saturating_add(delta).clamp(100, 900) as u16;
-            true
+            let next = i32::from(*ratio).saturating_add(delta).clamp(100, 900) as u16;
+            std::mem::replace(ratio, next) != next
         } else if matches!(**second,Self::Panel(i) if i==index) {
-            *ratio = i32::from(*ratio).saturating_sub(delta).clamp(100, 900) as u16;
-            true
+            let next = i32::from(*ratio).saturating_sub(delta).clamp(100, 900) as u16;
+            std::mem::replace(ratio, next) != next
         } else {
             first.adjust(index, delta) || second.adjust(index, delta)
         }
@@ -232,6 +232,7 @@ mod tests {
             (1, i32::MAX, 100),
         ] {
             assert!(layout.adjust(index, delta));
+            assert!(!layout.adjust(index, delta));
             assert!(!layout.resize(1, expected));
         }
         assert!(!layout.resize(1, -1));

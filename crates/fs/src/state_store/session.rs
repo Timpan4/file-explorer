@@ -222,51 +222,66 @@ pub(super) fn decode_session(
         check_active("tab", panel.active_tab, panel.tabs.len())?;
     }
     let mut dropped = 0;
-    let (panels, active_panel) = retain_selection(stored.panels, stored.active_panel, |panel| {
-        let count = panel.tabs.len();
-        let (tabs, active_tab) = retain_selection(panel.tabs, panel.active_tab, |tab| {
-            let tab: StoredTab = serde_json::from_value(tab).ok()?;
-            let dir = tab.dir.and_then(StoredPath::decode)?;
-            let mount = if let Some(mount) = tab.mount {
-                let root = mount.root.decode()?;
-                if !dir.starts_with(&root)
-                    || root.parent().is_none()
-                    || dir
-                        .components()
-                        .chain(root.components())
-                        .any(|part| matches!(part, std::path::Component::ParentDir))
-                {
-                    return None;
-                }
-                Some(MountHint {
-                    root,
-                    uuid: mount.uuid.filter(|id| !id.trim().is_empty()),
-                })
-            } else {
-                None
-            };
-            Some(TabSnapshot {
-                dir,
-                mount,
-                first_visible: tab.first_visible,
-                locked: tab.locked,
-            })
-        });
-        dropped += count - tabs.len();
-        let view_mode = match panel.view_mode {
-            StoredViewMode::Details => SavedViewMode::Details,
-            StoredViewMode::Grid { tile_px } => SavedViewMode::Grid { tile_px },
-        };
-        (!tabs.is_empty()).then_some(PanelSnapshot {
-            tabs,
-            active_tab,
-            view_mode,
-        })
-    });
-    let layout = stored
+    let split = stored
         .layout
-        .filter(|layout| layout.valid_for(panels.len()))
-        .unwrap_or_else(|| PanelLayout::columns(panels.len()));
+        .filter(|layout| layout.valid_for(stored.panels.len()));
+    let mut removed = Vec::new();
+    let (panels, active_panel) = retain_selection(
+        stored.panels.into_iter().enumerate().collect(),
+        stored.active_panel,
+        |(slot, panel)| {
+            let count = panel.tabs.len();
+            let (tabs, active_tab) = retain_selection(panel.tabs, panel.active_tab, |tab| {
+                let tab: StoredTab = serde_json::from_value(tab).ok()?;
+                let dir = tab.dir.and_then(StoredPath::decode)?;
+                let mount = if let Some(mount) = tab.mount {
+                    let root = mount.root.decode()?;
+                    if !dir.starts_with(&root)
+                        || root.parent().is_none()
+                        || dir
+                            .components()
+                            .chain(root.components())
+                            .any(|part| matches!(part, std::path::Component::ParentDir))
+                    {
+                        return None;
+                    }
+                    Some(MountHint {
+                        root,
+                        uuid: mount.uuid.filter(|id| !id.trim().is_empty()),
+                    })
+                } else {
+                    None
+                };
+                Some(TabSnapshot {
+                    dir,
+                    mount,
+                    first_visible: tab.first_visible,
+                    locked: tab.locked,
+                })
+            });
+            dropped += count - tabs.len();
+            if tabs.is_empty() {
+                removed.push(slot);
+            }
+            let view_mode = match panel.view_mode {
+                StoredViewMode::Details => SavedViewMode::Details,
+                StoredViewMode::Grid { tile_px } => SavedViewMode::Grid { tile_px },
+            };
+            (!tabs.is_empty()).then_some(PanelSnapshot {
+                tabs,
+                active_tab,
+                view_mode,
+            })
+        },
+    );
+    let layout = if let Some(mut layout) = split {
+        for index in removed.into_iter().rev() {
+            layout.remove(index);
+        }
+        layout
+    } else {
+        PanelLayout::columns(panels.len())
+    };
     let session = (!panels.is_empty()).then_some(SessionSnapshot {
         layout,
         panels,
@@ -449,6 +464,21 @@ mod tests {
                 dir: "/selected".into()
             }]
         );
+    }
+
+    #[test]
+    fn dropping_a_panel_keeps_the_surviving_split() {
+        use file_explorer_core::layout::SplitAxis;
+        let mut snapshot = session("/chosen".into());
+        snapshot.panels.push(snapshot.panels[0].clone());
+        snapshot.layout = PanelLayout::columns(2);
+        assert!(snapshot.layout.split(1, 2, SplitAxis::Down));
+        assert!(snapshot.layout.adjust(2, 89));
+        let mut stored = StoredSession::encode(&snapshot).unwrap();
+        stored.panels[0].tabs.fill(Value::Null);
+        let (restored, _) = decode_session(stored).unwrap();
+        snapshot.layout.remove(0);
+        assert_eq!(restored.unwrap().layout, snapshot.layout);
     }
 
     #[test]

@@ -79,7 +79,7 @@ impl TopHits {
     pub fn new(query: &str, limit: usize) -> Self {
         Self {
             needle: query.trim().to_lowercase(),
-            limit: limit.max(1),
+            limit,
             hits: Vec::new(),
             limited: false,
         }
@@ -87,6 +87,10 @@ impl TopHits {
 
     pub fn consider(&mut self, candidate: SearchCandidate) {
         if let Some(score) = score(&self.needle, &candidate) {
+            if self.limit == 0 {
+                self.limited = true;
+                return;
+            }
             self.hits.push(SearchHit { candidate, score });
             if self.hits.len() >= self.limit.saturating_mul(2) {
                 self.trim();
@@ -94,10 +98,16 @@ impl TopHits {
         }
     }
 
-    pub fn merge(&mut self, other: Self) {
+    /// Merge ranking batches for the same normalized query and result limit.
+    /// Returns an error before changing this batch if either parameter differs.
+    pub fn merge(&mut self, other: Self) -> Result<(), &'static str> {
+        if self.needle != other.needle || self.limit != other.limit {
+            return Err("incompatible search batches");
+        }
         self.limited |= other.limited;
         self.hits.extend(other.hits);
         self.trim();
+        Ok(())
     }
 
     fn trim(&mut self) {
@@ -159,6 +169,17 @@ fn compare_hits(a: &SearchHit, b: &SearchHit) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_limit_and_incompatible_merges_preserve_the_result_contract() {
+        let mut top = TopHits::new("one", 0);
+        top.consider(candidate("one"));
+        assert!(top.merge(TopHits::new("one", 1)).is_err());
+        assert!(top.merge(TopHits::new("other", 0)).is_err());
+        assert!(top.merge(TopHits::new(" ONE ", 0)).is_ok());
+        let (hits, limited) = top.finish();
+        assert!(limited && hits.is_empty());
+    }
 
     fn candidate(rel_path: &str) -> SearchCandidate {
         let (parent_rel, file_name) = rel_path.rsplit_once('/').unwrap_or(("", rel_path));

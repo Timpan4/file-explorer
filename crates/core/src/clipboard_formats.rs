@@ -77,7 +77,15 @@ fn encode_uri(path: &Path, out: &mut Vec<u8>) {
     out.extend_from_slice(b"file://");
     #[cfg(windows)]
     out.push(b'/');
-    for &byte in path.as_os_str().as_encoded_bytes() {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    #[cfg(windows)]
+    let bytes = if matches!(bytes, [b'a'..=b'z' | b'A'..=b'Z', b':', b'/' | b'\\', ..]) {
+        out.extend_from_slice(&bytes[..2]);
+        &bytes[2..]
+    } else {
+        bytes
+    };
+    for &byte in bytes {
         #[cfg(windows)]
         let byte = if byte == b'\\' { b'/' } else { byte };
         if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
@@ -248,6 +256,7 @@ mod tests {
         ] {
             assert!(file_uri(Path::new(path)).is_err(), "{path}");
         }
+        assert_eq!(file_uri(Path::new(r"C:\a b")).unwrap(), "file:///C:/a%20b");
         let drive = temp_path("å.txt");
         assert_eq!(
             decode_uri(file_uri(&drive).unwrap().as_bytes()),

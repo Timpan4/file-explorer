@@ -43,11 +43,19 @@ impl From<ConflictChoice> for ConflictResolution {
 
 /// Remembers a job-wide conflict choice. Duplicate starts with Keep Both.
 #[derive(Debug)]
-pub struct ConflictPolicy(Option<ConflictChoice>);
+pub struct ConflictPolicy {
+    common: Option<ConflictChoice>,
+    merge: bool,
+    replace: bool,
+}
 
 impl ConflictPolicy {
     pub fn new(kind: TransferKind) -> Self {
-        Self((kind == TransferKind::Duplicate).then_some(ConflictChoice::KeepBoth))
+        Self {
+            common: (kind == TransferKind::Duplicate).then_some(ConflictChoice::KeepBoth),
+            merge: false,
+            replace: false,
+        }
     }
 
     /// A remembered merge does not answer a file collision, or vice versa.
@@ -60,7 +68,13 @@ impl ConflictPolicy {
             matches!(choice, ConflictChoice::Skip | ConflictChoice::KeepBoth)
                 || Some(choice) == extra
         };
-        if let Some(choice) = self.0.filter(|&choice| offered(choice)) {
+        if let Some(choice) = self.common {
+            return choice;
+        }
+        if let Some(choice) = extra
+            && ((choice == ConflictChoice::Merge && self.merge)
+                || (choice == ConflictChoice::Replace && self.replace))
+        {
             return choice;
         }
         let resolution = prompt();
@@ -68,7 +82,11 @@ impl ConflictPolicy {
             return ConflictChoice::Skip;
         }
         if resolution.apply_to_remaining {
-            self.0 = Some(resolution.choice);
+            match resolution.choice {
+                ConflictChoice::Merge => self.merge = true,
+                ConflictChoice::Replace => self.replace = true,
+                choice => self.common = Some(choice),
+            }
         }
         resolution.choice
     }
@@ -223,6 +241,16 @@ mod tests {
         assert_eq!(policy.choose_for(Some(Merge), || all(Replace)), Skip);
         assert_eq!(policy.choose_for(Some(Replace), || Skip.into()), Skip);
         assert_eq!(policy.choose_for(Some(Merge), || all(Merge)), Merge);
+        let mut both = ConflictPolicy::new(TransferKind::Move);
+        for choice in [Merge, Replace] {
+            assert_eq!(both.choose_for(Some(choice), || all(choice)), choice);
+        }
+        for choice in [Merge, Replace] {
+            assert_eq!(
+                both.choose_for(Some(choice), || panic!("forgot {choice:?}")),
+                choice
+            );
+        }
         assert_eq!(policy.choose_for(None, || all(Replace)), Skip);
         assert_eq!(policy.choose_for(Some(Replace), || Skip.into()), Skip);
         assert_eq!(

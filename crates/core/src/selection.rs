@@ -51,15 +51,15 @@ impl Selection {
         let mut next = self.clone();
         let mut first = None;
         for entry in entries {
-            if toggle && next.selected.remove(&entry) {
+            if toggle && self.selected.contains(&entry) {
+                next.selected.remove(&entry);
                 if next.cursor == Some(entry) {
                     next.cursor = None;
                 }
                 if next.anchor == Some(entry) {
                     next.anchor = None;
                 }
-            } else {
-                next.selected.insert(entry);
+            } else if next.selected.insert(entry) || !toggle {
                 first.get_or_insert(entry);
                 next.cursor = Some(entry);
             }
@@ -214,8 +214,8 @@ impl Selection {
         }
     }
 
-    /// Selects the entry whose raw name is `name`, if present. Used after create and
-    /// rename.
+    /// Select the matching subset of names. Return false and leave the
+    /// selection unchanged when none match.
     pub fn select_names(&mut self, entries: &[Entry], names: &[std::ffi::OsString]) -> bool {
         let wanted: HashSet<_> = names.iter().collect();
         let indices: Vec<_> = entries
@@ -232,6 +232,7 @@ impl Selection {
         true
     }
 
+    /// Select the raw name after creating or renaming an entry.
     pub fn select_name(&mut self, entries: &[Entry], name: &OsStr) -> bool {
         match entries.iter().position(|entry| entry.raw_name == name) {
             Some(index) => {
@@ -247,6 +248,15 @@ impl Selection {
 mod tests {
     use super::*;
     use crate::EntryKind;
+    #[test]
+    fn marquee_toggles_a_repeated_row_only_once() {
+        let mut start = Selection::default();
+        start.select_only(7);
+        assert_eq!(
+            start.rectangle([7, 7, 2, 3, 2], true),
+            start.rectangle([7, 2, 3], true)
+        );
+    }
 
     const ROWS: [u32; 5] = [4, 2, 0, 1, 3];
 
