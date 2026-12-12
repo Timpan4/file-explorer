@@ -78,7 +78,7 @@ pending=''
 incomplete=''
 scratch=$(mktemp -d)
 rollback=false
-declare -A attempted=() before=() restoring=()
+declare -A attempted=() before=() restoring=() planned=()
 cleanup(){
     local status=$?
     trap - EXIT
@@ -138,6 +138,61 @@ unchanged(){
         return 1
     fi
 }
+# New paths must still be free when the rename runs. GNU mv -n can
+# report success for a skipped rename, so check the source as well.
+move_new(){
+    mv -nT -- "$1" "$2" && [[ ! -e $1 && ! -L $1 ]]
+}
+publish(){
+    local file=$1 expected=$2 planned=$3 held directory
+    if [[ -n $pending ]] && ! unchanged "$pending" "$planned"; then
+        echo "Prepared contents for $file do not match the installation plan" >&2
+        return 1
+    fi
+    unchanged "$file" "$expected" || return 1
+    if "$rollback" && [[ ! ${restoring[$file]+yes} ]]; then attempted["$file"]=1; fi
+    if [[ $expected == absent ]]; then
+        move_new "$pending" "$file" || return 1
+        pending=''
+        return 0
+    fi
+    # From the rename onwards the temporary path may contain a user's
+    # edited original. Never let the EXIT trap remove it unconditionally.
+    if [[ -n $pending ]]; then
+        held=$pending
+        pending=''
+        if ! mv --exchange --no-copy -T -- "$held" "$file"; then
+            if unchanged "$held" "$planned"; then rm -f -- "$held"; fi
+            return 1
+        fi
+    else
+        directory=$(mktemp -d "$(dirname "$file")/.explorer-retire.XXXXXXXX") || return 1
+        held=$directory/original
+        if ! move_new "$file" "$held"; then
+            rmdir -- "$directory" || echo "Check $directory for $file" >&2
+            return 1
+        fi
+    fi
+    if unchanged "$held" "$expected"; then
+        rm -- "$held" || return 1
+        if [[ -n ${directory:-} ]]; then rmdir -- "$directory" || return 1; fi
+        return 0
+    fi
+
+    if [[ -n ${directory:-} ]]; then
+        if move_new "$held" "$file"; then
+            rmdir -- "$directory"
+            echo "Kept a concurrent change to $file" >&2
+            return 1
+        fi
+    elif unchanged "$file" "$planned" && mv --exchange --no-copy -T -- "$held" "$file" && unchanged "$held" "$planned"; then
+        rm -- "$held"
+        echo "Kept a concurrent change to $file" >&2
+        return 1
+    fi
+    echo "Another edit was made to $file. Preserved the displaced entry at $held" >&2
+    return 1
+}
 restore_files(){
     local file old failed=false
     for file in "${changed[@]}"; do
@@ -150,19 +205,8 @@ restore_files(){
             echo "Missing backup for $file" >&2
             return 1
         fi
-        if ! unchanged "$file" "${restoring[$file]}"; then
+        if ! publish "$file" "${restoring[$file]}" "${before[$file]}"; then
             if [[ -n $pending ]]; then rm -f -- "$pending"; pending=''; fi
-            if "$rollback"; then continue; fi
-            return 1
-        fi
-        if [[ -n $pending ]]; then
-            if ! mv -T -- "$pending" "$file"; then
-                "$rollback" || return 1
-                failed=true
-                rm -f -- "$pending"
-            fi
-            pending=''
-        elif ! rm -f -- "$file"; then
             "$rollback" || return 1
             failed=true
         fi
@@ -191,6 +235,7 @@ prepare_restore(){
         else
             echo "Missing original $file" >&2; exit 1
         fi
+        before["$file"]=$original
         recorded=$original
         # Older backup manifests stored only the content digest.
         if [[ ! -f $backup/format ]];then recorded=${original%%:*};fi
@@ -383,21 +428,36 @@ if [[ $mode != --stage ]];then
         file=$config/$name
         if [[ $name == cosmic-* && ! ${before[$file]+yes} ]]; then continue; fi
         input=/dev/null
-        if [[ -f $backup$file ]]; then input=$backup$file; fi
+        permissions=600
+        if [[ -f $backup$file ]]; then
+            input=$backup$file
+            permissions=$(stat -c %a -- "$input")
+        fi
         awk '
+            BEGIN { handler="dev.file-explorer.desktop" }
             /^[[:space:]]*\[/ { defaults = 0 }
             /^[[:space:]]*\[Default Applications\][[:space:]]*$/ {
                 defaults = 1
-                found = 1
-                print
-                print "inode/directory=dev.file-explorer.desktop"
+                header = NR
+            }
+            defaults && /^[[:space:]]*inode\/directory[[:space:]]*=/ {
+                n=split(substr($0,index($0,"=")+1),list,";")
+                for (j=1; j<=n; ++j) {
+                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", list[j])
+                    if (list[j] != "" && list[j] != handler) fallback=fallback ";" list[j]
+                }
                 next
             }
-            defaults && /^[[:space:]]*inode\/directory[[:space:]]*=/ { next }
-            { print }
-            END { if (!found) print "[Default Applications]\ninode/directory=dev.file-explorer.desktop" }
+            { lines[NR]=$0 }
+            END {
+                for (i=1; i<=NR; ++i) {
+                    if (i in lines) print lines[i]
+                    if (i == header) print "inode/directory=" handler fallback
+                }
+                if (!header) print "[Default Applications]\ninode/directory=" handler
+            }
         ' "$input" > "$scratch/$name"
-        add_file "$scratch/$name" "$file" 600
+        add_file "$scratch/$name" "$file" "$permissions"
     done
     # Older builds need to be able to read their pre-upgrade session again.
     # Keep a copy without changing any Explorer state during installation.
@@ -410,6 +470,7 @@ if [[ $mode != --stage ]];then
     xdg-mime query default inode/directory > "$backup/previous-handler" || true
     for i in "${!sources[@]}"; do
         digest=$(file_state "${sources[i]}" "${modes[i]}")
+        planned["${destinations[i]}"]=$digest
         printf '%s\t%s\n' "$digest" "${destinations[i]}" >> "$backup/after.tmp"
     done
     for file in "${retire[@]}"; do
@@ -420,9 +481,7 @@ if [[ $mode != --stage ]];then
     echo "Backup: $backup"
     rollback=true
     for file in "${retire[@]}"; do
-        unchanged "$file" "${before[$file]}"
-        attempted["$file"]=1
-        rm -- "$file"
+        publish "$file" "${before[$file]}" absent
     done
 fi
 for i in "${!sources[@]}"; do
@@ -431,11 +490,11 @@ for i in "${!sources[@]}"; do
     pending=$(mktemp "$(dirname "$file")/.explorer-install.XXXXXXXX")
     install -m "${modes[i]}" "${sources[i]}" "$pending"
     if [[ $mode != --stage ]]; then
-        unchanged "$file" "${before[$file]}"
-        attempted["$file"]=1
+        publish "$file" "${before[$file]}" "${planned[$file]}"
+    else
+        move_new "$pending" "$file"
+        pending=''
     fi
-    mv -T -- "$pending" "$file"
-    pending=''
 done
 update_entries
 if [[ $mode == --stage ]];then

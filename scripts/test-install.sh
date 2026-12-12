@@ -32,16 +32,18 @@ cp /usr/bin/true "$executable"
 printf 'original session\n' > "$XDG_STATE_HOME/file-explorer/session.json"
 printf '[preferred]\ndefault=cosmic;gtk;\norg.freedesktop.impl.portal.FileChooser=custom;fileexplorer;cosmic;*;fileexplorer;\norg.freedesktop.impl.portal.Secret=custom;\n' > "$portal"
 printf '[Desktop Entry]\nType=Application\nName=Old\nExec=%s %%F\nMimeType=inode/directory;\n' "$executable" > "$previous"
-printf '[Default Applications]\ninode/directory=file-explorer.desktop\ntext/plain=untouched.desktop\n' > "$XDG_CONFIG_HOME/mimeapps.list"
+printf '[Default Applications]\ninode/directory=file-explorer.desktop;dev.file-explorer.desktop;other.desktop;\ntext/plain=untouched.desktop\n' > "$XDG_CONFIG_HOME/mimeapps.list"
 specific=$XDG_CONFIG_HOME/cosmic-mimeapps.list
 printf '[Default Applications]\ninode/directory=file-explorer.desktop\ntext/plain=cosmic.desktop\n' > "$specific"
+chmod 600 "$specific"
+chmod 640 "$XDG_CONFIG_HOME/mimeapps.list"
 test "$(xdg-mime query default inode/directory)" = file-explorer.desktop
 bash scripts/install-cosmic.sh --install
 backups=("$XDG_STATE_HOME"/file-explorer/installations/before.*)
 test "${#backups[@]}" = 1
 backup=${backups[0]}
 cmp /usr/bin/true "$backup$executable"
-grep -Fxq 'inode/directory=dev.file-explorer.desktop' "$specific"
+grep -Fxq 'inode/directory=dev.file-explorer.desktop;file-explorer.desktop' "$specific"
 grep -Fxq 'text/plain=cosmic.desktop' "$specific"
 grep -Fxq 'inode/directory=file-explorer.desktop' "$backup$specific"
 cmp "$EXPLORER_BIN" "$executable"
@@ -53,6 +55,8 @@ grep -Fxq 'org.freedesktop.impl.portal.FileChooser=custom;fileexplorer;cosmic;*;
 grep -Fxq 'org.freedesktop.impl.portal.FileChooser=fileexplorer;custom;cosmic;*;' "$portal"
 test "$(grep -c '^org.freedesktop.impl.portal.FileChooser=' "$portal")" = 1
 grep -Fxq 'org.freedesktop.impl.portal.Secret=custom;' "$portal"
+test "$(stat -c %a "$XDG_CONFIG_HOME/mimeapps.list")" = 640
+grep -Fxq 'inode/directory=dev.file-explorer.desktop;file-explorer.desktop;other.desktop' "$XDG_CONFIG_HOME/mimeapps.list"
 grep -Fxq 'text/plain=untouched.desktop' "$XDG_CONFIG_HOME/mimeapps.list"
 test "$(xdg-mime query default inode/directory)" = dev.file-explorer.desktop
 gio mime inode/directory | sed -n '1p' | grep -q dev.file-explorer.desktop
@@ -91,7 +95,7 @@ STUB
 chmod +x "$fixture/fail/mv"
 if PATH="$fixture/fail:$PATH" bash scripts/install-cosmic.sh --restore "$backup"; then exit 1;fi
 cmp /usr/bin/true "$executable"
-grep -Fxq 'inode/directory=dev.file-explorer.desktop' "$specific"
+grep -Fxq 'inode/directory=dev.file-explorer.desktop;file-explorer.desktop' "$specific"
 rm "$fixture/fail/mv"
 bash scripts/install-cosmic.sh --restore "$backup"
 cmp /usr/bin/true "$executable"
@@ -122,6 +126,36 @@ test ! -e "$XDG_CONFIG_HOME/autostart/dev.file-explorer.Service.desktop"
 rm "$fixture/fail/install"
 echo 'Concurrent preference change survived, earlier replacements rolled back'
 
+# Change the prepared copy between manifest generation and publication.
+cat > "$fixture/fail/install" <<'STUB'
+#!/usr/bin/env bash
+/usr/bin/install "$@" || exit 1
+printf 'changed build\n' >> "${!#}"
+STUB
+chmod +x "$fixture/fail/install"
+if PATH="$fixture/fail:$PATH" bash scripts/install-cosmic.sh --install > "$fixture/plan" 2>&1; then exit 1; fi
+grep -Fq 'do not match the installation plan' "$fixture/plan"
+cmp /usr/bin/true "$executable"
+rm "$fixture/fail/install"
+
+# The editor replaces the file inside mv, after the last preflight check.
+cat > "$fixture/fail/mv" <<'STUB'
+#!/usr/bin/env bash
+if [[ ${!#} == "$XDG_CONFIG_HOME/mimeapps.list" && ! -e $HOME/late-edit ]]; then
+    touch "$HOME/late-edit"
+    printf '# last moment edit\n' >> "${!#}"
+fi
+exec /usr/bin/mv "$@"
+STUB
+chmod +x "$fixture/fail/mv"
+if PATH="$fixture/fail:$PATH" bash scripts/install-cosmic.sh --install > "$fixture/late-log" 2>&1; then exit 1; fi
+grep -Fq 'Kept a concurrent change' "$fixture/late-log"
+grep -Fxq '# last moment edit' "$XDG_CONFIG_HOME/mimeapps.list"
+cmp /usr/bin/true "$executable"
+cmp "$portal" "$backup$portal"
+rm "$fixture/fail/mv"
+echo 'Verified prepared contents and preserved a change during publication'
+
 # Identical bytes with different permissions are still a change to undo.
 cp "$EXPLORER_BIN" "$executable"
 chmod 700 "$executable"
@@ -132,7 +166,7 @@ bash scripts/install-cosmic.sh --install > "$fixture/reinstalled"
 same=$(sed -n 's/^Backup: //p' "$fixture/reinstalled")
 cmp "$specific" "$same$specific"
 cmp "$executable" "$same$executable"
-test "$(stat -c %a "$specific")" = 600
+test "$(stat -c %a "$specific")" = 644
 test "$(stat -c %a "$executable")" = 755
 bash scripts/install-cosmic.sh --restore "$same"
 test "$(stat -c %a "$specific")" = 644
@@ -228,7 +262,11 @@ done
 printf '[preferred]\ndefault=gnome;\n' > "$fixture/system1/xdg-desktop-portal/gnome-portals.conf"
 export XDG_CURRENT_DESKTOP=GNOME:COSMIC
 for expected in system1 system2 data1; do
-    bash scripts/install-cosmic.sh --stage "$fixture/stage-$expected"
+    runner=()
+    if [[ $expected == data1 && -d /etc/xdg-desktop-portal ]]; then
+        runner=(bwrap --ro-bind / / --bind "$fixture" "$fixture" --tmpfs /etc/xdg-desktop-portal --)
+    fi
+    "${runner[@]}" bash scripts/install-cosmic.sh --stage "$fixture/stage-$expected"
     grep -Fxq "default=$expected;" "$fixture/stage-$expected/.config/xdg-desktop-portal/cosmic-portals.conf"
     rm -f -- "$fixture/$expected/xdg-desktop-portal/"*portals.conf
 done
