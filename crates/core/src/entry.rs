@@ -106,16 +106,26 @@ impl Entry {
         }
     }
 
-    /// Keeps computed directory sizes visible while refreshing the same folder.
+    /// Carry sizes only after the new metadata pass has verified the directory identity.
     pub fn carry_dir_sizes(previous: &[Entry], next: &mut [Entry]) {
         let by_name: HashMap<_, _> = previous
             .iter()
             .filter(|entry| entry.kind == EntryKind::Directory)
-            .filter_map(|entry| Some((entry.raw_name.as_os_str(), entry.dir_size?)))
+            .filter_map(|entry| {
+                Some((
+                    entry.raw_name.as_os_str(),
+                    (entry.identity?, entry.dir_size?),
+                ))
+            })
             .collect();
         for entry in next {
             if entry.kind == EntryKind::Directory && entry.dir_size.is_none() {
-                entry.dir_size = by_name.get(entry.raw_name.as_os_str()).copied();
+                entry.dir_size =
+                    by_name
+                        .get(entry.raw_name.as_os_str())
+                        .and_then(|&(identity, size)| {
+                            (entry.identity == Some(identity)).then_some(size)
+                        });
             }
         }
     }
@@ -179,7 +189,14 @@ mod tests {
             bytes: 42,
             partial: true,
         });
+        let id = EntryIdentity {
+            dev: 2,
+            ino: 1,
+            birth: None,
+        };
+        old.identity = Some(id);
         let mut replaced = Entry::new("replaced", EntryKind::Directory);
+        replaced.identity = Some(id);
         replaced.dir_size = old.dir_size;
         let mut next = [
             Entry::new("dir", EntryKind::Directory),
@@ -187,6 +204,12 @@ mod tests {
             Entry::new("new", EntryKind::Directory),
         ];
         let size = old.dir_size;
+        next[0].identity = Some(id);
+        next[1].identity = Some(id);
+        let mut replacement = [Entry::new("dir", EntryKind::Directory)];
+        replacement[0].identity = Some(EntryIdentity { ino: 2, ..id });
+        Entry::carry_dir_sizes(std::slice::from_ref(&old), &mut replacement);
+        assert_eq!(replacement[0].dir_size, None);
         Entry::carry_dir_sizes(&[old, replaced], &mut next);
         assert_eq!(next.map(|entry| entry.dir_size), [size, None, None]);
     }

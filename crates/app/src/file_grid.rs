@@ -63,6 +63,25 @@ pub struct GridLayout {
     inset: f32,
 }
 
+/// Compact hit ranges for drag selection. Equality is constant time even
+/// when the rectangle covers the entire listing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct HitRange {
+    pub first: usize,
+    pub last: usize,
+    pub columns: usize,
+    pub left: usize,
+    pub right: usize,
+}
+
+impl HitRange {
+    pub fn positions(self, len: usize) -> impl Iterator<Item = usize> {
+        (self.first..=self.last)
+            .flat_map(move |row| (self.left..=self.right).map(move |col| row * self.columns + col))
+            .take_while(move |&i| i < len)
+    }
+}
+
 impl GridLayout {
     pub fn fit(width: Pixels, density: GridDensity) -> Self {
         let tile = f32::from(density.tile_px());
@@ -88,6 +107,32 @@ impl GridLayout {
         left + self.tile - GAP
     }
 
+    pub(crate) fn intersect(self, rect: gpui_kit::Bounds<Pixels>, len: usize) -> Option<HitRange> {
+        let left = f32::from(rect.left()) - PADDING - self.inset;
+        let right = f32::from(rect.right()) - PADDING - self.inset;
+        let top = f32::from(rect.top()) - PADDING;
+        let bottom = f32::from(rect.bottom()) - PADDING;
+        let height = self.row_height();
+        let stride = self.tile + GAP;
+        let first_col = ((left - self.tile) / stride).ceil() as usize;
+        let last_col = ((right / stride).floor() as usize).min(self.cols - 1);
+        if len == 0 || bottom < 0. || right < 0. || first_col > last_col {
+            return None;
+        }
+        let first = ((top - (height - GAP)) / height).ceil() as usize;
+        let last = ((bottom / height).floor() as usize).min((len - 1) / self.cols);
+        if first > last || first * self.cols + first_col >= len {
+            return None;
+        }
+        Some(HitRange {
+            first,
+            last,
+            columns: self.cols,
+            left: first_col,
+            right: last_col,
+        })
+    }
+
     /// Edge of the square picture area inside a tile.
     fn picture_edge(&self) -> f32 {
         self.tile - 2.0 * (BORDER_WIDTH + TILE_PADDING)
@@ -110,10 +155,14 @@ pub(crate) fn body(
     cx: &App,
 ) -> AnyElement {
     let state = pane.read(cx);
-    if let LoadState::Failed(message) = state.load_state() {
+    if let LoadState::Failed(message) = state.load_state()
+        && state.rows().is_empty()
+    {
         return empty_message(message.clone(), cx);
     }
     let target = DropTarget {
+        owner: pane.entity_id(),
+        generation: state.selection_scope(),
         panel: interactions.panel.clone(),
         directory: state.dir().to_path_buf(),
         list_pane: Some(pane.entity_id()),
@@ -132,6 +181,7 @@ pub(crate) fn body(
         let row_count = state.rows().len().div_ceil(layout.cols);
         let pane = pane.clone();
         let thumbnails = thumbnails.clone();
+        let viewport = Pane::viewport(&pane, scroll, layout.cols);
         uniform_list("file-grid-rows", row_count, move |range, window, cx| {
             let max_edge = layout.max_edge(window);
             let chrome = TileChrome {
@@ -198,6 +248,7 @@ pub(crate) fn body(
                 })
                 .collect()
         })
+        .with_decoration(viewport)
         .track_scroll(scroll)
         .size_full()
         .p(px(PADDING))
@@ -248,10 +299,8 @@ fn tile(
     let entry = &state.entries()[entry_index as usize];
     let selected = state.selection().is_selected(entry_index);
     let cursor = state.selection().cursor() == Some(entry_index);
-    let cut = interactions
-        .clipboard
-        .read(cx)
-        .is_cut(&state.entry_path(entry_index));
+    let path = state.entry_path(entry_index);
+    let cut = interactions.clipboard.read(cx).is_cut(&path);
     let theme = cx.theme();
     let (layout, glass) = (chrome.layout, chrome.glass);
     let edge = layout.picture_edge();
@@ -286,6 +335,7 @@ fn tile(
                     .gap_1()
                     .h(px(NAME_HEIGHT))
                     .child(div().min_w_0().truncate().child(entry.name.clone()))
+                    .children(crate::file_list::git_marker(pane, entry, cx))
                     .when(link, |el| {
                         el.child(
                             Icon::new(IconName::ExternalLink)
@@ -346,7 +396,7 @@ fn tile(
             }
         })
         .when(entry.hidden, |el| el.opacity(0.6));
-    bind_entry(element, pane, position, entry_index, interactions, cx)
+    bind_entry(element, pane, position, entry_index, path, interactions, cx)
         .child(
             div()
                 .flex()
@@ -398,6 +448,29 @@ fn thumbnail_card(image: Arc<RenderImage>, edge: f32, chrome: &TileChrome) -> An
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marquee_skips_gutters_and_only_visits_intersecting_columns() {
+        use gpui_kit::{Bounds, point, size};
+        let layout = GridLayout {
+            cols: 5,
+            tile: 100.,
+            inset: 20.,
+        };
+        let sweep = |left, width| {
+            let at = point(px(left + PADDING + layout.inset), px(PADDING));
+            layout
+                .intersect(Bounds::new(at, size(px(width), px(1000.))), 12)
+                .into_iter()
+                .flat_map(|hits| hits.positions(12))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sweep(-12., 10.), Vec::<usize>::new());
+        assert!(sweep(100. + GAP / 2., 0.).is_empty());
+        assert!(sweep(5. * (100. + GAP), 40.).is_empty());
+        assert_eq!(sweep(100., GAP), [0, 1, 5, 6, 10, 11]);
+        assert_eq!(sweep(2. * (100. + GAP), 1.), [2, 7]);
+    }
 
     #[test]
     fn layout_counts_whole_tiles_inside_the_padding() {

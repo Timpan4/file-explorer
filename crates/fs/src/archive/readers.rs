@@ -1,6 +1,10 @@
+#[cfg(target_os = "linux")]
+mod export;
 use super::index::{Separators, safe_member_path, skip_member};
 use super::{Format, Index};
 use crate::CancelFlag;
+#[cfg(target_os = "linux")]
+pub(super) use export::unpack;
 use file_explorer_core::{EntryKind, Metadata};
 use flate2::read::MultiGzDecoder;
 use lzma_rust2::XzReader;
@@ -12,10 +16,14 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, UNIX_EPOCH};
 
 const READ_CHUNK: usize = 1024 * 1024;
-const ENTRY_LIMIT: usize = 1_000_000;
+#[cfg(target_os = "linux")]
+pub(super) const PATH_BYTES_LIMIT: usize = 4096;
+#[cfg(target_os = "linux")]
+pub(super) const DEPTH_LIMIT: usize = 128;
+pub(super) const ENTRY_LIMIT: usize = 1_000_000;
 // A streaming decoder must visit every TAR body to find the next header. Allow
 // multi-gigabyte backups while bounding the work one browse can do.
-const DECODED_LIMIT: u64 = 16 * 1024 * 1024 * 1024;
+pub(super) const DECODED_LIMIT: u64 = 16 * 1024 * 1024 * 1024;
 
 pub(super) struct Limits {
     pub entries: usize,
@@ -220,6 +228,7 @@ struct TarStream<'a, R> {
     end: Option<u64>,
     since_seek: u64,
     record_limit: u64,
+    body: Option<&'a std::cell::Cell<u64>>,
 }
 
 impl<'a, R: Read> TarStream<'a, R> {
@@ -232,6 +241,7 @@ impl<'a, R: Read> TarStream<'a, R> {
             end: None,
             since_seek: 0,
             record_limit: RECORD_LIMIT,
+            body: None,
         }
     }
 
@@ -246,6 +256,22 @@ impl<'a, R: Read> TarStream<'a, R> {
 impl<R: Read> Read for TarStream<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         cancellation_error(self.cancel)?;
+        // Only the export path reads member bodies. It grants the exact
+        // declared byte count after the parser returns a validated header.
+        if let Some(body) = self.body
+            && body.get() > 0
+        {
+            let max = usize::try_from(body.get())
+                .unwrap_or(usize::MAX)
+                .min(buf.len());
+            let n = self.inner.read(&mut buf[..max])?;
+            body.set(body.get() - n as u64);
+            if body.get() == 0 {
+                self.since_seek = 0;
+            }
+            self.position += n as u64;
+            return Ok(n);
+        }
         // One header block plus one record, and one byte to detect an overrun.
         let allowed = (BLOCK + self.record_limit).saturating_sub(self.since_seek) + 1;
         let request = buf
@@ -293,8 +319,8 @@ impl<R: Read> Seek for TarStream<'_, R> {
     }
 }
 
-fn seek_forward(
-    reader: &mut DecodedReader<'_, CancelReader<'_, BufReader<File>>>,
+fn seek_forward<R: Read + Seek>(
+    reader: &mut DecodedReader<'_, CancelReader<'_, BufReader<R>>>,
     amount: u64,
 ) -> io::Result<()> {
     let amount = i64::try_from(amount)

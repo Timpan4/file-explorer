@@ -461,3 +461,101 @@ fn follows_the_active_panel_and_tab(cx: &mut TestAppContext) {
         Some(dir.path().join("notes.txt"))
     );
 }
+
+#[gpui_kit::test]
+fn inspector_execute_toggle_does_not_change_a_replacement(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = sample_folder();
+    let file = dir.path().join("notes.txt");
+    let (ws, cx) = open(cx, dir.path());
+    cx.simulate_resize(size(px(1150.), px(880.)));
+    cx.simulate_keystrokes("down down ctrl-i");
+    cx.run_until_parked();
+    assert_eq!(shown_path(&ws, cx), Some(file.clone()));
+    let toggle = cx.debug_bounds("toggle-owner-execute").unwrap();
+    fs::rename(&file, dir.path().join("moved")).unwrap();
+    fs::write(&file, b"new").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    cx.simulate_click(toggle.center(), Modifiers::none());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert!(ws.read(cx).overlay_open());
+        assert!(!ws.read(cx).file_operations().read(cx).is_busy());
+    });
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[gpui_kit::test]
+async fn checksum_follows_one_entry_and_drops_on_navigation(cx: &mut TestAppContext) {
+    let dir = sample_folder();
+    fs::write(dir.path().join("notes.txt"), "abc").unwrap();
+    let (workspace, cx) = open(cx, dir.path());
+    cx.simulate_keystrokes("down down ctrl-alt-h");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let inspector = workspace.read(cx).inspector().unwrap().read(cx);
+        assert_eq!(
+            inspector.checksum(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+    });
+    cx.update(|_, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("kept".into())));
+    fs::write(dir.path().join("notes.txt"), "changed contents").unwrap();
+    cx.simulate_keystrokes("ctrl-alt-h");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("kept")
+        );
+        assert!(
+            workspace
+                .read(cx)
+                .inspector()
+                .unwrap()
+                .read(cx)
+                .checksum()
+                .is_none()
+        );
+    });
+    cx.simulate_keystrokes("f5");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-alt-h");
+    cx.run_until_parked();
+    assert_eq!(
+        shown_path(&workspace, cx),
+        Some(dir.path().join("notes.txt"))
+    );
+    cx.update(|_, cx| {
+        assert_eq!(
+            workspace.read(cx).inspector().unwrap().read(cx).checksum(),
+            Some("e4078bc2d702296df11a8d0e26ef334e7d25eab72a88f5c36036136c8cec0349")
+        )
+    });
+    cx.update(|window, cx| {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("still here".into()));
+        for key in ["ctrl-alt-h", "down"] {
+            window.dispatch_keystroke(gpui_kit::Keystroke::parse(key).unwrap(), cx);
+        }
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+            Some("still here")
+        )
+    });
+    assert_eq!(
+        shown_path(&workspace, cx),
+        Some(dir.path().join("other.txt"))
+    );
+    cx.update(|_, cx| {
+        let inspector = workspace.read(cx).inspector().unwrap().read(cx);
+        assert_eq!(inspector.checksum(), None);
+    });
+}

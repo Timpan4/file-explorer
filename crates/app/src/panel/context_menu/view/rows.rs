@@ -24,7 +24,7 @@ impl SearchMenu {
         let (rows, active, scroll) = if in_submenu {
             (
                 &self.rows.submenu,
-                self.submenu_active,
+                self.submenu_active.or(self.submenu_requested),
                 &self.submenu_scroll,
             )
         } else {

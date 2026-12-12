@@ -13,13 +13,20 @@ pub(crate) const MAX_NAME_ATTEMPTS: u32 = 10_000;
 /// Returns the created name. `create_dir` fails atomically on an existing name, so a
 /// concurrent creator just pushes us to the next number.
 pub fn create_folder(parent: &Path) -> Result<String, FsError> {
+    create_folder_with(parent, |path| fs::create_dir(path))
+}
+
+pub(crate) fn create_folder_with(
+    parent: &Path,
+    mut create: impl FnMut(&Path) -> std::io::Result<()>,
+) -> Result<String, FsError> {
     for attempt in 1..=MAX_NAME_ATTEMPTS {
         let name = if attempt == 1 {
             NEW_FOLDER_NAME.to_string()
         } else {
             format!("{NEW_FOLDER_NAME} {attempt}")
         };
-        match fs::create_dir(parent.join(&name)) {
+        match create(&parent.join(&name)) {
             Ok(()) => return Ok(name),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error.into()),

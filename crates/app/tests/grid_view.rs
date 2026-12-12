@@ -226,4 +226,5 @@ fn leaving_a_folder_cancels_its_pending_thumbnails(cx: &mut TestAppContext) {
 
     cx.run_until_parked();
     assert_eq!(thumbnail(cx), (0, false));
+    assert_eq!(view_mode(cx, &workspace), ViewMode::Details);
 }

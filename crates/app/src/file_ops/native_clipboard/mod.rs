@@ -109,8 +109,9 @@ impl Source {
 }
 
 trait Adapter: Send + Sync {
-    fn offer(&self, source: Source, initial: Arc<ClipboardPayloads>) -> bool;
+    fn offer(&self, source: Source, initial: Arc<ClipboardPayloads>) -> oneshot::Receiver<()>;
     fn available(&self) -> bool;
+    fn rejected(&self, _generation: u64) {}
     fn receive(
         &self,
         request: ReadRequest,
@@ -149,6 +150,14 @@ impl NativeClipboard {
         if cx.compositor_name() != "Wayland" {
             return Err(io::Error::other("no Wayland session"));
         }
+        Self::connect_display(cx)
+    }
+
+    /// Start a worker for WAYLAND_DISPLAY, including on an offscreen GPUI host.
+    /// The connection is asynchronous. Success here means the worker started.
+    /// A later connection failure disables native exchange and keeps local paste.
+    #[cfg(target_os = "linux")]
+    pub fn connect_display(cx: &gpui_kit::App) -> io::Result<Self> {
         let (ownership, losses) = Self::ownership_channel();
         let adapter = Arc::new(wayland::WaylandClipboard::start(
             ownership.clone(),
@@ -210,6 +219,7 @@ struct Recording {
     kde_cut: Option<Vec<u8>>,
     selection: u64,
     read_gate: Option<Shared<oneshot::Receiver<()>>>,
+    next_offer: Option<oneshot::Receiver<()>>,
 }
 
 impl ClipboardRecorder {
@@ -253,6 +263,15 @@ impl ClipboardRecorder {
             .cloned()
     }
 
+    pub fn pause_next_offer(&self) -> oneshot::Sender<()> {
+        let (send, receive) = oneshot::channel();
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .next_offer = Some(receive);
+        send
+    }
+
     pub fn pause_reads(&self) -> oneshot::Sender<()> {
         let (resume, gate) = oneshot::channel();
         self.state
@@ -280,7 +299,11 @@ impl ClipboardRecorder {
 }
 
 impl Adapter for ClipboardRecorder {
-    fn offer(&self, source: Source, initial: Arc<ClipboardPayloads>) -> bool {
+    fn rejected(&self, generation: u64) {
+        self.lose_selection(generation);
+    }
+
+    fn offer(&self, source: Source, initial: Arc<ClipboardPayloads>) -> oneshot::Receiver<()> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.selection += 1;
         state.gnome = None;
@@ -291,7 +314,12 @@ impl Adapter for ClipboardRecorder {
             payloads: initial.as_ref().clone(),
         });
         state.active = Some(source);
-        true
+        if let Some(confirmation) = state.next_offer.take() {
+            return confirmation;
+        }
+        let (reply, published) = oneshot::channel();
+        let _ = reply.send(());
+        published
     }
 
     fn available(&self) -> bool {

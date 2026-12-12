@@ -1,7 +1,17 @@
 //! Blocking execution for one queued file operation. The caller owns scheduling.
 
+#[cfg(target_os = "linux")]
+mod conflicts;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../tests/support/mod.rs"]
+pub(crate) mod fixture;
 pub(crate) mod publish;
 mod trash;
+#[cfg(target_os = "linux")]
+use crate::recovery::Undo;
+#[cfg(not(target_os = "linux"))]
+#[derive(Default)]
+pub struct Undo;
 
 use crate::{CancelFlag, FsError};
 use file_explorer_core::{
@@ -20,9 +30,39 @@ use std::sync::atomic::Ordering;
 pub fn execute_transfer<R: Into<ConflictResolution>>(
     request: &TransferRequest,
     cancel: &CancelFlag,
-    mut on_progress: impl FnMut(&TransferProgress),
+    on_progress: impl FnMut(&TransferProgress),
     mut on_conflict: impl FnMut(&Path, &Path) -> R,
 ) -> Vec<ItemReport> {
+    execute_inner(request, cancel, false, on_progress, |source, dest, _| {
+        on_conflict(source, dest)
+    })
+    .0
+}
+
+/// Run one job and return the evidence needed to undo its completed items.
+pub fn execute_recoverable<R: Into<ConflictResolution>>(
+    request: &TransferRequest,
+    cancel: &CancelFlag,
+    on_progress: impl FnMut(&TransferProgress),
+    on_conflict: impl FnMut(&Path, &Path, Option<ConflictChoice>) -> R,
+) -> (Vec<ItemReport>, Undo) {
+    execute_inner(request, cancel, true, on_progress, on_conflict)
+}
+
+fn execute_inner<R: Into<ConflictResolution>>(
+    request: &TransferRequest,
+    cancel: &CancelFlag,
+    track: bool,
+    mut on_progress: impl FnMut(&TransferProgress),
+    mut on_conflict: impl FnMut(&Path, &Path, Option<ConflictChoice>) -> R,
+) -> (Vec<ItemReport>, Undo) {
+    #[cfg(target_os = "linux")]
+    let mut undo = Undo::default();
+    #[cfg(not(target_os = "linux"))]
+    let undo = {
+        let _ = track;
+        Undo
+    };
     let mut reports = Vec::with_capacity(request.sources.len());
     let mut policy = ConflictPolicy::new(request.kind);
     let mut progress = TransferProgress {
@@ -34,17 +74,42 @@ pub fn execute_transfer<R: Into<ConflictResolution>>(
         bytes_copied: 0,
     };
     for source in &request.sources {
+        #[cfg(target_os = "linux")]
+        let mut changed_directories = std::collections::BTreeSet::new();
+        #[cfg(not(target_os = "linux"))]
+        let changed_directories = Vec::new();
+        #[cfg(target_os = "linux")]
+        let mut merged_children = false;
+        #[cfg(not(target_os = "linux"))]
+        let merged_children = false;
         let result = if check_cancel(cancel).is_err() {
             Err(FsError::Cancelled)
+        } else if let Err(error) = check_locations(source, request.destination.as_deref()) {
+            Err(error)
         } else {
             progress.current_item = Some(source.clone());
             on_progress(&progress);
-            let mut conflict = |dest: &Path| policy.choose(|| on_conflict(source, dest).into());
+            let mut conflict = |source: &Path, dest: &Path, extra| {
+                policy.choose_for(extra, || on_conflict(source, dest, extra).into())
+            };
             let mut copied = |bytes| {
                 progress.bytes_copied = progress.bytes_copied.saturating_add(bytes);
                 on_progress(&progress);
             };
-            check_cancel(cancel).and_then(|()| match request.kind {
+            #[cfg(target_os = "linux")]
+            let result = conflicts::Job {
+                track,
+                kind: request.kind,
+                cancel,
+                copied: &mut copied,
+                conflict: &mut conflict,
+                undo: &mut undo,
+                changed: &mut changed_directories,
+                merged_children: &mut merged_children,
+            }
+            .run(source, request.destination.as_deref(), 0);
+            #[cfg(not(target_os = "linux"))]
+            let result = check_cancel(cancel).and_then(|()| match request.kind {
                 TransferKind::Trash => trash::trash_item(source),
                 _ => transfer_item(
                     request.kind,
@@ -52,13 +117,15 @@ pub fn execute_transfer<R: Into<ConflictResolution>>(
                     request.destination.as_deref(),
                     cancel,
                     &mut copied,
-                    &mut conflict,
+                    &mut |dest| conflict(source, dest, None),
                 ),
-            })
+            });
+            result
         };
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(FsError::Cancelled) => ItemOutcome::Cancelled,
+            Err(FsError::TrashCleanup(message)) => ItemOutcome::Failed { message },
             Err(error) => {
                 let action = match request.kind {
                     TransferKind::Copy => "copy",
@@ -71,7 +138,25 @@ pub fn execute_transfer<R: Into<ConflictResolution>>(
                 }
             }
         };
+        let outcome = if !merged_children || matches!(outcome, ItemOutcome::Completed { .. }) {
+            outcome
+        } else {
+            let reason = match outcome {
+                ItemOutcome::Cancelled => "Cancelled".into(),
+                ItemOutcome::Failed { message } => message,
+                ItemOutcome::CopiedSourceRetained { reason, .. } => reason,
+                _ => "Some entries were skipped".into(),
+            };
+            ItemOutcome::PartialMerge {
+                message: format!("Partially merged {}. {reason}", source.display()),
+            }
+        };
+        #[cfg(target_os = "linux")]
+        if !track {
+            undo = Undo::default();
+        }
         reports.push(ItemReport {
+            changed_directories: changed_directories.into_iter().collect(),
             source: source.clone(),
             outcome,
         });
@@ -79,7 +164,35 @@ pub fn execute_transfer<R: Into<ConflictResolution>>(
     }
     progress.current_item = None;
     on_progress(&progress);
-    reports
+    (reports, undo)
+}
+
+/// A real archive file can be copied, renamed or trashed. Its virtual members
+/// cannot be used as filesystem sources, even when supplied by another app.
+pub fn check_source(path: &Path) -> Result<(), FsError> {
+    if path
+        .parent()
+        .and_then(crate::archive::containing_archive)
+        .is_some()
+    {
+        return Err(FsError::InvalidName(
+            "archive members are read-only. Extract the file first",
+        ));
+    }
+    Ok(())
+}
+
+fn check_locations(source: &Path, destination: Option<&Path>) -> Result<(), FsError> {
+    check_source(source)?;
+    if destination
+        .and_then(crate::archive::containing_archive)
+        .is_some()
+    {
+        return Err(FsError::InvalidName(
+            "archive folders are read-only. Choose a real folder",
+        ));
+    }
+    Ok(())
 }
 
 fn check_cancel(cancel: &CancelFlag) -> Result<(), FsError> {
@@ -123,14 +236,76 @@ mod linux {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
     use std::path::PathBuf;
 
+    use crate::recovery::{OutputProof, ReturnPath, Stamp as Original, Stored};
+
+    pub(super) enum Effect {
+        Copied,
+        Renamed(ReturnPath),
+        Retired(Stored, Original),
+        Held(String),
+        Retained(String),
+    }
+
+    pub(super) struct Published {
+        dest: PathBuf,
+        proof: OutputProof,
+        effect: Effect,
+    }
+
+    impl Published {
+        pub(super) fn record(self, source: &Path, undo: &mut Undo) -> Result<ItemOutcome, FsError> {
+            let Self {
+                dest,
+                proof,
+                effect,
+            } = self;
+            let back = match effect {
+                Effect::Renamed(back) => Some(back),
+                Effect::Copied => None,
+                Effect::Retired(stored, stamp) => {
+                    undo.trashed(stored.entry, stamp);
+                    if proof.verify(&dest).is_err() {
+                        return Err(FsError::TrashCleanup(format!(
+                            "{} is in Trash. {} changed. Undo can restore the source only.",
+                            source.display(),
+                            dest.display()
+                        )));
+                    }
+                    undo.record_verified(dest.clone(), None, proof);
+                    if let Some(message) = stored.warning {
+                        return Err(FsError::TrashCleanup(message));
+                    }
+                    return Ok(ItemOutcome::Completed { dest: Some(dest) });
+                }
+                Effect::Held(reason) => {
+                    return Err(FsError::InHolding(format!(
+                        "Copied to {}. {reason}",
+                        dest.display()
+                    )));
+                }
+                Effect::Retained(reason) => {
+                    undo.published(dest.clone(), None, proof)?;
+                    return Ok(ItemOutcome::CopiedSourceRetained {
+                        source: source.to_owned(),
+                        dest,
+                        reason,
+                    });
+                }
+            };
+            undo.published(dest.clone(), back, proof)?;
+            Ok(ItemOutcome::Completed { dest: Some(dest) })
+        }
+    }
+
     pub(super) fn transfer_item(
         kind: TransferKind,
-        source: &Path,
+        (source, mut original, track): (&Path, Original, bool),
         destination: Option<&Path>,
+        approved: Option<(&File, &File)>,
         cancel: &CancelFlag,
         copied: &mut impl FnMut(u64),
         conflict: &mut impl FnMut(&Path) -> ConflictChoice,
-    ) -> Result<ItemOutcome, FsError> {
+    ) -> Result<Option<Published>, FsError> {
         let name = source
             .file_name()
             .ok_or(FsError::InvalidName("source must name a file or folder"))?;
@@ -139,7 +314,8 @@ mod linux {
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let source_path = parent.join(name);
-        let source_folder = Destination::open(parent).map_err(|error| at_path(parent, error))?;
+        let source_folder = Destination::open(parent, approved.map(|(from, _)| from))
+            .map_err(|error| at_path(parent, error))?;
         let anchored = fd_path(&source_folder.dir).join(name);
         // Held until the item is done, so the selected inode cannot be freed and
         // reused by a replacement while a conflict prompt waits.
@@ -152,18 +328,22 @@ mod linux {
             )
             .map_err(io::Error::from)?,
         );
-        let metadata = pinned.metadata()?;
+        let mut metadata = pinned.metadata()?;
+        if Original::from(&metadata) != original {
+            return Err(io::Error::other("source changed before transfer").into());
+        }
         let folder = if kind == TransferKind::Duplicate {
             parent
         } else {
             destination.ok_or(FsError::InvalidName("destination folder is required"))?
         };
-        let destination = Destination::open(folder).map_err(|error| at_path(folder, error))?;
+        let destination = Destination::open(folder, approved.map(|(_, to)| to))
+            .map_err(|error| at_path(folder, error))?;
         let destination_identity = identity(&destination.dir.metadata()?);
         if kind == TransferKind::Move
             && identity(&source_folder.dir.metadata()?) == destination_identity
         {
-            return Ok(ItemOutcome::Skipped);
+            return Ok(None);
         }
         if metadata.is_dir() {
             destination.reject_ancestor(&metadata)?;
@@ -171,26 +351,29 @@ mod linux {
 
         let mut target = Target::new(&destination, name, metadata.is_dir());
         let cross_device = kind == TransferKind::Move;
-        if cross_device {
-            // A prompt can wait while another process replaces `name`; `pinned`
-            // keeps the replacement from taking the selected identity. The check
-            // narrows that window; no syscall closes it between the check and the
-            // rename.
-            let selected = identity(&metadata);
-            let still_source = || match anchored.symlink_metadata() {
-                Ok(current) if identity(&current) == selected => Ok(()),
-                Ok(_) => Err(io::Error::other(
-                    "source changed while waiting; it was not moved",
-                )),
-                Err(error) => Err(error),
-            };
-            match target.claim(&anchored, cancel, conflict, still_source) {
-                Err(FsError::Io(error)) if error.kind() == io::ErrorKind::CrossesDevices => {}
-                result => {
-                    return result
-                        .map(published)
-                        .map_err(|error| at_target(&target, error));
+        if cross_device && metadata.dev() == destination_identity.0 {
+            let proof = OutputProof::for_transfer(pinned.try_clone()?, cancel, track)?;
+            let back = ReturnPath::new(&source_folder.dir, name)?;
+            match target.claim(&anchored, cancel, conflict, Some(&mut original)) {
+                Err(FsError::Io(error)) if error.kind() == io::ErrorKind::CrossesDevices => {
+                    // A rolled-back claim changed only ctime. Validate the
+                    // restored entry before falling back to a checked copy.
+                    metadata = pinned.metadata()?;
+                    original.check(&anchored)?;
+                    if Original::from(&metadata) != original {
+                        return Err(io::Error::other("source changed after rollback").into());
+                    }
                 }
+                Ok(Some(dest)) => {
+                    let proof = proof.published(&dest)?;
+                    return Ok(Some(Published {
+                        dest,
+                        proof,
+                        effect: Effect::Renamed(back),
+                    }));
+                }
+                Ok(None) => return Ok(None),
+                Err(error) => return Err(at_target(&target, error)),
             }
         }
         // The preliminary lookup avoids copying an item the user intends to skip.
@@ -198,7 +381,7 @@ mod linux {
         if (kind == TransferKind::Duplicate || target.exists()?)
             && !target.resolve_collision(cancel, conflict)?
         {
-            return Ok(ItemOutcome::Skipped);
+            return Ok(None);
         }
         let staging =
             Staging::new(&destination, cancel).map_err(|error| at_target(&target, error))?;
@@ -215,35 +398,43 @@ mod linux {
             copy.revalidate()?;
             staging.sync().map_err(|error| at_target(&target, error))?;
         }
+        let output = File::from(
+            rustix::fs::open(
+                &staged,
+                OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )
+            .map_err(io::Error::from)?,
+        );
+        let proof = OutputProof::for_transfer(output, cancel, track)?;
         let Some(dest) = target
-            .claim(&staged, cancel, conflict, || Ok(()))
+            .claim(&staged, cancel, conflict, None)
             .map_err(|error| at_target(&target, error))?
         else {
-            return Ok(ItemOutcome::Skipped);
+            return Ok(None);
         };
-        if cross_device {
-            let retire = || -> Result<(), FsError> {
+        let proof = proof.published(&dest)?;
+        let effect = if cross_device {
+            let retire = || -> Result<Stored, FsError> {
                 check_cancel(cancel)?;
                 destination.sync().map_err(|error| at_path(&dest, error))?;
                 copy.revalidate()?;
-                trash::retire(&source_path, cancel)
+                proof.verify(&dest)?;
+                trash::retire_checked(&anchored, &source_path, original, cancel)
             };
-            if let Err(error) = retire() {
-                return Ok(ItemOutcome::CopiedSourceRetained {
-                    source: source.to_path_buf(),
-                    dest,
-                    reason: error.to_string(),
-                });
+            match retire() {
+                Ok(original_path) => Effect::Retired(original_path, original),
+                Err(FsError::InHolding(message)) => Effect::Held(message),
+                Err(error) => Effect::Retained(error.to_string()),
             }
-        }
-        Ok(ItemOutcome::Completed { dest: Some(dest) })
-    }
-
-    fn published(dest: Option<PathBuf>) -> ItemOutcome {
-        match dest {
-            Some(dest) => ItemOutcome::Completed { dest: Some(dest) },
-            None => ItemOutcome::Skipped,
-        }
+        } else {
+            Effect::Copied
+        };
+        Ok(Some(Published {
+            dest,
+            proof,
+            effect,
+        }))
     }
 
     struct CopyTree<'a, F> {
@@ -465,332 +656,4 @@ mod linux {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::*;
-    use std::fs;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-    use std::path::PathBuf;
-
-    pub(super) fn request(
-        kind: TransferKind,
-        sources: Vec<PathBuf>,
-        destination: Option<&Path>,
-    ) -> TransferRequest {
-        TransferRequest {
-            id: 1,
-            kind,
-            sources,
-            destination: destination.map(Path::to_path_buf),
-        }
-    }
-
-    fn never_conflicts(_source: &Path, dest: &Path) -> ConflictChoice {
-        panic!("unexpected conflict at {}", dest.display());
-    }
-
-    pub(super) fn assert_only_entries(dir: &Path, names: &[&str]) {
-        let mut actual: Vec<_> = fs::read_dir(dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        actual.sort();
-        assert_eq!(actual, names);
-    }
-
-    #[test]
-    fn copy_checks_existing_conflicts_and_remembers_skip() {
-        let from = tempfile::tempdir().unwrap();
-        let to = tempfile::tempdir().unwrap();
-        let sources = ["one", "two"].map(|name| {
-            let source = from.path().join(name);
-            fs::write(&source, "source").unwrap();
-            symlink("missing", to.path().join(name)).unwrap();
-            source
-        });
-        let mut prompts = 0;
-        let reports = execute_transfer(
-            &request(TransferKind::Copy, sources.to_vec(), Some(to.path())),
-            &CancelFlag::default(),
-            |_| {},
-            |source, dest| {
-                prompts += 1;
-                assert_eq!(source, sources[0]);
-                assert_eq!(dest, to.path().canonicalize().unwrap().join("one"));
-                ConflictResolution {
-                    choice: ConflictChoice::Skip,
-                    apply_to_remaining: true,
-                }
-            },
-        );
-        assert_eq!(prompts, 1);
-        assert_eq!(reports.len(), sources.len());
-        for report in reports {
-            assert_eq!(report.outcome, ItemOutcome::Skipped);
-            assert_eq!(
-                fs::read_link(to.path().join(report.source.file_name().unwrap())).unwrap(),
-                Path::new("missing")
-            );
-        }
-        assert_only_entries(to.path(), &["one", "two"]);
-    }
-
-    #[test]
-    fn duplicate_uses_the_source_parent_and_first_available_sibling() {
-        let root = tempfile::tempdir().unwrap();
-        let source = root.path().join("report.tar.gz");
-        fs::write(&source, "archive").unwrap();
-        fs::write(root.path().join("report.tar (2).gz"), "untouched").unwrap();
-        let reports = execute_transfer(
-            &request(TransferKind::Duplicate, vec![source.clone()], None),
-            &CancelFlag::default(),
-            |_| {},
-            never_conflicts,
-        );
-        let dest = root
-            .path()
-            .canonicalize()
-            .unwrap()
-            .join("report.tar (3).gz");
-        assert_eq!(
-            reports[0].outcome,
-            ItemOutcome::Completed {
-                dest: Some(dest.clone())
-            }
-        );
-        assert_eq!(fs::read(&source).unwrap(), fs::read(dest).unwrap());
-        assert_eq!(
-            fs::read(root.path().join("report.tar (2).gz")).unwrap(),
-            b"untouched"
-        );
-    }
-
-    #[test]
-    fn copy_directory_preserves_contents_modes_times_and_links() {
-        let from = tempfile::tempdir().unwrap();
-        let to = tempfile::tempdir().unwrap();
-        let source = from.path().join("tree");
-        fs::create_dir_all(source.join("child")).unwrap();
-        fs::write(source.join("child/file"), "payload").unwrap();
-        symlink("child/file", source.join("good-link")).unwrap();
-        symlink("missing", source.join("broken-link")).unwrap();
-        symlink(".", source.join("self-link")).unwrap();
-        for (path, mode) in [("child/file", 0o640), ("child", 0o750), ("", 0o755)] {
-            let entry = if path.is_empty() {
-                source.clone()
-            } else {
-                source.join(path)
-            };
-            fs::set_permissions(&entry, fs::Permissions::from_mode(mode)).unwrap();
-            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(123_456);
-            fs::File::open(entry)
-                .unwrap()
-                .set_times(fs::FileTimes::new().set_modified(time))
-                .unwrap();
-        }
-        let reports = execute_transfer(
-            &request(TransferKind::Copy, vec![source.clone()], Some(to.path())),
-            &CancelFlag::default(),
-            |_| {},
-            never_conflicts,
-        );
-        let dest = to.path().canonicalize().unwrap().join("tree");
-        assert_eq!(
-            reports[0].outcome,
-            ItemOutcome::Completed {
-                dest: Some(dest.clone())
-            }
-        );
-        assert_eq!(fs::read(dest.join("child/file")).unwrap(), b"payload");
-        for path in [
-            "",
-            "child",
-            "child/file",
-            "good-link",
-            "broken-link",
-            "self-link",
-        ] {
-            let before = source.join(path).symlink_metadata().unwrap();
-            let after = dest.join(path).symlink_metadata().unwrap();
-            assert_eq!(before.mode(), after.mode(), "{path}");
-            assert_eq!(
-                before.modified().unwrap(),
-                after.modified().unwrap(),
-                "{path}"
-            );
-            if before.is_symlink() {
-                assert!(after.is_symlink());
-                assert_eq!(
-                    fs::read_link(source.join(path)).unwrap(),
-                    fs::read_link(dest.join(path)).unwrap()
-                );
-            }
-        }
-        assert_only_entries(to.path(), &["tree"]);
-    }
-
-    #[test]
-    fn copy_and_move_reject_self_and_descendants_including_symlink_aliases() {
-        let root = tempfile::tempdir().unwrap();
-        let source = root.path().join("tree");
-        let child = source.join("child");
-        let alias = root.path().join("alias");
-        fs::create_dir_all(&child).unwrap();
-        symlink(&child, &alias).unwrap();
-        for kind in [TransferKind::Copy, TransferKind::Move] {
-            for dest in [&source, &child, &alias] {
-                let reports = execute_transfer(
-                    &request(kind, vec![source.clone()], Some(dest)),
-                    &CancelFlag::default(),
-                    |_| {},
-                    never_conflicts,
-                );
-                assert!(
-                    matches!(&reports[0].outcome, ItemOutcome::Failed { message } if message.contains("descendants"))
-                );
-                assert_only_entries(&source, &["child"]);
-                assert_only_entries(&child, &[]);
-            }
-        }
-    }
-
-    #[test]
-    fn same_folder_move_is_skipped_and_other_same_mount_move_keeps_the_inode() {
-        let root = tempfile::tempdir().unwrap();
-        let source = root.path().join("file");
-        let alias = root.path().join("alias");
-        fs::write(&source, "source").unwrap();
-        symlink(root.path(), &alias).unwrap();
-        let before = source.metadata().unwrap();
-        let cancel = CancelFlag::default();
-        let reports = execute_transfer(
-            &request(TransferKind::Move, vec![source.clone()], Some(&alias)),
-            &cancel,
-            |_| {},
-            never_conflicts,
-        );
-        assert_eq!(reports[0].outcome, ItemOutcome::Skipped);
-        assert_eq!(source.metadata().unwrap().ctime_nsec(), before.ctime_nsec());
-
-        let target_folder = root.path().join("destination");
-        fs::create_dir(&target_folder).unwrap();
-        let reports = execute_transfer(
-            &request(
-                TransferKind::Move,
-                vec![source.clone()],
-                Some(&target_folder),
-            ),
-            &cancel,
-            |progress| assert_eq!(progress.bytes_copied, 0),
-            never_conflicts,
-        );
-        let dest = target_folder.canonicalize().unwrap().join("file");
-        assert_eq!(
-            reports[0].outcome,
-            ItemOutcome::Completed {
-                dest: Some(dest.clone())
-            }
-        );
-        assert_eq!(dest.metadata().unwrap().ino(), before.ino());
-        assert!(!source.exists());
-    }
-
-    #[test]
-    fn same_mount_move_refuses_a_source_replaced_during_the_prompt() {
-        let from = tempfile::tempdir().unwrap();
-        let to = tempfile::tempdir().unwrap();
-        let source = from.path().join("a");
-        fs::write(&source, "original").unwrap();
-        fs::write(to.path().join("a"), "existing").unwrap();
-        let reports = execute_transfer(
-            &request(TransferKind::Move, vec![source.clone()], Some(to.path())),
-            &CancelFlag::default(),
-            |_| {},
-            |_, _| {
-                // Create first, then swap in, so the new file cannot reuse the inode.
-                let replacement = from.path().join("a.new");
-                fs::write(&replacement, "replacement").unwrap();
-                fs::rename(&replacement, &source).unwrap();
-                ConflictChoice::KeepBoth
-            },
-        );
-        assert!(
-            matches!(&reports[0].outcome, ItemOutcome::Failed { message } if message.contains("source changed")),
-            "{:?}",
-            reports[0].outcome
-        );
-        assert_eq!(fs::read(&source).unwrap(), b"replacement");
-        assert_only_entries(to.path(), &["a"]);
-    }
-
-    #[test]
-    fn cancellation_cleans_only_current_stage_and_preserves_completed_items() {
-        let from = tempfile::tempdir().unwrap();
-        let to = tempfile::tempdir().unwrap();
-        let sources = ["first", "second", "third"].map(|name| {
-            let source = from.path().join(name);
-            fs::File::create(&source)
-                .unwrap()
-                .set_len(64 * 1024)
-                .unwrap();
-            source
-        });
-        fs::create_dir(to.path().join(".file-explorer-stage-unrelated")).unwrap();
-        let cancel = CancelFlag::default();
-        let mut final_progress = None;
-        let reports = execute_transfer(
-            &request(TransferKind::Copy, sources.to_vec(), Some(to.path())),
-            &cancel,
-            |progress| {
-                if progress.current_item.as_ref() == Some(&sources[1])
-                    && progress.bytes_copied > 64 * 1024
-                {
-                    assert!(progress.bytes_copied < 128 * 1024);
-                    cancel.store(true, Ordering::Relaxed);
-                }
-                final_progress = Some(progress.clone());
-            },
-            never_conflicts,
-        );
-        let first = to.path().canonicalize().unwrap().join("first");
-        assert_eq!(
-            reports[0].outcome,
-            ItemOutcome::Completed {
-                dest: Some(first.clone())
-            }
-        );
-        assert_eq!(first.metadata().unwrap().len(), 64 * 1024);
-        assert_eq!(reports[1].outcome, ItemOutcome::Cancelled);
-        assert_eq!(reports[2].outcome, ItemOutcome::Cancelled);
-        assert_only_entries(to.path(), &[".file-explorer-stage-unrelated", "first"]);
-        let final_progress = final_progress.unwrap();
-        assert!(final_progress.current_item.is_none());
-        assert_eq!(final_progress.completed_items, sources.len());
-    }
-
-    #[test]
-    fn special_file_fails_without_leaving_partial_directory() {
-        let from = tempfile::tempdir().unwrap();
-        let to = tempfile::tempdir().unwrap();
-        let tree = from.path().join("tree");
-        fs::create_dir(&tree).unwrap();
-        fs::write(tree.join("regular"), "data").unwrap();
-        rustix::fs::mknodat(
-            rustix::fs::CWD,
-            tree.join("pipe"),
-            rustix::fs::FileType::Fifo,
-            rustix::fs::Mode::RUSR,
-            0,
-        )
-        .unwrap();
-        let reports = execute_transfer(
-            &request(TransferKind::Copy, vec![tree], Some(to.path())),
-            &CancelFlag::default(),
-            |_| {},
-            never_conflicts,
-        );
-        assert!(
-            matches!(&reports[0].outcome, ItemOutcome::Failed { message } if message.contains("tree/pipe") && message.contains("special file"))
-        );
-        assert_only_entries(to.path(), &[]);
-    }
-}
+mod tests;

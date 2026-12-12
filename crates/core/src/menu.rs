@@ -13,6 +13,8 @@ pub const BUILTIN_ACTION_IDS: &[&str] = &[
     "copy",
     "paste",
     "duplicate",
+    "compress",
+    "extract",
     "copy-path",
     "rename",
     "batch-rename",

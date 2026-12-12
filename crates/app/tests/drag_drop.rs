@@ -127,6 +127,10 @@ async fn external_paths_are_imported_as_copies(cx: &mut TestAppContext) {
     fs::write(&existing, "inside").unwrap();
 
     let (workspace, cx) = open(cx, &destination);
+    // A native drop must also land after keyboard navigation in this window.
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    cx.update(|window, _| assert!(window.last_input_was_keyboard()));
     let position = row(cx, "file-row-subfolder");
     let paths = ExternalPaths([imported.clone(), existing.clone()].into_iter().collect());
     cx.simulate_event(FileDropEvent::Entered { position, paths });

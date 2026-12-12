@@ -122,7 +122,7 @@ impl Pane {
             cx.emit(PaneEvent::Failed(message));
             return;
         }
-        if self.is_showing_previous_folder() {
+        if !self.has_complete_listing() {
             return;
         }
         let Some(entry) = self.listing.entries.iter().find(|e| e.raw_name == raw_name) else {
@@ -223,6 +223,7 @@ impl Pane {
             input: rename.input.clone(),
         };
         let window = rename.window;
+        let queue = crate::Workspace::shared_queue(cx);
         cx.spawn(async move |this, cx| {
             let result = {
                 let (dir, old_name, new_name) = (
@@ -230,9 +231,17 @@ impl Pane {
                     request.old_name.clone(),
                     request.new_name.clone(),
                 );
-                cx.background_spawn(async move { fs::rename(&dir, &old_name, &new_name) })
-                    .await
+                cx.background_spawn(async move {
+                    fs::recovery::EntryEdit::rename(&dir, &old_name, &new_name)
+                })
+                .await
             };
+            let result = result.map(|(target, edit)| {
+                if let Some(queue) = queue {
+                    queue.update(cx, |queue, cx| queue.record_edit(edit, cx));
+                }
+                target
+            });
             window
                 .update(cx, |_, window, cx| {
                     this.update(cx, |pane, cx| {

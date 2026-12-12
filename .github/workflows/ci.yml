@@ -30,7 +30,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwayland-dev libxkbcommon-x11-dev libvulkan-dev \
-            libfontconfig-dev libxcb1-dev libx11-xcb-dev libssl-dev libglib2.0-dev pkg-config
+            libfontconfig-dev libxcb1-dev libx11-xcb-dev libssl-dev libglib2.0-dev libpango1.0-dev libcairo2-dev pkg-config bubblewrap
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
@@ -49,6 +49,15 @@ jobs:
 
       - name: Test
         run: cargo test --workspace --locked
+
+      - name: Cross-mount moves and Undo in a disposable namespace
+        run: |
+          if bwrap --unshare-all --ro-bind / / -- /usr/bin/true; then
+            cargo test -p file-explorer-fs --locked --test recovery -- --ignored --exact cross_device_replace_and_undo | tee "$RUNNER_TEMP/cross-mount.log"
+            grep -Fq 'test result: ok. 1 passed' "$RUNNER_TEMP/cross-mount.log"
+          else
+            echo "::warning::Bubblewrap namespaces unavailable on this runner. Run cross_device_replace_and_undo on the release host."
+          fi
 
   windows:
     # The GPUI app is Linux-first (ADR 0002); keep the portable crates compiling on Windows.

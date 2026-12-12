@@ -8,7 +8,7 @@ Accepted. Supersedes the Tauri and Svelte parts of ADR 0001.
 
 The daily-driver target moved to Linux on the COSMIC desktop, where the stock file manager freezes on large folders and lacks split views. The Tauri build was Windows-only: every filesystem call lived in `crates/platform-windows` without `cfg` gates, so the workspace did not compile on Linux. A webview also adds an IPC hop and a second language between the filesystem and the pixels.
 
-GPUI (through GPUI Kit, pinned `gpui-kit =0.12.0`) renders on the GPU from Rust, runs natively on Wayland with fractional scaling, and ships the controls an explorer needs: text input, virtualized lists, scrollbars, menus, and a command palette.
+GPUI (through GPUI Kit, originally pinned to `=0.12.0`, now `=0.13.0`) renders on the GPU from Rust, runs natively on Wayland with fractional scaling, and ships the controls an explorer needs: text input, virtualized lists, scrollbars, menus, and a command palette.
 
 ## Decision
 

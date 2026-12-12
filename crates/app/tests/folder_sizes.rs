@@ -178,3 +178,29 @@ fn same_folder_refresh_carries_visible_sizes_before_recomputing(cx: &mut TestApp
     cx.run_until_parked();
     assert_cell(cx, "size-cell-folder=5 B");
 }
+
+#[gpui_kit::test]
+fn same_name_replacement_never_inherits_a_recursive_total(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    make_folder(root.path(), "folder", b"12");
+    let (workspace, cx) = open(cx, root.path());
+    cx.simulate_keystrokes(TOGGLE);
+    assert_cell(cx, "size-cell-folder=2 B");
+    fs::rename(root.path().join("folder"), root.path().join("old-folder")).unwrap();
+    make_folder(root.path(), "folder", b"12345");
+    key_without_parking(cx, "f5");
+    while !workspace.read_with(cx, |ws, cx| {
+        ws.active_pane(cx)
+            .read(cx)
+            .entries()
+            .iter()
+            .any(|e| e.name == "old-folder")
+    }) {
+        assert!(cx.executor().tick(), "the new listing did not arrive");
+    }
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_cell(cx, "size-cell-folder=…");
+    assert!(cx.debug_bounds("size-cell-folder=2 B").is_none());
+    cx.run_until_parked();
+    assert_cell(cx, "size-cell-folder=5 B");
+}

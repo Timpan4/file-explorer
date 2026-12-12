@@ -21,8 +21,8 @@ Before implementation changes, skim the [docs index](docs/README.md) and the ADR
 
 ## GPUI Kit rules
 
-- Depend on `gpui-kit` only (pinned `=0.12.0` in the workspace). GPUI is `use gpui_kit::*`.
-- Never invent an API. Check the source under `~/.cargo/registry/src/index.crates.io-*/gpui-kit-0.12.0`, `gpui-component-0.12.0`, `gpui-base-0.12.0`, and `gpui-pre-0.3.15`.
+- Depend on `gpui-kit` only (pinned `=0.13.0` in the workspace). GPUI is `use gpui_kit::*`.
+- Never invent an API. Check the source under `~/.cargo/registry/src/index.crates.io-*/gpui-kit-0.13.0`, `gpui-component-0.13.0`, `gpui-base-0.13.0`, and `gpui-pre-0.3.16`.
 - Use theme tokens (`cx.theme()`), not literal colors.
 - Large lists use `uniform_list` with a `UniformListScrollHandle`. Repeated elements get domain-derived ids (entry names, entity ids), not loop indexes where avoidable.
 - Bindings live in `crates/app/src/actions.rs`. List actions bind in the `FileList` context, window actions in `Workspace`.

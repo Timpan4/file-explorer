@@ -13,7 +13,7 @@ The app should feel calm, compact, and quick. Every action is reachable from the
 ## Core jobs
 
 1. Browse local folders quickly, including large ones.
-2. Do everyday file work (new folder, rename, trash, and later copy and move) with clear feedback and no silent data loss.
+2. Do everyday file work (new folder, rename, trash, copy and move) with clear feedback and no silent data loss.
 3. Keep power navigation efficient with tabs, panels, keyboard selection, GoTo, a command palette, and search.
 
 ## Feature order
@@ -23,12 +23,12 @@ Features land in this order: core, navigation, search, then extras. The [roadmap
 ## Navigation model
 
 ```text
-Window -> Tab -> Pane -> Folder listing -> Selection and cursor
+Window -> Panel -> Tab -> Pane -> Folder listing -> Selection and cursor
 ```
 
-Each tab owns one pane. A pane owns its history, listing, filter, sort, selection, and load state. The workspace owns the tabs, the address bar, the filter field, and the sidebar, and it routes actions to the active pane.
+Each tab owns one pane. A pane owns its history, listing, filter, sort, selection, and load state. Each panel owns its tabs and inputs. The workspace owns the panel layout and sidebar and routes actions to the active pane.
 
-Same-folder refresh keeps the current rows visible and swaps in the new listing in one step. Selection follows entry names across the refresh.
+Same-folder refresh keeps the current rows visible and swaps in the new listing in one step. Selection follows entry names across the refresh. If a folder becomes unavailable, its last successful rows stay visible and read-only until a retry succeeds.
 
 Keyboard behavior:
 
@@ -43,11 +43,11 @@ Keyboard behavior:
 The app manipulates real user files.
 
 - Filesystem work runs in Rust, in `crates/fs`. The views send intent and show results.
-- Delete moves the selection to the trash. No confirmation step exists yet. Adding one is open work.
-- The rename code never overwrites an existing entry. Rename is not wired to the UI yet.
+- Delete moves the selection to Trash. Emptying Trash requires confirmation.
+- F2 opens inline rename or a batch preview. Rename never overwrites an existing entry.
 - A new folder never reuses an existing name. It gets a number instead.
 - Failed actions show a message in the status bar. A folder that cannot load names the folder.
-- Opening a file uses the system default application. The app's own code starts no other process.
+- Open a file with its default application or choose another handler. The [decision records](decisions/README.md) cover desktop processes, mounts and optional preview tools.
 
 ## Performance
 
@@ -58,7 +58,7 @@ The hot path is directory navigation.
 - Cancel superseded loads, and drop their results.
 - Keep icons, thumbnails, Git state, hashes, previews, and cloud or network metadata off first paint.
 
-Two targets are not built yet: streaming rows as they arrive, and caching snapshots of directories. Today the first pass reads the whole directory before any row appears.
+A cold read can show up to 256 provisional entries while enumeration continues. Sorting and filtering run on workers. See the [Wayland measurements](performance.md).
 
 Budgets live in the [roadmap](../ROADMAP.md#performance-budgets).
 
@@ -69,7 +69,7 @@ The default window is compact:
 - tab bar and toolbar at the top
 - a places sidebar on the left
 - a virtualized details list in the center
-- a status bar at the bottom with the filter field
+- a filter in the toolbar and a status bar at the bottom
 
 The file list is the center of gravity. Filenames are the strongest text. Size, date, type, and other metadata are quieter. Selection, hover, and focus stay clear without being loud. The [design brief](../DESIGN.md) has the rules.
 
@@ -77,23 +77,8 @@ The file list is the center of gravity. Filenames are the strongest text. Size, 
 
 The default theme follows the system light or dark appearance. Both modes must feel designed rather than inverted. Avoid decorative chrome, blur, oversized shadows, loud gradients, and card-heavy layouts.
 
-## Near-term direction
+## Direction
 
-- Rename, wired to F2 and an inline editor.
-- Panels: a second pane beside the first.
-- GoTo with recent folders and path completion, and a command palette.
-- Fuzzy filtering.
-- Queued copy and move with progress, cancellation, and conflict handling.
-
-## Long-term direction
-
-- Search across the drive, with flattened results.
-- A preview inspector and lazy preview adapters.
-- Batch rename and saved layouts.
-- Archive browsing and creation.
-- File properties and hashes.
-- Git state and actions.
-- Cloud providers, FTP, and SFTP.
-- A Windows backend behind the same crate boundaries.
+The [roadmap](../ROADMAP.md) covers the Linux features available today. Near-term work includes real-device testing, broader clipboard compatibility and accessibility. Git branch actions, cloud providers and the Windows backend remain future work.
 
 Every extension follows the same rules. It must protect navigation speed, keep file operations in Rust, and make its integration boundary explicit.

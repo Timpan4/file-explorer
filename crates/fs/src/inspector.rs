@@ -1,5 +1,9 @@
 //! Metadata and bounded preview for one path, for the inspector panel.
 
+mod document;
+#[cfg(target_os = "linux")]
+mod media;
+
 use crate::{CancelFlag, FsError};
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -78,6 +82,8 @@ pub enum PreviewContent {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileInspection {
+    #[cfg(target_os = "linux")]
+    pub identity: crate::properties::Identity,
     pub path: PathBuf,
     pub kind: InspectKind,
     /// Size from `lstat`: a symlink reports the link, not its target.
@@ -105,11 +111,22 @@ pub fn inspect(
     limits: &InspectLimits,
     cancel: &CancelFlag,
 ) -> Result<FileInspection, FsError> {
+    inspect_with_media(path, limits, cancel, true)
+}
+
+pub fn inspect_with_media(
+    path: &Path,
+    limits: &InspectLimits,
+    cancel: &CancelFlag,
+    media: bool,
+) -> Result<FileInspection, FsError> {
     check(cancel)?;
     let metadata = fs::symlink_metadata(path)?;
     let kind = kind_of(&metadata.file_type());
     let (mode, uid, gid) = ownership(&metadata);
     let mut inspection = FileInspection {
+        #[cfg(target_os = "linux")]
+        identity: crate::properties::Identity::from_metadata(&metadata),
         path: path.to_path_buf(),
         kind,
         size: metadata.len(),
@@ -131,7 +148,7 @@ pub fn inspect(
             }
             Err(error) => PreviewContent::Error(format!("could not read link: {error}")),
         },
-        InspectKind::File => preview_file(path, limits, cancel)?,
+        InspectKind::File => preview_file(path, limits, cancel, media)?,
         special => PreviewContent::Unsupported(special_label(special).to_owned()),
     };
     Ok(inspection)
@@ -194,7 +211,7 @@ fn ownership(_metadata: &fs::Metadata) -> (Option<u32>, Option<u32>, Option<u32>
 /// Opens without following a symlink and without blocking on a FIFO, then checks the
 /// open descriptor is still a regular file. Guards a swap between `lstat` and open.
 #[cfg(unix)]
-fn open_regular(path: &Path) -> io::Result<File> {
+pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
     use rustix::fs::{Mode, OFlags};
     let fd = rustix::fs::open(
         path,
@@ -209,7 +226,7 @@ fn open_regular(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(not(unix))]
-fn open_regular(path: &Path) -> io::Result<File> {
+pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
     let file = File::open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("no longer a regular file"));
@@ -226,6 +243,7 @@ fn preview_file(
     path: &Path,
     limits: &InspectLimits,
     cancel: &CancelFlag,
+    media: bool,
 ) -> Result<PreviewContent, FsError> {
     let mut file = match open_regular(path) {
         Ok(file) => file,
@@ -255,6 +273,28 @@ fn preview_file(
             });
         }
         return decode_image(buffer, format, limits.max_image_pixels, cancel);
+    }
+
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    #[cfg(not(target_os = "linux"))]
+    let _ = media;
+    #[cfg(target_os = "linux")]
+    if let Some(kind) = media::Kind::detect(&ext, &buffer) {
+        if !media {
+            return Ok(PreviewContent::Unsupported(
+                "media previews are off in Settings".into(),
+            ));
+        }
+        return media::render(kind, file, limits, cancel).or_else(read_failure);
+    }
+    if buffer.starts_with(b"PK")
+        && let Some(part) = document::part(&ext)
+    {
+        return document::preview(file, part, limits, cancel).or_else(read_failure);
     }
 
     let text_cap = limits.max_text_bytes.saturating_add(1);

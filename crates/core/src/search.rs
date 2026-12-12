@@ -66,6 +66,71 @@ pub fn rank_hits(query: &str, candidates: &[SearchCandidate]) -> Vec<SearchHit> 
     hits
 }
 
+/// Stream ranked matches in bounded batches. Retaining only the current
+/// best distinct paths lets multiple, potentially overlapping roots merge.
+pub struct TopHits {
+    needle: String,
+    limit: usize,
+    hits: Vec<SearchHit>,
+    limited: bool,
+}
+
+impl TopHits {
+    pub fn new(query: &str, limit: usize) -> Self {
+        Self {
+            needle: query.trim().to_lowercase(),
+            limit,
+            hits: Vec::new(),
+            limited: false,
+        }
+    }
+
+    pub fn consider(&mut self, candidate: SearchCandidate) {
+        if let Some(score) = score(&self.needle, &candidate) {
+            if self.limit == 0 {
+                self.limited = true;
+                return;
+            }
+            self.hits.push(SearchHit { candidate, score });
+            if self.hits.len() >= self.limit.saturating_mul(2) {
+                self.trim();
+            }
+        }
+    }
+
+    /// Merge ranking batches for the same normalized query and result limit.
+    /// Returns an error before changing this batch if either parameter differs.
+    pub fn merge(&mut self, other: Self) -> Result<(), &'static str> {
+        if self.needle != other.needle || self.limit != other.limit {
+            return Err("incompatible search batches");
+        }
+        self.limited |= other.limited;
+        self.hits.extend(other.hits);
+        self.trim();
+        Ok(())
+    }
+
+    fn trim(&mut self) {
+        self.hits.sort_by(compare_hits);
+        let keep = {
+            let mut seen = std::collections::HashSet::with_capacity(self.hits.len());
+            self.hits
+                .iter()
+                .map(|hit| seen.insert(hit.candidate.raw_path.as_os_str()))
+                .collect::<Vec<_>>()
+        };
+        let mut keep = keep.into_iter();
+        self.hits.retain(|_| keep.next() == Some(true));
+        self.limited |= self.hits.len() > self.limit;
+        self.hits.truncate(self.limit);
+    }
+
+    pub fn finish(mut self) -> (Vec<SearchHit>, bool) {
+        self.trim();
+        (self.hits, self.limited)
+    }
+}
+
 fn score(needle: &str, candidate: &SearchCandidate) -> Option<i32> {
     if needle.is_empty() {
         return Some(0);
@@ -104,6 +169,17 @@ fn compare_hits(a: &SearchHit, b: &SearchHit) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_limit_and_incompatible_merges_preserve_the_result_contract() {
+        let mut top = TopHits::new("one", 0);
+        top.consider(candidate("one"));
+        assert!(top.merge(TopHits::new("one", 1)).is_err());
+        assert!(top.merge(TopHits::new("other", 0)).is_err());
+        assert!(top.merge(TopHits::new(" ONE ", 0)).is_ok());
+        let (hits, limited) = top.finish();
+        assert!(limited && hits.is_empty());
+    }
 
     fn candidate(rel_path: &str) -> SearchCandidate {
         let (parent_rel, file_name) = rel_path.rsplit_once('/').unwrap_or(("", rel_path));

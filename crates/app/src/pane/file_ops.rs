@@ -14,7 +14,7 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<String, FsError>> {
-        self.create_entry(fs::create_folder, window, cx)
+        self.create_entry(fs::recovery::EntryEdit::create_folder, window, cx)
     }
 
     pub(crate) fn refresh_after_transfer(

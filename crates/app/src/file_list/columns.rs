@@ -45,7 +45,7 @@ impl Columns {
         columns
     }
 
-    fn max_drag_width(self, width: Pixels, column: DetailColumn) -> Option<i64> {
+    fn max_drag_width(self, width: Pixels, column: DetailColumn) -> Option<f32> {
         let dragged = match column {
             DetailColumn::Modified => self.modified,
             DetailColumn::Type => self.kind,
@@ -55,7 +55,7 @@ impl Columns {
             + self.kind.unwrap_or_default()
             + self.size.unwrap_or_default();
         let available = f32::from(width) - ROW_CHROME_WIDTH - NAME_MIN_WIDTH - occupied;
-        Some((dragged + available).floor() as i64)
+        Some(dragged + available)
     }
 }
 
@@ -137,6 +137,7 @@ impl HeaderResize {
                         .max_drag_width(press.list_width, column);
                     press.press.set(limit.map(|limit| Press {
                         x: event.position.x,
+                        panel_width: press.list_width,
                         width: widths.width(column),
                         limit,
                     }));
@@ -160,7 +161,14 @@ impl HeaderResize {
         };
         // Name absorbs the change, so the fixed column's right edge stays put.
         let width = f32::from(press.width) + f32::from(press.x - x);
-        self.set_width(column, (width.round() as i64).min(press.limit), cx);
+        // Preserve the starting set of visible columns while accounting for a panel resize.
+        let shrink = f32::from(press.panel_width - self.list_width).max(0.);
+        let limit = (press.limit - shrink).floor() as i64;
+        if limit < i64::from(column.min_width()) {
+            self.press.set(None);
+            return;
+        }
+        self.set_width(column, (width.round() as i64).min(limit), cx);
     }
 
     fn set_width(&self, column: DetailColumn, width: i64, cx: &mut App) {
@@ -180,9 +188,10 @@ pub(crate) fn update_widths(current: &Entity<ColumnWidths>, widths: ColumnWidths
 
 #[derive(Clone, Copy)]
 struct Press {
+    panel_width: Pixels,
     x: Pixels,
     width: u16,
-    limit: i64,
+    limit: f32,
 }
 
 struct ResizeDrag {
@@ -209,6 +218,23 @@ mod tests {
             columns.kind.is_some(),
             columns.size.is_some(),
         )
+    }
+
+    #[gpui_kit::test]
+    fn shrinking_below_the_drag_limit_keeps_the_shared_width(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            let widths = cx.new(|_| ColumnWidths::default());
+            let gesture = HeaderResize::new(widths.clone(), widths.entity_id()).at_width(px(400.));
+            gesture.press.set(Some(Press {
+                x: px(100.),
+                width: 140,
+                limit: 140.,
+                panel_width: px(520.),
+            }));
+            gesture.drag_to(DetailColumn::Modified, px(120.), cx);
+            assert_eq!(*widths.read(cx), ColumnWidths::default());
+            assert!(gesture.press.get().is_none());
+        });
     }
 
     #[test]

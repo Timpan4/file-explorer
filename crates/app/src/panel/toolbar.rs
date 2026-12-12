@@ -221,7 +221,18 @@ impl Panel {
     ) {
         match event {
             InputEvent::PressEnter { .. } => {
-                let typed = input.read(cx).value().to_string();
+                let typed = input.read(cx).value().trim().to_owned();
+                if typed.starts_with("sftp://") || typed.starts_with("smb://") {
+                    if let Err(message) = crate::devices::validate_remote(&typed) {
+                        self.show_action_error(message, cx);
+                        return;
+                    }
+                    self.stop_editing_address(window, cx);
+                    self.address
+                        .update(cx, |field, cx| field.set_value("", window, cx));
+                    cx.emit(PanelEvent::Connect(typed));
+                    return;
+                }
                 let target = self.address_target(&typed);
                 self.open_address(typed, target, window, cx);
             }
@@ -387,7 +398,7 @@ impl Panel {
                         IconName::RefreshCw,
                         true,
                         cx,
-                        |this, _, cx| this.with_pane(cx, |pane, cx| pane.refresh(cx)),
+                        |this, _, cx| this.with_pane(cx, |pane, cx| pane.retry(cx)),
                     )),
             )
             .child(divider(&glass))

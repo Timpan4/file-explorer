@@ -6,7 +6,7 @@ Use a stable Rust toolchain with `rustfmt` and `clippy`. CI installs both. The w
 
 Install the system packages in the [README](../README.md#build-and-run) before the first build.
 
-Dependencies are managed by Cargo. There is no separate package manager.
+The root Cargo.lock is authoritative for all workspace crates. Use locked builds and tests. The [package builder](release.md) includes this lockfile and the GPUI patch.
 
 ## Commands
 
@@ -34,7 +34,7 @@ The example takes `--size WxH`, `--scale F`, `--light`, `--select N`, and `--fil
 
 ## Local verification bundle
 
-Before hand-off, run the three checks above. They match the Ubuntu job in CI.
+Before hand-off, run the three checks above. They match the Ubuntu job in CI. For a Linux release, also exercise the [private Wayland tests](cosmic.md#isolated-verification), [package upgrade](release.md) and [performance harness](performance.md).
 
 ## Continuous integration
 
@@ -48,8 +48,8 @@ Before hand-off, run the three checks above. They match the Ubuntu job in CI.
 
 Use the latest stable version by default. Before adding, upgrading, or recommending a dependency, verify its current stable version from an authoritative source. Use `cargo search` or `cargo info`, or the crates.io page.
 
-- GPUI Kit is pinned to `=0.12.0` in the workspace. Upgrade it in one deliberate step, because GPUI changes often ([ADR 0002](decisions/0002-gpui-linux-first.md)).
-- Before using a GPUI Kit API, read its source in the cargo registry (`gpui-kit-0.12.0`, `gpui-component-0.12.0`, `gpui-base-0.12.0`, and `gpui-pre-0.3.15`). Do not invent APIs.
+- GPUI Kit is pinned to `=0.13.0` in the workspace. Upgrade it in one deliberate step, because GPUI changes often ([ADR 0002](decisions/0002-gpui-linux-first.md)).
+- Before using a GPUI Kit API, read its source in the cargo registry (`gpui-kit-0.13.0`, `gpui-component-0.13.0`, `gpui-base-0.13.0`, and `gpui-pre-0.3.16`). Do not invent APIs.
 
 If the latest stable version conflicts with a project constraint, choose the newest compatible version and record why.
 

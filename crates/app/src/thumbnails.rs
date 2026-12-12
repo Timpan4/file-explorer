@@ -7,13 +7,68 @@
 //! image must be released from the atlas, which needs to know what was evicted.
 
 use crate::inspector;
-use file_explorer_fs::thumbnails::{ThumbnailKey, ThumbnailLimits, generate_thumbnail};
+use file_explorer_fs::thumbnails::{
+    ThumbnailKey, ThumbnailLimits, ThumbnailStore, generate_cached_thumbnail,
+};
 use file_explorer_fs::{CancelFlag, FsError};
 use gpui_kit::{App, AppContext as _, Context, RenderImage, Subscription, Task};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+
+#[derive(Clone)]
+pub struct DiskCache {
+    store: ThumbnailStore,
+    available: bool,
+}
+impl DiskCache {
+    pub fn new(directory: PathBuf) -> Self {
+        Self {
+            store: ThumbnailStore::new(directory),
+            available: true,
+        }
+    }
+    pub(crate) fn available(cx: &App) -> bool {
+        cx.try_global::<Self>().is_some_and(|cache| cache.available)
+    }
+    fn refresh(cx: &mut App) {
+        let Some(cache) = cx.try_global::<Self>() else {
+            return;
+        };
+        // Always read the current generation. A disabled cache may still
+        // have a decoder finishing on a background worker.
+        let available = cache.store.available();
+        if available != cache.available {
+            cx.global_mut::<Self>().available = available;
+        }
+    }
+
+    pub(crate) fn configure(enabled: bool, cx: &mut App) {
+        if !cx.has_global::<Self>() {
+            return;
+        }
+        let cache = cx.global_mut::<Self>();
+        if !enabled {
+            let retiring = cache.store.reset();
+            cache.available = true;
+            cx.background_spawn(async move { retiring.revoke() })
+                .detach();
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let store = cache.store.clone();
+            let probe = cx.background_spawn(async move { store.probe() });
+            cx.spawn(async move |cx| {
+                probe.await;
+                cx.update(Self::refresh);
+            })
+            .detach();
+        }
+    }
+}
+impl gpui_kit::Global for DiskCache {}
 
 /// The inspector's image bounds (16 MiB files, 25 million source pixels), so a file
 /// that previews there also gets a tile thumbnail.
@@ -128,8 +183,18 @@ impl Thumbnails {
         let cancel = self.cancel.clone();
         let path = key.path.clone();
         let max_edge = key.max_edge;
+        let cache = cx
+            .try_global::<DiskCache>()
+            .filter(|_| crate::preferences::current(cx).is_some_and(|p| p.disk_thumbnails))
+            .cloned();
         let work = cx.background_spawn(async move {
-            let thumbnail = generate_thumbnail(&path, max_edge, &LIMITS, &cancel)?;
+            let thumbnail = generate_cached_thumbnail(
+                cache.as_ref().map(|d| &d.store),
+                &path,
+                max_edge,
+                &LIMITS,
+                &cancel,
+            )?;
             Ok::<_, FsError>(thumbnail.and_then(|thumbnail| {
                 inspector::image::render_image(
                     thumbnail.width,
@@ -142,6 +207,7 @@ impl Thumbnails {
             let key = key.clone();
             async move |this, cx| {
                 let result = work.await;
+                cx.update(DiskCache::refresh);
                 this.update(cx, |this, cx| this.finish(key, result, cx))
                     .ok();
             }

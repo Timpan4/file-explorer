@@ -1,5 +1,7 @@
 //! Bounded image thumbnails for the grid view.
 
+#[cfg(target_os = "linux")]
+mod disk;
 use crate::{CancelFlag, FsError};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use std::collections::VecDeque;
@@ -51,6 +53,79 @@ pub fn generate_thumbnail(
     limits: &ThumbnailLimits,
     cancel: &CancelFlag,
 ) -> Result<Option<ThumbnailImage>, FsError> {
+    generate_cached_thumbnail(None, path, max_edge, limits, cancel)
+}
+
+/// Shared across background decoders for one enabled cache generation.
+#[derive(Clone)]
+pub struct ThumbnailStore {
+    directory: PathBuf,
+    permit: crate::WritePermit,
+    retry_after: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    write_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ThumbnailStore {
+    pub fn new(directory: PathBuf) -> Self {
+        Self {
+            directory,
+            permit: Default::default(),
+            retry_after: Default::default(),
+            write_failed: Default::default(),
+        }
+    }
+
+    pub fn available(&self) -> bool {
+        !self.write_failed.load(Ordering::Relaxed) && self.retry().is_none()
+    }
+
+    fn retry(&self) -> std::sync::MutexGuard<'_, Option<std::time::Instant>> {
+        self.retry_after
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn directory_status(&self, ok: bool) {
+        *self.retry() =
+            (!ok).then(|| std::time::Instant::now() + std::time::Duration::from_secs(5));
+    }
+
+    /// Stop new writes immediately. Drain the last admitted rename off the UI thread.
+    #[must_use]
+    pub fn reset(&mut self) -> crate::WritePermit {
+        self.permit.stop();
+        let fresh = Self::new(self.directory.clone());
+        std::mem::replace(self, fresh).permit
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn probe(&self) {
+        if self.permit.active() {
+            let result = crate::cache::private_directory(&self.directory.join("thumbnails"))
+                .and_then(|dir| {
+                    use std::io::Write;
+                    use std::os::fd::AsRawFd;
+                    let Some(lock) = disk::writer_lock(&dir)? else {
+                        return Ok(());
+                    };
+                    let path = format!("/proc/self/fd/{}", dir.as_raw_fd());
+                    let result = tempfile::tempfile_in(path)?.write_all(b"probe");
+                    let _ = lock.unlock();
+                    result
+                });
+            self.directory_status(result.is_ok());
+        }
+    }
+}
+
+pub fn generate_cached_thumbnail(
+    cache: Option<&ThumbnailStore>,
+    path: &Path,
+    max_edge: u32,
+    limits: &ThumbnailLimits,
+    cancel: &CancelFlag,
+) -> Result<Option<ThumbnailImage>, FsError> {
     check(cancel)?;
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_file()
@@ -70,13 +145,58 @@ pub fn generate_thumbnail(
     if !opened.is_file() || opened.len() > limits.max_file_bytes {
         return Ok(None);
     }
-    let Some(bytes) = read_bounded(file, limits.max_file_bytes, cancel)? else {
+    #[cfg(not(target_os = "linux"))]
+    let _ = cache;
+    #[cfg(target_os = "linux")]
+    let slot = cache
+        .filter(|store| {
+            store.permit.active()
+                && store
+                    .retry()
+                    .is_none_or(|at| std::time::Instant::now() >= at)
+        })
+        .and_then(
+            |store| match disk::Slot::new(&store.directory, &opened, max_edge, limits) {
+                Ok(slot) => {
+                    store.directory_status(true);
+                    Some((slot, store))
+                }
+                Err(_) => {
+                    store.directory_status(false);
+                    None
+                }
+            },
+        );
+    #[cfg(target_os = "linux")]
+    if let Some((slot, store)) = &slot
+        && store.permit.active()
+        && let Ok(image) = slot.load()
+        && slot.current(&file)
+    {
+        check(cancel)?;
+        return Ok(Some(image));
+    }
+    let Some(bytes) = read_bounded(&file, limits.max_file_bytes, cancel)? else {
         return Ok(None);
     };
     let Some(format) = image::guess_format(&bytes).ok().filter(supported_format) else {
         return Ok(None);
     };
-    decode(bytes, format, max_edge, limits.max_source_pixels, cancel)
+    let image = decode(bytes, format, max_edge, limits.max_source_pixels, cancel)?;
+    #[cfg(target_os = "linux")]
+    if let (Some((slot, store)), Some(image)) = (slot, &image)
+        && store.permit.active()
+        && slot.current(&file)
+    {
+        check(cancel)?;
+        // Cache failures must never hide a successfully decoded thumbnail.
+        match slot.store(image, &file, &store.permit) {
+            Ok(false) => {} // Skipped stores say nothing about write health.
+            Ok(true) => store.write_failed.store(false, Ordering::Relaxed),
+            Err(_) => store.write_failed.store(true, Ordering::Relaxed),
+        }
+    }
+    Ok(image)
 }
 
 fn supported_format(format: &ImageFormat) -> bool {

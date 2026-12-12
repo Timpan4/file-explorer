@@ -1,6 +1,6 @@
 //! One panel: its tab strip, toolbar (navigation, breadcrumb/address, and filter), the
 //! active tab's file list, and a bottom bar with the view controls and counts. The
-//! window shows one panel or two side by side.
+//! workspace can lay out any combination of rows and columns.
 
 use crate::actions::*;
 use crate::file_list::HeaderResize;
@@ -30,16 +30,26 @@ mod breadcrumb;
 mod context_menu;
 pub(crate) mod drag_drop;
 mod list;
+mod marquee;
+mod tab_drag;
 mod tabs;
+pub(crate) use tab_drag::TabDrag;
 mod toolbar;
 
 pub(crate) enum PanelEvent {
+    Vacated,
     /// The panel's last tab was closed.
     Closed,
     /// The title bar's close control was pressed.
     CloseWindow,
     /// One of the panel's tabs arrived at a folder.
-    Visited(PathBuf),
+    Visited(gpui_kit::EntityId, PathBuf),
+    Activated(gpui_kit::EntityId),
+    TransferTab {
+        pane: gpui_kit::EntityId,
+        detach: bool,
+    },
+    Scrolled(gpui_kit::EntityId),
     FileOperation(FileCommand),
     DropTransfer(TransferRequest),
     /// Show a folder in the other panel, splitting the window first. The other panel
@@ -47,10 +57,12 @@ pub(crate) enum PanelEvent {
     OpenInOtherPanel(PathBuf),
     /// Add the folder to the bookmarks, or remove it if it is already there.
     ToggleBookmarkPath(PathBuf),
+    Connect(String),
 }
 
 struct Tab {
     pane: Entity<Pane>,
+    pending_error: Option<String>,
     _subscription: Subscription,
 }
 
@@ -84,9 +96,11 @@ pub struct Panel {
     clipboard: Entity<FileClipboard>,
     /// Details or grid, shared by the panel's tabs.
     view_mode: ViewMode,
+    fallback_mode: ViewMode,
     /// The grid's tile size, kept while the details view shows.
     density: GridDensity,
     grid: GridState,
+    marquee: Option<marquee::Marquee>,
     thumbnails: Entity<Thumbnails>,
     frame: FrameEdge,
     /// The tab strip's horizontal scroll, so an activated tab can be brought into view.
@@ -149,14 +163,20 @@ impl Panel {
             _column_widths_subscription: column_widths_subscription,
             clipboard,
             view_mode: ViewMode::default(),
+            fallback_mode: ViewMode::default(),
             density: GridDensity::default(),
             grid: GridState::default(),
+            marquee: None,
             thumbnails,
             frame: FrameEdge::default(),
             tab_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         }
+    }
+
+    pub(crate) fn frame_corners(&self) -> Corners<Pixels> {
+        self.frame.corners
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {
@@ -193,6 +213,45 @@ impl Panel {
 
     /// Switches between details and grid. A grid mode also sets the remembered density.
     pub fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        if !crate::preferences::current(cx).is_some_and(|p| p.remember_views) {
+            self.fallback_mode = mode;
+        }
+        self.apply_mode_with_anchor(mode, false, cx);
+        let pane = self.active_pane().read(cx);
+        let mut view = self.folder_view(pane.dir(), pane.sort(), pane.show_hidden(), cx);
+        view.mode = mode.into();
+        crate::preferences::remember(view, cx);
+    }
+
+    fn folder_view(
+        &self,
+        dir: &std::path::Path,
+        sort: file_explorer_core::SortSpec,
+        hidden: bool,
+        cx: &gpui_kit::App,
+    ) -> file_explorer_core::state::FolderView {
+        crate::preferences::folder(dir, cx)
+            .cloned()
+            .unwrap_or_else(|| file_explorer_core::state::FolderView {
+                path: dir.to_owned(),
+                mode: self.view_mode.into(),
+                sort,
+                hidden,
+            })
+    }
+
+    fn use_folder_view(&mut self, cx: &mut Context<Self>) {
+        let mode = crate::preferences::folder(self.active_pane().read(cx).dir(), cx)
+            .map_or(self.fallback_mode, |v| v.mode.into());
+        self.apply_mode_with_anchor(mode, true, cx);
+    }
+
+    pub(crate) fn apply_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        self.fallback_mode = mode;
+        self.use_folder_view(cx);
+    }
+
+    fn apply_mode_with_anchor(&mut self, mode: ViewMode, restore: bool, cx: &mut Context<Self>) {
         if let ViewMode::Grid(density) = mode {
             self.density = density;
         }
@@ -206,13 +265,21 @@ impl Panel {
                 // `Pane` keeps its own handle in step with the cursor only while
                 // details shows, so bring it back to the cursor.
                 let pane = self.active_pane().read(cx);
-                if let Some(position) = pane.selection().cursor_position(pane.rows()) {
+                if restore && pane.filter().is_empty() && pane.has_complete_listing() {
+                    pane.restore_viewport(&pane.scroll, 1);
+                } else if let Some(position) = pane.selection().cursor_position(pane.rows()) {
                     pane.scroll
                         .scroll_to_item(position, gpui_kit::ScrollStrategy::Nearest);
+                } else if pane.has_complete_listing() {
+                    pane.restore_viewport(&pane.scroll, 1);
                 }
             }
-            ViewMode::Grid(_) => self.grid.reset(),
+            ViewMode::Grid(_) if matches!(self.view_mode, ViewMode::Details) => {
+                self.grid.reset(restore)
+            }
+            ViewMode::Grid(_) => {}
         }
+        self.marquee = None;
         self.view_mode = mode;
         cx.notify();
     }
@@ -256,6 +323,8 @@ impl Panel {
         let (action, paths) = match &command {
             FileCommand::Capture(ClipboardMode::Copy, paths) => ("Copy", paths.as_slice()),
             FileCommand::Capture(ClipboardMode::Cut, paths) => ("Cut", paths.as_slice()),
+            FileCommand::Compress(paths) => ("Compress", paths.as_slice()),
+            FileCommand::Extract(path) => ("Extract", std::slice::from_ref(path)),
             FileCommand::Paste(dir) => ("Paste", std::slice::from_ref(dir)),
             FileCommand::Transfer(kind, paths) => {
                 let action = match kind {
@@ -315,14 +384,50 @@ impl Panel {
     ) {
         match event {
             PaneEvent::Navigated => {
-                self.error = None;
-                cx.emit(PanelEvent::Visited(pane.read(cx).dir().to_path_buf()));
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.pane == *pane) {
+                    tab.pending_error = None;
+                }
+                cx.emit(PanelEvent::Visited(
+                    pane.entity_id(),
+                    pane.read(cx).dir().to_path_buf(),
+                ));
                 if pane == self.active_pane() {
+                    self.error = None;
                     self.editing_address = false;
+                    if !pane.read(cx).is_showing_previous_folder() {
+                        self.use_folder_view(cx);
+                    }
                     self.sync_filter(window, cx);
                 }
             }
-            PaneEvent::Failed(message) => self.error = Some(message.clone()),
+            PaneEvent::FolderShown => {
+                if pane == self.active_pane() && !pane.read(cx).is_showing_previous_folder() {
+                    self.use_folder_view(cx);
+                }
+            }
+            // Prepaint already showed the new viewport. Saving it needs no redraw.
+            PaneEvent::Scrolled => return cx.emit(PanelEvent::Scrolled(pane.entity_id())),
+            PaneEvent::ViewChanged {
+                dir,
+                sort,
+                hidden,
+                sorting,
+            } => {
+                let mut view = self.folder_view(dir, *sort, *hidden, cx);
+                if *sorting {
+                    view.sort = *sort;
+                } else {
+                    view.hidden = *hidden;
+                }
+                crate::preferences::remember(view, cx);
+            }
+            PaneEvent::Failed(message) => {
+                if pane == self.active_pane() {
+                    self.error = Some(message.clone());
+                } else if let Some(tab) = self.tabs.iter_mut().find(|t| t.pane == *pane) {
+                    tab.pending_error = Some(message.clone());
+                }
+            }
         }
         cx.notify();
     }
@@ -356,6 +461,20 @@ impl Render for Panel {
             .id("panel")
             .key_context(PANEL)
             .track_focus(&self.focus)
+            .on_mouse_down(
+                gpui_kit::MouseButton::Navigate(gpui_kit::NavigationDirection::Back),
+                cx.listener(|this, _, w, cx| {
+                    this.focus_list(w, cx);
+                    this.with_pane(cx, |p, cx| p.go_back(cx));
+                }),
+            )
+            .on_mouse_down(
+                gpui_kit::MouseButton::Navigate(gpui_kit::NavigationDirection::Forward),
+                cx.listener(|this, _, w, cx| {
+                    this.focus_list(w, cx);
+                    this.with_pane(cx, |p, cx| p.go_forward(cx));
+                }),
+            )
             .flex()
             .flex_col()
             .flex_1()
@@ -369,7 +488,7 @@ impl Render for Panel {
             }))
             .on_action(cx.listener(|this, _: &GoUp, _, cx| this.with_pane(cx, |p, cx| p.go_up(cx))))
             .on_action(
-                cx.listener(|this, _: &Refresh, _, cx| this.with_pane(cx, |p, cx| p.refresh(cx))),
+                cx.listener(|this, _: &Refresh, _, cx| this.with_pane(cx, |p, cx| p.retry(cx))),
             )
             .on_action(cx.listener(|this, _: &ToggleHidden, _, cx| {
                 this.with_pane(cx, |p, cx| p.toggle_hidden(cx))
@@ -381,6 +500,8 @@ impl Render for Panel {
                 let dir = this.active_pane().read(cx).dir().to_path_buf();
                 this.open_tab(dir, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &TabLeft, w, cx| this.reorder(-1, w, cx)))
+            .on_action(cx.listener(|this, _: &TabRight, w, cx| this.reorder(1, w, cx)))
             .on_action(cx.listener(Self::close_tab))
             .on_action(cx.listener(Self::toggle_tab_lock))
             .on_action(cx.listener(Self::duplicate_tab))

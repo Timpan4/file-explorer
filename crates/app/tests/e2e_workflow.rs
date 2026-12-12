@@ -122,3 +122,33 @@ async fn search_reveal_inspect_copy_and_paste_into_the_other_panel(cx: &mut Test
     });
     assert!(listed, "the destination panel lists the pasted file");
 }
+
+#[gpui_kit::test]
+fn desktop_reveal_groups_hidden_items_and_keeps_the_locked_tab(cx: &mut TestAppContext) {
+    use file_explorer_fs::launch::{Intent, resolve};
+    let temp = tempfile::tempdir().unwrap();
+    let (workspace, cx) = open(cx, temp.path());
+    cx.simulate_keystrokes("ctrl-shift-l");
+    let other = temp.path().join("another folder");
+    fs::create_dir(&other).unwrap();
+    let paths = vec![other.join(".hidden"), other.join("visible")];
+    for path in &paths {
+        fs::write(path, "example").unwrap();
+    }
+    for _ in 0..2 {
+        let targets = resolve(Intent::Properties, paths.clone());
+        cx.update(|window, cx| workspace.update(cx, |w, cx| w.show_targets(targets, window, cx)));
+        cx.run_until_parked();
+        let mut revealed = selected(&workspace, cx);
+        revealed.sort();
+        assert_eq!(revealed, paths);
+        cx.update(|_, cx| {
+            let w = workspace.read(cx);
+            assert!(w.inspector().is_some());
+            assert_eq!(w.active_panel().read(cx).tab_count(), 2);
+        });
+    }
+    cx.simulate_keystrokes("ctrl-shift-tab");
+    assert_eq!(active_dir(&workspace, cx), temp.path());
+    assert!(cx.update(|_, cx| workspace.read(cx).active_pane(cx).read(cx).is_locked()));
+}

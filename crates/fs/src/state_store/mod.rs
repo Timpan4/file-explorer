@@ -2,7 +2,11 @@
 
 mod atomic;
 mod bookmarks;
+mod preferences;
 mod session;
+mod windows;
+pub use preferences::{load_preferences, save_preferences};
+pub use windows::{load_windows, save_windows, save_windows_if_enabled};
 mod stored_path;
 
 pub use bookmarks::{load_bookmarks, save_bookmarks};
@@ -10,6 +14,18 @@ pub use session::{load_session, save_session};
 
 use crate::places::config_home;
 use std::path::{Path, PathBuf};
+
+/// Keep bad optional lists local to their field. A malformed container
+/// contributes one invalid row to the same warning as bad elements.
+fn optional_rows<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<serde_json::Value>, D::Error> {
+    use serde::Deserialize as _;
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Array(rows) => rows,
+        _ => vec![serde_json::Value::Null],
+    })
+}
 
 #[derive(Clone, Debug)]
 pub struct Locations {

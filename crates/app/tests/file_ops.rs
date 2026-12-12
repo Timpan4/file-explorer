@@ -1,5 +1,8 @@
 #![cfg(target_os = "linux")]
 
+#[path = "../../fs/tests/support/mod.rs"]
+mod fixture;
+
 use file_explorer::{NativeClipboard, Workspace, pane::LiveRefresh};
 use file_explorer_core::clipboard_formats::{GNOME_FILES, KDE_CUT_SELECTION, PLAIN_TEXT, URI_LIST};
 use gpui_kit::base::Root;
@@ -379,6 +382,48 @@ async fn keep_both_applies_to_the_job_after_tab_switch_and_navigation(cx: &mut T
 }
 
 #[gpui_kit::test]
+async fn keyboard_conflicts_respect_focus_and_offered_actions(cx: &mut TestAppContext) {
+    let folders = Folders::new();
+    for name in ["one", "two"] {
+        fs::write(folders.source.join(name), name).unwrap();
+        fs::write(folders.destination.join(name), "old").unwrap();
+    }
+    let (ws, cx) = open(cx, &folders.source);
+    cx.simulate_keystrokes("ctrl-a ctrl-c");
+    navigate(&ws, &folders.destination, cx);
+    cx.simulate_keystrokes("ctrl-v");
+    let target = folders.destination.join("one");
+    wait_for_conflict(&ws, &target, cx).await;
+    // Outside the bar, after Escape or for incompatible conflict types,
+    // no key should release the waiting worker.
+    for keys in ["alt-k", "f6 alt-m", "escape alt-s"] {
+        cx.simulate_keystrokes(keys);
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(
+                ws.read(cx).file_operations().read(cx).conflict(),
+                Some(target.as_path())
+            )
+        });
+    }
+    assert!(cx.debug_bounds("file-ops-keep").is_some());
+    cx.simulate_keystrokes("f6 alt-a alt-k");
+    wait_for_outcome(&ws, cx).await;
+    for name in ["one", "two"] {
+        assert_eq!(
+            fs::read_to_string(folders.destination.join(name)).unwrap(),
+            "old"
+        );
+        assert_eq!(
+            fs::read_to_string(folders.destination.join(format!("{name} (2)"))).unwrap(),
+            name
+        );
+    }
+    cx.simulate_keystrokes("ctrl-a");
+    cx.update(|_, cx| assert_eq!(ws.read(cx).active_pane(cx).read(cx).selection().len(), 4));
+}
+
+#[gpui_kit::test]
 async fn cancel_wakes_the_conflict_worker_and_starts_the_next_job(cx: &mut TestAppContext) {
     let folders = Folders::new();
     fs::write(folders.source.join("file.txt"), "file").unwrap();
@@ -413,9 +458,9 @@ async fn cancel_wakes_the_conflict_worker_and_starts_the_next_job(cx: &mut TestA
 
 #[gpui_kit::test]
 async fn delete_uses_the_queue_and_refreshes_the_cursor(cx: &mut TestAppContext) {
-    const FIXTURE: &str = "FILE_EXPLORER_APP_TEST_TRASH";
-    if let Some(root) = std::env::var_os(FIXTURE) {
-        let source = PathBuf::from(root).join("source");
+    const TEST: &str = "delete_uses_the_queue_and_refreshes_the_cursor";
+    if let Some(root) = fixture::child(TEST) {
+        let source = root.join("source");
         let (workspace, cx) = open(cx, &source);
         cx.simulate_keystrokes("home delete");
         wait_for_outcome(&workspace, cx).await;
@@ -435,19 +480,7 @@ async fn delete_uses_the_queue_and_refreshes_the_cursor(cx: &mut TestAppContext)
     let root = folders.source.parent().unwrap();
     fs::write(folders.source.join("first.txt"), "first").unwrap();
     fs::write(folders.source.join("second.txt"), "second").unwrap();
-    let child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "delete_uses_the_queue_and_refreshes_the_cursor"])
-        .env(FIXTURE, root)
-        .env("XDG_DATA_HOME", root)
-        .env("HOME", root)
-        .output()
-        .unwrap();
-    assert!(
-        child.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&child.stdout),
-        String::from_utf8_lossy(&child.stderr)
-    );
+    fixture::run(&mut fixture::command(TEST, root));
     assert_eq!(
         fs::read_to_string(root.join("Trash/files/first.txt")).unwrap(),
         "first"
@@ -456,4 +489,221 @@ async fn delete_uses_the_queue_and_refreshes_the_cursor(cx: &mut TestAppContext)
         fs::read_to_string(folders.source.join("second.txt")).unwrap(),
         "second"
     );
+}
+
+#[gpui_kit::test]
+async fn conflict_replace_then_keyboard_undo_and_trash_restore(cx: &mut TestAppContext) {
+    const TEST: &str = "conflict_replace_then_keyboard_undo_and_trash_restore";
+    if let Some(root) = fixture::child(TEST) {
+        let source = root.join("source");
+        let dest = root.join("destination");
+        let file = dest.join("a");
+        let (workspace, cx) = open(cx, &source);
+        // Restore the only item via the browser, independent of the Undo shortcut.
+        cx.simulate_keystrokes("home delete");
+        wait_for_outcome(&workspace, cx).await;
+        assert!(!source.join("a").exists());
+        cx.simulate_keystrokes("ctrl-shift-delete");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down enter");
+        wait_for_outcome(&workspace, cx).await;
+        assert!(cx.debug_bounds("trash-browser").is_none());
+        assert_eq!(fs::read(source.join("a")).unwrap(), b"new");
+        cx.simulate_keystrokes("home ctrl-c");
+        navigate(&workspace, &dest, cx);
+        cx.simulate_keystrokes("ctrl-v");
+        wait_for_conflict(&workspace, &file, cx).await;
+        click(cx, "file-ops-resolve");
+        wait_for_outcome(&workspace, cx).await;
+        assert_eq!(fs::read(&file).unwrap(), b"new");
+        cx.simulate_keystrokes("ctrl-z");
+        wait_for_outcome(&workspace, cx).await;
+        assert_eq!(fs::read(&file).unwrap(), b"old");
+        cx.simulate_keystrokes("home delete");
+        wait_for_outcome(&workspace, cx).await;
+        assert!(!file.exists());
+        cx.simulate_keystrokes("ctrl-z");
+        wait_for_outcome(&workspace, cx).await;
+        assert_eq!(fs::read(&file).unwrap(), b"old");
+        cx.simulate_keystrokes("ctrl-shift-delete");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("trash-browser").is_some());
+        cx.simulate_keystrokes("ctrl-e enter escape");
+        assert!(cx.debug_bounds("trash-browser").is_some());
+        cx.simulate_keystrokes("escape");
+        assert!(cx.debug_bounds("trash-browser").is_none());
+        assert_eq!(fs::read(source.join("a")).unwrap(), b"new");
+        return;
+    }
+    let folders = Folders::new();
+    let root = folders.source.parent().unwrap();
+    fs::write(folders.source.join("a"), b"new").unwrap();
+    fs::write(folders.destination.join("a"), b"old").unwrap();
+    fixture::run(&mut fixture::command(TEST, root));
+}
+
+#[ignore = "scripts/test-clipboard.sh provides a private wlroots seat and a separate peer"]
+#[gpui_kit::test]
+async fn wayland_clipboard_interoperability(cx: &mut TestAppContext) {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Stdio};
+    struct Helper(Child);
+    impl Drop for Helper {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let dir = PathBuf::from(
+        std::env::var_os("EXPLORER_TEST_SEAT").expect("run scripts/test-clipboard.sh"),
+    );
+    assert_eq!(
+        std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        Some(dir.as_os_str())
+    );
+    assert_eq!(
+        std::env::var("WAYLAND_DISPLAY").unwrap(),
+        "wayland-explorer-test"
+    );
+    assert!(std::env::var_os("WAYLAND_SOCKET").is_none());
+    let peer = std::env::var_os("EXPLORER_TEST_PEER").unwrap();
+    let mut server = Helper(
+        Command::new(dir.join("seat"))
+            .current_dir(&dir)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut signals = BufReader::new(server.0.stdout.take().unwrap()).lines();
+    assert_eq!(signals.next().unwrap().unwrap(), "ready");
+    let native = cx.update(|cx| NativeClipboard::connect_display(cx).unwrap());
+    let files = dir.join("files");
+    let incoming = dir.join("peer");
+    let (workspace, cx) = open_with_clipboard(cx, &files, Some(native));
+    cx.simulate_keystrokes("ctrl-a");
+    let queue = cx.update(|_, cx| workspace.read(cx).file_operations().clone());
+    fs::write(dir.join("delay"), "").unwrap();
+    for (keys, check) in [("ctrl-c", "copy"), ("ctrl-x", "cut")] {
+        cx.simulate_keystrokes(keys);
+        cx.run_until_parked();
+        assert_eq!(signals.next().unwrap().unwrap(), "delayed");
+        assert_eq!(signals.next().unwrap().unwrap(), "selected");
+        assert!(Command::new(&peer).arg(check).status().unwrap().success());
+    }
+    fs::remove_file(dir.join("delay")).unwrap();
+    fs::write(dir.join("reject-second"), "").unwrap();
+    cx.simulate_keystrokes("ctrl-c ctrl-x");
+    cx.run_until_parked();
+    assert_eq!(signals.next().unwrap().unwrap(), "selected");
+    assert_eq!(signals.next().unwrap().unwrap(), "rejected");
+    fs::remove_file(dir.join("reject-second")).unwrap();
+    assert!(Command::new(&peer).arg("copy").status().unwrap().success());
+    assert_eq!(signals.next().unwrap().unwrap(), "destroyed");
+    assert!(Command::new(&peer).arg("copy").status().unwrap().success());
+    let retained = dir.join("retained");
+    fs::create_dir(&retained).unwrap();
+    navigate(&workspace, &retained, cx);
+    cx.simulate_keystrokes("ctrl-v");
+    wait_for_outcome(&workspace, cx).await;
+    assert_eq!(fs::read(retained.join("out file")).unwrap(), b"sent");
+    navigate(&workspace, &files, cx);
+    for (format, name, content) in [
+        ("gnome", "new file", "copied"),
+        ("kde", "move file", "moved"),
+    ] {
+        let _owner = Helper(Command::new(&peer).arg(format).spawn().unwrap());
+        assert_eq!(signals.next().unwrap().unwrap(), "selected");
+        if format == "gnome" {
+            fs::write(dir.join("reject"), "").unwrap();
+            cx.simulate_keystrokes("home ctrl-x");
+            assert_eq!(signals.next().unwrap().unwrap(), "rejected");
+            // A paste queued against a rejected Cut cannot silently adopt
+            // the foreign selection. Only a fresh paste can read that source.
+            cx.simulate_keystrokes("ctrl-v");
+            assert!(cx.update(|_, cx| queue.read(cx).is_busy()));
+            fs::remove_file(dir.join("reject")).unwrap();
+            assert_eq!(signals.next().unwrap().unwrap(), "destroyed");
+            cx.condition(&queue, |queue, _| !queue.is_busy()).await;
+            cx.run_until_parked();
+            assert!(!files.join(name).exists());
+            assert!(!cx.update(|_, cx| workspace.read(cx).is_cut(&files.join("out file"), cx)));
+        }
+        cx.simulate_keystrokes("ctrl-v");
+        wait_for_outcome(&workspace, cx).await;
+        assert_eq!(fs::read_to_string(files.join(name)).unwrap(), content);
+        assert_eq!(incoming.join(name).exists(), format == "gnome");
+        eprintln!("Peer → Explorer {format} passed");
+    }
+    assert_eq!(fs::read_to_string(files.join("out file")).unwrap(), "sent");
+}
+
+#[gpui_kit::test]
+async fn keyboard_undo_applies_to_the_latest_inline_or_archive_operation(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    const TEST: &str = "keyboard_undo_applies_to_the_latest_inline_or_archive_operation";
+    if let Some(root) = fixture::child(TEST) {
+        let dir = root.join("source");
+        let original = dir.join("a");
+        let permissions = || fs::metadata(&original).unwrap().permissions().mode() & 0o777;
+        let mode = permissions();
+        let (ws, cx) = open(cx, &dir);
+        cx.simulate_keystrokes("down ctrl-alt-x");
+        cx.run_until_parked();
+        wait_for_outcome(&ws, cx).await;
+        assert_eq!(permissions(), mode ^ 0o100);
+        cx.simulate_keystrokes("ctrl-z");
+        wait_for_outcome(&ws, cx).await;
+        assert_eq!(permissions(), mode);
+        cx.simulate_keystrokes("home f2");
+        cx.simulate_input("renamed");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(fs::read(dir.join("renamed")).unwrap(), b"source");
+        cx.simulate_keystrokes("ctrl-z");
+        wait_for_outcome(&ws, cx).await;
+        assert_eq!(fs::read(&original).unwrap(), b"source");
+        cx.simulate_keystrokes("home ctrl-alt-z");
+        wait_for_outcome(&ws, cx).await;
+        let zip = dir.join("a.zip");
+        assert!(zip.is_file());
+        cx.simulate_keystrokes("end ctrl-alt-e");
+        wait_for_outcome(&ws, cx).await;
+        assert_eq!(fs::read(dir.join("a (2)/a")).unwrap(), b"source");
+        cx.simulate_keystrokes("ctrl-z");
+        wait_for_outcome(&ws, cx).await;
+        assert!(!dir.join("a (2)").exists());
+        assert!(zip.is_file());
+        assert_eq!(fs::read(&original).unwrap(), b"source");
+        return;
+    }
+    let folders = Folders::new();
+    let root = folders.source.parent().unwrap();
+    fs::write(folders.source.join("a"), b"source").unwrap();
+    fixture::run(&mut fixture::command(TEST, root));
+    assert_eq!(
+        fs::read(root.join("Trash/files/a (2)/a")).unwrap(),
+        b"source"
+    );
+}
+
+#[gpui_kit::test]
+async fn first_rename_outcome_can_be_dismissed_from_the_keyboard(cx: &mut TestAppContext) {
+    let folders = Folders::new();
+    fs::write(folders.source.join("original"), b"one").unwrap();
+    let (ws, cx) = open(cx, &folders.source);
+    cx.simulate_keystrokes("down f2");
+    cx.simulate_input("renamed");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(folders.source.join("renamed").exists());
+    assert!(cx.debug_bounds("file-ops-dismiss").is_some());
+    cx.simulate_keystrokes("f6 enter");
+    cx.simulate_event(KeyUpEvent {
+        keystroke: Keystroke::parse("enter").unwrap(),
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("file-ops-dismiss").is_none());
+    cx.simulate_keystrokes("ctrl-z");
+    wait_for_outcome(&ws, cx).await;
+    assert_eq!(fs::read(folders.source.join("original")).unwrap(), b"one");
 }

@@ -5,12 +5,9 @@ mod dialog;
 use self::dialog::Dialog;
 use super::{Workspace, overlays::Overlay};
 use crate::actions::{OpenBatchRename, Rename, UndoBatchRename};
-use crate::pane::{BatchSelection, Pane, PaneEvent};
+use crate::pane::{BatchSelection, PaneEvent};
 use file_explorer_core::batch_rename::{Plan, Rule};
-use file_explorer_fs::{
-    CancelFlag,
-    batch_rename::{Snapshot, Undo},
-};
+use file_explorer_fs::{CancelFlag, batch_rename::Snapshot};
 use gpui_kit::base::Root;
 use gpui_kit::component::{WindowExt as _, notification::NotificationType};
 use gpui_kit::*;
@@ -20,7 +17,8 @@ use std::sync::{Arc, atomic::Ordering::Relaxed};
 #[derive(Default)]
 pub(super) struct BatchRename {
     pending: Option<Arc<CancelFlag>>,
-    undo: Option<Arc<Undo>>,
+    #[cfg(test)]
+    completion_gate: Option<futures::channel::oneshot::Receiver<()>>,
 }
 
 impl Drop for BatchRename {
@@ -38,30 +36,26 @@ enum Event {
 
 struct Refresh {
     dir: PathBuf,
-    panes: Vec<(WeakEntity<Pane>, BatchSelection, u64)>,
+    directory_id: Option<(u64, u64)>,
+    panes: std::collections::HashMap<EntityId, (BatchSelection, u64)>,
 }
 
 impl Refresh {
-    fn applied(self, cx: &mut App) {
-        for (pane, selection, revision) in self.panes {
+    fn finish(mut self, applied: bool, cx: &mut App) -> PathBuf {
+        for pane in Workspace::live_panes_in(&self.dir, self.directory_id, None, cx) {
+            let previous = self.panes.remove(&pane.entity_id());
             pane.update(cx, |pane, cx| {
-                if pane.dir() == self.dir && !pane.is_showing_previous_folder() {
+                if applied
+                    && pane.has_complete_listing()
+                    && let Some((selection, revision)) = previous
+                {
                     pane.refresh_batch_selection_at_revision(selection, revision, cx);
-                }
-            })
-            .ok();
-        }
-    }
-
-    fn failed(self, cx: &mut App) {
-        for (pane, _, _) in self.panes {
-            pane.update(cx, |pane, cx| {
-                if pane.dir() == self.dir {
+                } else {
                     pane.refresh(cx);
                 }
-            })
-            .ok();
+            });
         }
+        self.dir
     }
 }
 
@@ -117,7 +111,7 @@ impl Workspace {
             return;
         }
         let active = pane.read(cx);
-        if active.is_showing_previous_folder() {
+        if !active.has_complete_listing() {
             return;
         }
         let sources: Vec<_> = active
@@ -174,6 +168,7 @@ impl Workspace {
                 }
             },
         );
+        self.index_lookup = None;
         self.overlay = Some(Overlay::new(view.into(), vec![subscription]));
         cx.notify();
     }
@@ -184,23 +179,27 @@ impl Workspace {
         cx.notify();
     }
 
-    fn batch_refresh(&self, dir: &Path, plan: &Plan, cx: &App) -> Refresh {
-        let panes = self
-            .panels
-            .iter()
-            .flat_map(|slot| slot.panel.read(cx).panes())
+    fn batch_refresh(
+        &self,
+        dir: &Path,
+        directory_id: Option<(u64, u64)>,
+        plan: &Plan,
+        cx: &Context<Self>,
+    ) -> Refresh {
+        let panes = Self::live_panes_in(dir, directory_id, Some((self, cx.entity_id())), cx)
+            .into_iter()
             .filter_map(|pane| {
                 let active = pane.read(cx);
-                (active.dir() == dir && !active.is_showing_previous_folder()).then(|| {
+                active.has_complete_listing().then(|| {
                     (
-                        pane.downgrade(),
-                        active.batch_selection(plan),
-                        active.selection_revision(),
+                        pane.entity_id(),
+                        (active.batch_selection(plan), active.selection_revision()),
                     )
                 })
             })
             .collect();
         Refresh {
+            directory_id,
             dir: dir.to_owned(),
             panes,
         }
@@ -219,9 +218,25 @@ impl Workspace {
             return;
         }
         let cancel = Arc::new(CancelFlag::default());
+        let queue = self.file_ops.clone();
+        let Some(revision) =
+            queue.update(cx, |queue, cx| queue.begin_batch(cancel.clone(), false, cx))
+        else {
+            dialog.update(cx, |dialog, cx| {
+                dialog.failed(
+                    "Wait for the current file operation to finish.".into(),
+                    true,
+                    None,
+                    cx,
+                )
+            });
+            return;
+        };
+        #[cfg(test)]
+        let gate = self.batch_rename.completion_gate.take();
         self.batch_rename.pending = Some(cancel.clone());
         dialog.update(cx, |dialog, cx| dialog.set_running(window, cx));
-        let refresh = self.batch_refresh(dir, &plan, cx);
+        let refresh = self.batch_refresh(dir, Some(snapshot.directory_id()), &plan, cx);
         let count = plan.changed_count();
         let dialog = dialog.downgrade();
         cx.spawn_in(window, async move |this, cx| {
@@ -239,26 +254,32 @@ impl Workspace {
                     }
                 })
                 .await;
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                let _ = gate.await;
+            }
+            let (result, undo) = match result {
+                Ok(undo) => (Ok(()), Some(undo)),
+                Err(error) => (Err(error), None),
+            };
+            queue.update(cx, |queue, cx| queue.finish_batch(revision, undo, cx));
+            let dir = AsyncApp::update(cx, |cx| refresh.finish(result.is_ok(), cx));
             this.update_in(cx, |workspace, window, cx| {
                 if !workspace.complete_batch(&cancel) {
                     return;
                 }
                 let current = workspace.batch_dialog().is_some_and(|view| view == dialog);
                 match result {
-                    Ok(undo) => {
-                        workspace.batch_rename.undo = Some(Arc::new(undo));
-                        refresh.applied(cx);
+                    Ok(()) => {
                         if current {
                             workspace.close_batch_dialog(window, cx);
                         }
                         notice(format!("Renamed {count} entries"), window, cx);
                     }
                     Err(error) => {
-                        let reason =
-                            format!("Batch rename in {} failed. {error}", refresh.dir.display());
+                        let reason = format!("Batch rename in {} failed. {error}", dir.display());
                         let cancelled = error.cancelled && error.rollback.is_empty();
                         let keep_error = error.left_changes();
-                        refresh.failed(cx);
                         if cancelled {
                             notice("Batch rename cancelled".into(), window, cx);
                         } else if current {
@@ -287,36 +308,46 @@ impl Workspace {
         if self.batch_rename.pending.is_some() || self.batch_dialog_open() {
             return;
         }
-        let Some(undo) = self.batch_rename.undo.clone() else {
+        let cancel = Arc::new(CancelFlag::default());
+        let Some((revision, undo)) = self
+            .file_ops
+            .update(cx, |queue, cx| queue.take_batch(cancel.clone(), cx))
+        else {
             return;
         };
-        let cancel = Arc::new(CancelFlag::default());
         self.batch_rename.pending = Some(cancel.clone());
         let count = undo.plan().changed_count();
-        let refresh = self.batch_refresh(undo.dir(), undo.plan(), cx);
+        let refresh = self.batch_refresh(undo.dir(), Some(undo.directory_id()), undo.plan(), cx);
+        let queue = self.file_ops.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let result = cx
+            let (result, undo) = cx
                 .background_spawn({
                     let cancel = cancel.clone();
-                    async move { undo.execute(&cancel) }
+                    async move { (undo.execute(&cancel), undo) }
                 })
                 .await;
+            queue.update(cx, |queue, cx| {
+                queue.finish_batch(
+                    revision,
+                    result
+                        .as_ref()
+                        .is_err_and(|error| !error.left_changes())
+                        .then_some(undo),
+                    cx,
+                )
+            });
+            let dir = AsyncApp::update(cx, |cx| refresh.finish(result.is_ok(), cx));
             this.update_in(cx, |workspace, window, cx| {
                 if !workspace.complete_batch(&cancel) {
                     return;
                 }
                 match result {
                     Ok(()) => {
-                        workspace.batch_rename.undo = None;
-                        refresh.applied(cx);
                         notice(format!("Restored {count} names"), window, cx);
                     }
                     Err(error) => {
-                        let reason = format!(
-                            "Undo batch rename in {} failed. {error}",
-                            refresh.dir.display()
-                        );
-                        refresh.failed(cx);
+                        let reason =
+                            format!("Undo batch rename in {} failed. {error}", dir.display());
                         workspace.report_batch_error(reason, cx);
                     }
                 }

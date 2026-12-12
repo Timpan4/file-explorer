@@ -8,3 +8,4 @@ description = "Pure explorer model: entries, sorting, filtering, selection, and 
 
 [dependencies]
 regex = "1.12"
+serde.workspace = true

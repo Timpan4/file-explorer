@@ -128,7 +128,18 @@ pub(super) fn serve(
         .ok();
 }
 
-fn write(fd: OwnedFd, mut bytes: &[u8], deadline: Instant) -> io::Result<()> {
+fn write(fd: OwnedFd, bytes: &[u8], deadline: Instant) -> io::Result<()> {
+    write_with_resize(fd, bytes, deadline, |fd, requested| {
+        let _ = fcntl_setpipe_size(fd, requested);
+    })
+}
+
+fn write_with_resize(
+    fd: OwnedFd,
+    mut bytes: &[u8],
+    deadline: Instant,
+    resize: impl FnOnce(&OwnedFd, usize),
+) -> io::Result<()> {
     nonblocking(&fd)?;
     // A pipe with room for the whole payload takes it in one write, so a reader
     // that stalls cannot see a URI cut short at the deadline. Growing the pipe
@@ -136,7 +147,7 @@ fn write(fd: OwnedFd, mut bytes: &[u8], deadline: Instant) -> io::Result<()> {
     // the user's pipe buffer quota is spent, a stalled read can still end
     // mid-record.
     if fcntl_getpipe_size(&fd).is_ok_and(|size| size < bytes.len()) {
-        fcntl_setpipe_size(&fd, bytes.len()).ok();
+        resize(&fd, bytes.len());
     }
     while !bytes.is_empty() {
         wait_for(&fd, PollFlags::OUT, deadline)?;
@@ -206,24 +217,33 @@ mod tests {
 
     #[test]
     fn a_payload_within_the_pipe_limit_is_written_whole_without_a_reader() {
-        let payload = vec![b'x'; 256 * 1024];
-        // The kernel can refuse to grow a pipe even below the limit, such as
-        // when the user's pipe buffer quota is spent. Growth is best effort.
-        let (_probe, probe) = reader_pipe().unwrap();
-        if fcntl_setpipe_size(&probe, payload.len()).is_err() {
-            eprintln!("skipped: this pipe cannot grow to {} bytes", payload.len());
-            return;
-        }
         let (reader, writer) = reader_pipe().unwrap();
+        // The per-user quota changes concurrently. Reserve on the pipe that
+        // will actually be tested rather than holding a second pipe open.
+        let capacity = fcntl_setpipe_size(&writer, 256 * 1024)
+            .unwrap_or_else(|_| fcntl_getpipe_size(&writer).unwrap());
+        assert!(capacity > 0);
+        let payload = vec![b'x'; capacity];
         // Nothing reads until the write has returned.
-        write(
-            writer,
-            &payload,
-            Instant::now() + std::time::Duration::from_millis(200),
-        )
-        .unwrap();
+        write(writer, &payload, Instant::now() + READ_TIMEOUT).unwrap();
         let deadline = Instant::now() + READ_TIMEOUT;
         assert_eq!(read(reader, deadline, Mime::Gnome).unwrap(), payload);
+    }
+
+    #[test]
+    fn oversized_payload_attempts_growth_even_when_the_reader_is_draining() {
+        let (reader, writer) = reader_pipe().unwrap();
+        let size = fcntl_getpipe_size(&writer).unwrap() + 1;
+        let payload = vec![b'x'; size];
+        let deadline = Instant::now() + READ_TIMEOUT;
+        let reading = std::thread::spawn(move || read(reader, deadline, Mime::Gnome));
+        let mut requested = None;
+        write_with_resize(writer, &payload, deadline, |_, capacity| {
+            requested = Some(capacity)
+        })
+        .unwrap();
+        assert_eq!(requested, Some(size));
+        assert_eq!(reading.join().unwrap().unwrap(), payload);
     }
 
     #[test]

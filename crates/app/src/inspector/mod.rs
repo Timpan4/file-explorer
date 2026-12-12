@@ -3,6 +3,8 @@
 //! panel or tab changes.
 
 pub(crate) mod image;
+mod properties;
+pub(crate) use properties::EditDisplayedMode;
 mod text_preview;
 
 use crate::actions::ToggleInspector;
@@ -14,7 +16,8 @@ use crate::pane::Pane;
 use crate::panel::{BAR_HEIGHT, CHROME_TEXT};
 use file_explorer_core::{Entry, EntryKind};
 use file_explorer_fs::{
-    CancelFlag, FileInspection, FsError, InspectKind, InspectLimits, PreviewContent, inspect,
+    CancelFlag, FileInspection, FsError, InspectKind, InspectLimits, PreviewContent,
+    inspector::inspect_with_media,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
@@ -55,6 +58,7 @@ struct Request {
     pane: EntityId,
     path: PathBuf,
     revision: u64,
+    media: bool,
 }
 
 /// What the dock currently shows, for tests and tooling.
@@ -82,6 +86,7 @@ struct Details {
     kind_label: SharedString,
     size: Option<u64>,
     mode: Option<u32>,
+    identity: Option<file_explorer_fs::properties::Identity>,
     uid: Option<u32>,
     gid: Option<u32>,
     modified: Option<SystemTime>,
@@ -119,6 +124,7 @@ impl Snapshot {
                 kind_label: kind_label(kind, &path),
                 size: entry.metadata.map(|metadata| metadata.size),
                 mode: None,
+                identity: None,
                 uid: None,
                 gid: None,
                 modified: entry.metadata.and_then(|metadata| metadata.modified),
@@ -178,6 +184,7 @@ impl Snapshot {
                 kind_label: kind_label(inspection.kind, &inspection.path),
                 size: Some(inspection.size),
                 mode: inspection.mode,
+                identity: Some(inspection.identity),
                 uid: inspection.uid,
                 gid: inspection.gid,
                 modified: inspection.modified,
@@ -220,6 +227,7 @@ pub struct Inspector {
     /// Set when the running inspection is superseded or the dock closes.
     cancel: Arc<CancelFlag>,
     _load: Option<Task<()>>,
+    checksum: properties::ChecksumState,
     _observe_pane: Subscription,
     _release: Subscription,
 }
@@ -240,6 +248,7 @@ impl Inspector {
             image_zoom: image::Zoom::Fit,
             cancel: Arc::default(),
             _load: None,
+            checksum: properties::ChecksumState::default(),
             _observe_pane: cx.observe(pane, Self::sync),
             _release: release,
         };
@@ -288,6 +297,7 @@ impl Inspector {
                     pane: pane.entity_id(),
                     path,
                     revision: state.revision(),
+                    media: crate::preferences::current(cx).is_none_or(|p| p.media),
                 }),
                 None => Target::Empty,
             }
@@ -301,12 +311,23 @@ impl Inspector {
                 .map(|entry| Snapshot::from_archive_entry(request.path.clone(), entry)),
             _ => None,
         };
+        let same_target = matches!((&self.target, &target), (Target::One(old),Target::One(new))
+            if old.pane == new.pane && old.path == new.path);
+
+        let same_media = matches!((&self.target, &target), (Target::One(old),Target::One(new)) if old.media == new.media);
         self.cancel_load();
+        self.checksum = if same_target && archive_snapshot.is_none() {
+            self.checksum.restart()
+        } else {
+            properties::ChecksumState::default()
+        };
         // A reload of the same path keeps its snapshot visible until the new one lands.
-        let keep = matches!(
-            (&target, &self.snapshot),
-            (Target::One(request), Some(snapshot)) if request.path == snapshot.path
-        );
+        let keep = same_target
+            && same_media
+            && matches!(
+                (&target, &self.snapshot),
+                (Target::One(request), Some(snapshot)) if request.path == snapshot.path
+            );
         if !keep {
             self.image_zoom = image::Zoom::Fit;
             self.replace_snapshot(None, cx);
@@ -331,8 +352,9 @@ impl Inspector {
         self.cancel = cancel.clone();
         self.loading = true;
         let path = request.path.clone();
+        let media = request.media;
         let work = cx.background_spawn(async move {
-            inspect(&path, &LIMITS, &cancel).map(Snapshot::from_inspection)
+            inspect_with_media(&path, &LIMITS, &cancel, media).map(Snapshot::from_inspection)
         });
         self._load = Some(cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -359,6 +381,9 @@ impl Inspector {
         self.loading = false;
         self._load = None;
         self.replace_snapshot(Some(snapshot), cx);
+        if std::mem::take(&mut self.checksum.requested) {
+            self.request_hash(cx);
+        }
         cx.notify();
     }
 
@@ -546,7 +571,13 @@ impl Inspector {
                                 .truncate()
                                 .text_color(theme.foreground),
                         )
-                })),
+                }))
+                .when_some(
+                    details.identity.filter(|_| {
+                        matches!(details.kind, InspectKind::Directory | InspectKind::File)
+                    }),
+                    |div, identity| div.child(self.property_actions(path, identity, details, cx)),
+                ),
         )
     }
 }
@@ -724,6 +755,92 @@ mod tests {
         assert_eq!(rwx(0o4755), "rwsr-xr-x");
         assert_eq!(rwx(0o2644), "rw-r-Sr--");
         assert_eq!(rwx(0o1777), "rwxrwxrwt");
+    }
+
+    #[gpui_kit::test]
+    fn pending_hash_survives_a_restart_of_the_same_entry_once(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.set_global(crate::pane::LiveRefresh(false));
+        });
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), b"abc").unwrap();
+        std::fs::write(dir.path().join("b"), b"other").unwrap();
+        let pane = cx.new(|cx| Pane::new(dir.path().into(), cx));
+        cx.run_until_parked();
+        let inspector = cx.new(|cx| Inspector::new(&pane, cx));
+        pane.update(cx, |p, cx| p.move_cursor_to(0, false, cx));
+        inspector.update(cx, |view, cx| {
+            assert!(view.loading);
+            view.request_hash(cx);
+            assert!(view.checksum.requested);
+        });
+        pane.update(cx, |pane, cx| pane.toggle_lock(cx));
+        inspector.read_with(cx, |view, _| assert!(view.checksum.requested));
+        cx.run_until_parked();
+        inspector.read_with(cx, |view, _| {
+            assert!(!view.checksum.requested);
+            assert_eq!(
+                view.checksum(),
+                Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+            );
+        });
+        // A second request verifies the checksum before copying it. Restart
+        // while the read is already in flight, then check the clipboard.
+        inspector.update(cx, |view, cx| view.request_hash(cx));
+        pane.update(cx, |pane, cx| pane.toggle_lock(cx));
+        inspector.read_with(cx, |view, _| {
+            assert!(view.checksum.requested && view.checksum.copy.is_some())
+        });
+        cx.run_until_parked();
+        inspector.read_with(cx, |view, cx| {
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                view.checksum()
+            );
+            assert!(view.checksum().is_some());
+        });
+        inspector.update(cx, |view, cx| view.request_hash(cx));
+        std::fs::rename(dir.path().join("b"), dir.path().join("a")).unwrap();
+        pane.update(cx, |pane, cx| pane.toggle_lock(cx));
+        cx.run_until_parked();
+        inspector.read_with(cx, |view, cx| {
+            let previous = cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap();
+            assert!(previous.starts_with("ba7816bf"));
+            assert_ne!(view.checksum().unwrap(), previous);
+            assert!(view.checksum.copy.is_none());
+        });
+        let path = dir.path().join("a");
+        std::fs::write(&path, "different contents").unwrap();
+        pane.update(cx, |pane, cx| pane.toggle_lock(cx));
+        inspector.update(cx, |view, cx| {
+            assert!(view.loading);
+            let identity = view
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .details
+                .as_ref()
+                .unwrap()
+                .identity
+                .unwrap();
+            view.hash_displayed(&path, identity, cx);
+        });
+        cx.run_until_parked();
+        inspector.read_with(cx, |view, _| assert!(view.checksum().is_none()));
+        pane.update(cx, |pane, cx| pane.toggle_lock(cx));
+        inspector.update(cx, |view, cx| view.request_hash(cx));
+        pane.update(cx, |p, cx| p.move_cursor_to(1, false, cx));
+        cx.run_until_parked();
+        inspector.read_with(cx, |view, _| {
+            assert!(!view.checksum.requested);
+            assert!(view.checksum().is_none());
+        });
     }
 
     #[gpui_kit::test]

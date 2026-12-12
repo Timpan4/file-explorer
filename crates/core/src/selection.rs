@@ -45,6 +45,31 @@ impl Selection {
         rows.iter().position(|&entry| entry == cursor)
     }
 
+    /// Recompute from the selection at mouse-down, so shrinking a rectangle
+    /// restores anything that has left it, even with Ctrl held.
+    pub fn rectangle(&self, entries: impl IntoIterator<Item = u32>, toggle: bool) -> Self {
+        let mut next = self.clone();
+        let mut first = None;
+        for entry in entries {
+            if toggle && self.selected.contains(&entry) {
+                next.selected.remove(&entry);
+                if next.cursor == Some(entry) {
+                    next.cursor = None;
+                }
+                if next.anchor == Some(entry) {
+                    next.anchor = None;
+                }
+            } else if next.selected.insert(entry) || !toggle {
+                first.get_or_insert(entry);
+                next.cursor = Some(entry);
+            }
+        }
+        if first.is_some() {
+            next.anchor = first;
+        }
+        next
+    }
+
     pub fn clear(&mut self) {
         *self = Self::default();
     }
@@ -127,6 +152,17 @@ impl Selection {
 
     /// Drops selected entries that are no longer visible.
     pub fn retain_visible(&mut self, rows: &[u32]) {
+        if self.selected.is_empty() && self.cursor.is_none() && self.anchor.is_none() {
+            return;
+        }
+        if self.selected.len() <= 2 {
+            self.selected.retain(|entry| rows.contains(entry));
+            self.cursor = self.cursor.filter(|entry| rows.contains(entry));
+            if self.anchor.is_some_and(|entry| !rows.contains(&entry)) {
+                self.anchor = self.cursor;
+            }
+            return;
+        }
         let visible: HashSet<u32> = rows.iter().copied().collect();
         self.selected.retain(|entry| visible.contains(entry));
         if self.cursor.is_some_and(|cursor| !visible.contains(&cursor)) {
@@ -178,8 +214,25 @@ impl Selection {
         }
     }
 
-    /// Selects the entry whose raw name is `name`, if present. Used after create and
-    /// rename.
+    /// Select the matching subset of names. Return false and leave the
+    /// selection unchanged when none match.
+    pub fn select_names(&mut self, entries: &[Entry], names: &[std::ffi::OsString]) -> bool {
+        let wanted: HashSet<_> = names.iter().collect();
+        let indices: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| wanted.contains(&entry.raw_name))
+            .filter_map(|(i, _)| u32::try_from(i).ok())
+            .collect();
+        if indices.is_empty() {
+            return false;
+        }
+        self.clear();
+        self.select_all(&indices);
+        true
+    }
+
+    /// Select the raw name after creating or renaming an entry.
     pub fn select_name(&mut self, entries: &[Entry], name: &OsStr) -> bool {
         match entries.iter().position(|entry| entry.raw_name == name) {
             Some(index) => {
@@ -195,8 +248,27 @@ impl Selection {
 mod tests {
     use super::*;
     use crate::EntryKind;
+    #[test]
+    fn marquee_toggles_a_repeated_row_only_once() {
+        let mut start = Selection::default();
+        start.select_only(7);
+        assert_eq!(
+            start.rectangle([7, 7, 2, 3, 2], true),
+            start.rectangle([7, 2, 3], true)
+        );
+    }
 
     const ROWS: [u32; 5] = [4, 2, 0, 1, 3];
+
+    #[test]
+    fn missing_reveals_preserve_the_current_selection() {
+        let entries = [Entry::new("other", EntryKind::File)];
+        let mut selection = Selection::default();
+        selection.select_only(0);
+        let before = selection.clone();
+        assert!(!selection.select_names(&entries, &["missing".into()]));
+        assert_eq!(selection, before);
+    }
 
     #[test]
     fn arrow_keys_work_without_a_cursor() {

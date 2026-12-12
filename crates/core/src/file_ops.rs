@@ -22,6 +22,8 @@ pub struct TransferRequest {
 pub enum ConflictChoice {
     Skip,
     KeepBoth,
+    Replace,
+    Merge,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -41,27 +43,64 @@ impl From<ConflictChoice> for ConflictResolution {
 
 /// Remembers a job-wide conflict choice. Duplicate starts with Keep Both.
 #[derive(Debug)]
-pub struct ConflictPolicy(Option<ConflictChoice>);
+pub struct ConflictPolicy {
+    common: Option<ConflictChoice>,
+    merge: bool,
+    replace: bool,
+}
 
 impl ConflictPolicy {
     pub fn new(kind: TransferKind) -> Self {
-        Self((kind == TransferKind::Duplicate).then_some(ConflictChoice::KeepBoth))
+        Self {
+            common: (kind == TransferKind::Duplicate).then_some(ConflictChoice::KeepBoth),
+            merge: false,
+            replace: false,
+        }
     }
 
-    pub fn choose(&mut self, prompt: impl FnOnce() -> ConflictResolution) -> ConflictChoice {
-        if let Some(choice) = self.0 {
+    /// A remembered merge does not answer a file collision, or vice versa.
+    pub fn choose_for(
+        &mut self,
+        extra: Option<ConflictChoice>,
+        prompt: impl FnOnce() -> ConflictResolution,
+    ) -> ConflictChoice {
+        let offered = |choice| {
+            matches!(choice, ConflictChoice::Skip | ConflictChoice::KeepBoth)
+                || Some(choice) == extra
+        };
+        if let Some(choice) = self.common {
+            return choice;
+        }
+        if let Some(choice) = extra
+            && ((choice == ConflictChoice::Merge && self.merge)
+                || (choice == ConflictChoice::Replace && self.replace))
+        {
             return choice;
         }
         let resolution = prompt();
+        if !offered(resolution.choice) {
+            return ConflictChoice::Skip;
+        }
         if resolution.apply_to_remaining {
-            self.0 = Some(resolution.choice);
+            match resolution.choice {
+                ConflictChoice::Merge => self.merge = true,
+                ConflictChoice::Replace => self.replace = true,
+                choice => self.common = Some(choice),
+            }
         }
         resolution.choice
+    }
+
+    pub fn choose(&mut self, prompt: impl FnOnce() -> ConflictResolution) -> ConflictChoice {
+        self.choose_for(None, prompt)
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ItemOutcome {
+    PartialMerge {
+        message: String,
+    },
     Completed {
         dest: Option<PathBuf>,
     },
@@ -79,6 +118,8 @@ pub enum ItemOutcome {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ItemReport {
+    /// Descendant folders changed by a merge, even if a later child failed.
+    pub changed_directories: Vec<PathBuf>,
     pub source: PathBuf,
     pub outcome: ItemOutcome,
 }
@@ -96,6 +137,7 @@ pub struct TransferProgress {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TransferSummary {
+    pub partial_merges: usize,
     pub completed: usize,
     pub skipped: usize,
     pub copied_source_retained: usize,
@@ -110,6 +152,7 @@ impl TransferSummary {
             match report.outcome {
                 ItemOutcome::Completed { .. } => summary.completed += 1,
                 ItemOutcome::Skipped => summary.skipped += 1,
+                ItemOutcome::PartialMerge { .. } => summary.partial_merges += 1,
                 ItemOutcome::CopiedSourceRetained { .. } => summary.copied_source_retained += 1,
                 ItemOutcome::Cancelled => summary.cancelled += 1,
                 ItemOutcome::Failed { .. } => summary.failed += 1,
@@ -188,6 +231,35 @@ mod tests {
     }
 
     #[test]
+    fn an_unoffered_answer_cannot_authorize_later_replacements() {
+        use ConflictChoice::{Merge, Replace, Skip};
+        let all = |choice| ConflictResolution {
+            choice,
+            apply_to_remaining: true,
+        };
+        let mut policy = ConflictPolicy::new(TransferKind::Move);
+        assert_eq!(policy.choose_for(Some(Merge), || all(Replace)), Skip);
+        assert_eq!(policy.choose_for(Some(Replace), || Skip.into()), Skip);
+        assert_eq!(policy.choose_for(Some(Merge), || all(Merge)), Merge);
+        let mut both = ConflictPolicy::new(TransferKind::Move);
+        for choice in [Merge, Replace] {
+            assert_eq!(both.choose_for(Some(choice), || all(choice)), choice);
+        }
+        for choice in [Merge, Replace] {
+            assert_eq!(
+                both.choose_for(Some(choice), || panic!("forgot {choice:?}")),
+                choice
+            );
+        }
+        assert_eq!(policy.choose_for(None, || all(Replace)), Skip);
+        assert_eq!(policy.choose_for(Some(Replace), || Skip.into()), Skip);
+        assert_eq!(
+            policy.choose_for(Some(Merge), || panic!("merge was remembered")),
+            Merge
+        );
+    }
+
+    #[test]
     fn summary_counts_each_terminal_outcome_separately() {
         let source = PathBuf::from("source");
         let dest = PathBuf::from("destination");
@@ -197,6 +269,9 @@ mod tests {
                 dest: Some(dest.clone()),
             },
             ItemOutcome::Skipped,
+            ItemOutcome::PartialMerge {
+                message: "partial".into(),
+            },
             ItemOutcome::CopiedSourceRetained {
                 source: source.clone(),
                 dest,
@@ -208,6 +283,7 @@ mod tests {
             },
         ]
         .map(|outcome| ItemReport {
+            changed_directories: Vec::new(),
             source: source.clone(),
             outcome,
         });
@@ -215,6 +291,7 @@ mod tests {
             TransferSummary::from_reports(&reports),
             TransferSummary {
                 completed: 2,
+                partial_merges: 1,
                 skipped: 1,
                 copied_source_retained: 1,
                 cancelled: 1,

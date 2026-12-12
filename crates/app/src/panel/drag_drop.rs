@@ -14,6 +14,7 @@ use std::rc::Rc;
 struct DraggedEntries {
     source_pane: EntityId,
     paths: Vec<PathBuf>,
+    directories: Vec<bool>,
     archive_source: Option<PathBuf>,
 }
 
@@ -26,16 +27,31 @@ pub(crate) fn drag_row<E: StatefulInteractiveElement>(
     index: u32,
     path: PathBuf,
 ) -> E {
-    row.on_drag(InternalDrag::new(), move |payload, _, _, cx| {
+    row.on_drag(InternalDrag::new(), move |payload, _, window, cx| {
         let entries = payload.get_or_init(|| {
             let state = pane.read(cx);
-            let paths = if state.selection().is_selected(index) && state.entry_path(index) == path {
-                state.selected_paths()
+            let indices = if !state.has_complete_listing()
+                || state.entries().get(index as usize).is_none()
+                || state.entry_path(index) != path
+            {
+                Vec::new()
+            } else if state.selection().is_selected(index) {
+                state.selection().selected_in(state.rows())
             } else {
-                vec![path.clone()]
+                vec![index]
             };
+            let (paths, directories): (Vec<_>, Vec<_>) = indices
+                .into_iter()
+                .map(|i| {
+                    (
+                        state.entry_path(i),
+                        state.entries()[i as usize].kind.is_navigable(),
+                    )
+                })
+                .unzip();
             DraggedEntries {
                 source_pane: pane.entity_id(),
+                directories,
                 archive_source: paths
                     .iter()
                     .find(|path| state.archive_contains(path))
@@ -51,17 +67,69 @@ pub(crate) fn drag_row<E: StatefulInteractiveElement>(
                 .into_owned(),
             paths => format!("{} items", paths.len()),
         };
-        cx.new(|_| DragBadge(label.into()))
+        cx.new(|cx| DragBadge::new(label, window, cx))
+    })
+    .external_drag_payload(|payload: &InternalDrag, _, _| {
+        let entries = payload.get()?;
+        if entries.archive_source.is_some() || entries.paths.is_empty() {
+            return None;
+        }
+        let paths = entries
+            .paths
+            .iter()
+            .cloned()
+            .zip(entries.directories.iter().copied());
+        Some(gpui_kit::ExternalDragPayload::Files(
+            gpui_kit::FileDragPaths::new(paths),
+        ))
     })
 }
 
-struct DragBadge(SharedString);
+pub(super) struct DragBadge {
+    text: SharedString,
+    #[cfg(target_os = "linux")]
+    label: Rc<file_explorer_drag_icon::Label>,
+}
 
-impl Render for DragBadge {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl DragBadge {
+    pub(super) fn new(text: String, window: &Window, cx: &App) -> Self {
+        // Keep unusual filenames on one line in both the local and native views.
+        let text = text.replace(char::is_control, " ");
+        #[cfg(target_os = "linux")]
+        let label = {
+            use file_explorer_drag_icon::{Label, Style};
+            let theme = cx.theme();
+            let rgba = |color: gpui_kit::Hsla| {
+                let c = color.to_rgb();
+                [c.r, c.g, c.b, c.a]
+            };
+            Label::prepare(
+                text.clone(),
+                Style {
+                    font_family: theme.font_family.to_string(),
+                    font_size: window.rem_size().as_f32() * 0.75,
+                    scale: window.scale_factor(),
+                    surface: rgba(theme.popover),
+                    text: rgba(theme.popover_foreground),
+                    border: rgba(theme.border),
+                },
+            )
+        };
+        Self {
+            text: text.into(),
+            #[cfg(target_os = "linux")]
+            label,
+        }
+    }
+
+    pub(super) fn element(&self, window: &Window, cx: &App) -> gpui_kit::AnyElement {
+        #[cfg(target_os = "linux")]
+        if self.label.is_native() {
+            return gpui_kit::Empty.into_any_element();
+        }
         let theme = cx.theme();
         div()
-            .max_w(window.viewport_size().width)
+            .max_w(window.viewport_size().width.min(gpui_kit::px(320.)))
             .truncate()
             .rounded_sm()
             .border_1()
@@ -71,11 +139,20 @@ impl Render for DragBadge {
             .px_2()
             .py_1()
             .text_xs()
-            .child(self.0.clone())
+            .child(self.text.clone())
+            .into_any_element()
+    }
+}
+
+impl Render for DragBadge {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.element(window, cx)
     }
 }
 
 pub(crate) struct DropTarget {
+    pub(crate) owner: EntityId,
+    pub(crate) generation: (u64, u64),
     pub(crate) panel: WeakEntity<Panel>,
     pub(crate) directory: PathBuf,
     pub(crate) list_pane: Option<EntityId>,
@@ -88,7 +165,8 @@ impl DropTarget {
             .drag_over::<InternalDrag>({
                 let target = target.clone();
                 move |style, payload, _, cx| {
-                    if !target.archive_destination(cx)
+                    if target.current(cx)
+                        && !target.archive_destination(cx)
                         && payload
                             .get()
                             .is_none_or(|entries| entries.archive_source.is_none())
@@ -104,7 +182,9 @@ impl DropTarget {
             .drag_over::<ExternalPaths>({
                 let target = target.clone();
                 move |style, payload, _, cx| {
-                    if !target.archive_destination(cx)
+                    if super::tab_drag::external(payload, cx).is_none()
+                        && target.current(cx)
+                        && !target.archive_destination(cx)
                         && external_paths(payload).any(|path| target.accepts(path))
                     {
                         target_style(style, cx)
@@ -133,11 +213,28 @@ impl DropTarget {
                     }
                 }
             })
-            .on_drop::<ExternalPaths>(move |payload, _, cx| {
+            .on_drop::<ExternalPaths>(move |payload, window, cx| {
+                if let Some(tab) = super::tab_drag::external(payload, cx) {
+                    target
+                        .panel
+                        .update(cx, |p, cx| p.receive_tab(&tab, None, false, window, cx))
+                        .ok();
+                    return;
+                }
                 if !target.refuse_archive_drop(None, cx) {
                     target.enqueue(external_paths(payload), TransferKind::Copy, cx);
                 }
             })
+    }
+
+    fn current(&self, cx: &App) -> bool {
+        self.panel.upgrade().is_some_and(|panel| {
+            let pane = panel.read(cx).active_pane();
+            let state = pane.read(cx);
+            pane.entity_id() == self.owner
+                && state.selection_scope() == self.generation
+                && state.has_complete_listing()
+        })
     }
 
     fn archive_destination(&self, cx: &App) -> bool {
@@ -151,6 +248,18 @@ impl DropTarget {
     }
 
     fn refuse_archive_drop(&self, source: Option<&Path>, cx: &mut App) -> bool {
+        if !self.current(cx) {
+            let _ = self.panel.update(cx, |panel, cx| {
+                panel.show_action_error(
+                    format!(
+                        "Drop cancelled. The view of {} changed",
+                        self.directory.display()
+                    ),
+                    cx,
+                )
+            });
+            return true;
+        }
         let archive = if self.archive_destination(cx) {
             Some(self.directory.as_path())
         } else {

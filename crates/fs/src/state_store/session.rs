@@ -2,8 +2,9 @@ use super::atomic::{load, save, save_error};
 use super::stored_path::{StoredPath, lenient_path};
 use super::{LoadOutcome, Locations};
 use crate::FsError;
+use file_explorer_core::layout::PanelLayout;
 use file_explorer_core::menu::{PinnedActions, is_pinnable_action_id};
-use file_explorer_core::state::{ColumnWidths, DetailColumn};
+use file_explorer_core::state::{ColumnWidths, DetailColumn, MountHint};
 use file_explorer_core::{PanelSnapshot, SavedViewMode, SessionSnapshot, TabSnapshot};
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -29,7 +30,13 @@ pub fn save_session(locations: &Locations, session: &SessionSnapshot) -> Result<
 }
 
 #[derive(Deserialize, Serialize)]
-struct StoredSession {
+pub(super) struct StoredSession {
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    layout: Option<PanelLayout>,
     panels: Vec<StoredPanel>,
     active_panel: usize,
     sidebar_collapsed: bool,
@@ -101,13 +108,45 @@ impl From<ColumnWidths> for StoredColumnWidths {
 
 #[derive(Deserialize, Serialize)]
 struct StoredPanel {
-    tabs: Vec<StoredTab>,
+    tabs: Vec<serde_json::Value>,
     active_tab: usize,
     view_mode: StoredViewMode,
 }
 
+fn is_zero(index: &usize) -> bool {
+    *index == 0
+}
+
+#[derive(Deserialize, Serialize)]
+struct StoredMount {
+    root: StoredPath,
+    uuid: Option<String>,
+}
+
+fn present_mount<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<StoredMount>, D::Error> {
+    StoredMount::deserialize(d).map(Some)
+}
+
+fn viewport<'de, D: serde::Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+    Ok(lenient(d)?.unwrap_or_default())
+}
+
 #[derive(Deserialize, Serialize)]
 struct StoredTab {
+    #[serde(
+        default,
+        deserialize_with = "present_mount",
+        skip_serializing_if = "Option::is_none"
+    )]
+    mount: Option<StoredMount>,
+    #[serde(
+        default,
+        deserialize_with = "viewport",
+        skip_serializing_if = "is_zero"
+    )]
+    first_visible: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    locked: bool,
     #[serde(default, deserialize_with = "lenient_path")]
     dir: Option<StoredPath>,
 }
@@ -120,7 +159,7 @@ enum StoredViewMode {
 }
 
 impl StoredSession {
-    fn encode(session: &SessionSnapshot) -> io::Result<Self> {
+    pub(super) fn encode(session: &SessionSnapshot) -> io::Result<Self> {
         check_active("panel", session.active_panel, session.panels.len())?;
         let panels = session
             .panels
@@ -131,9 +170,21 @@ impl StoredSession {
                     .tabs
                     .iter()
                     .map(|tab| {
-                        Ok(StoredTab {
+                        Ok(serde_json::to_value(StoredTab {
+                            mount: tab
+                                .mount
+                                .as_ref()
+                                .map(|mount| -> io::Result<_> {
+                                    Ok(StoredMount {
+                                        root: StoredPath::encode(&mount.root)?,
+                                        uuid: mount.uuid.clone(),
+                                    })
+                                })
+                                .transpose()?,
+                            first_visible: tab.first_visible,
+                            locked: tab.locked,
                             dir: Some(StoredPath::encode(&tab.dir)?),
-                        })
+                        })?)
                     })
                     .collect::<io::Result<_>>()?;
                 let view_mode = match panel.view_mode {
@@ -148,6 +199,8 @@ impl StoredSession {
             })
             .collect::<io::Result<_>>()?;
         Ok(Self {
+            layout: (session.layout != PanelLayout::columns(session.panels.len()))
+                .then(|| session.layout.clone()),
             panels,
             active_panel: session.active_panel,
             sidebar_collapsed: session.sidebar_collapsed,
@@ -161,31 +214,76 @@ impl StoredSession {
     }
 }
 
-fn decode_session(stored: StoredSession) -> io::Result<(Option<SessionSnapshot>, usize)> {
+pub(super) fn decode_session(
+    stored: StoredSession,
+) -> io::Result<(Option<SessionSnapshot>, usize)> {
     check_active("panel", stored.active_panel, stored.panels.len())?;
     for panel in &stored.panels {
         check_active("tab", panel.active_tab, panel.tabs.len())?;
     }
     let mut dropped = 0;
-    let (panels, active_panel) = retain_selection(stored.panels, stored.active_panel, |panel| {
-        let count = panel.tabs.len();
-        let (tabs, active_tab) = retain_selection(panel.tabs, panel.active_tab, |tab| {
-            tab.dir
-                .and_then(StoredPath::decode)
-                .map(|dir| TabSnapshot { dir })
-        });
-        dropped += count - tabs.len();
-        let view_mode = match panel.view_mode {
-            StoredViewMode::Details => SavedViewMode::Details,
-            StoredViewMode::Grid { tile_px } => SavedViewMode::Grid { tile_px },
-        };
-        (!tabs.is_empty()).then_some(PanelSnapshot {
-            tabs,
-            active_tab,
-            view_mode,
-        })
-    });
+    let split = stored
+        .layout
+        .filter(|layout| layout.valid_for(stored.panels.len()));
+    let mut removed = Vec::new();
+    let (panels, active_panel) = retain_selection(
+        stored.panels.into_iter().enumerate().collect(),
+        stored.active_panel,
+        |(slot, panel)| {
+            let count = panel.tabs.len();
+            let (tabs, active_tab) = retain_selection(panel.tabs, panel.active_tab, |tab| {
+                let tab: StoredTab = serde_json::from_value(tab).ok()?;
+                let dir = tab.dir.and_then(StoredPath::decode)?;
+                let mount = if let Some(mount) = tab.mount {
+                    let root = mount.root.decode()?;
+                    if !dir.starts_with(&root)
+                        || root.parent().is_none()
+                        || dir
+                            .components()
+                            .chain(root.components())
+                            .any(|part| matches!(part, std::path::Component::ParentDir))
+                    {
+                        return None;
+                    }
+                    Some(MountHint {
+                        root,
+                        uuid: mount.uuid.filter(|id| !id.trim().is_empty()),
+                    })
+                } else {
+                    None
+                };
+                Some(TabSnapshot {
+                    dir,
+                    mount,
+                    first_visible: tab.first_visible,
+                    locked: tab.locked,
+                })
+            });
+            dropped += count - tabs.len();
+            if tabs.is_empty() {
+                removed.push(slot);
+            }
+            let view_mode = match panel.view_mode {
+                StoredViewMode::Details => SavedViewMode::Details,
+                StoredViewMode::Grid { tile_px } => SavedViewMode::Grid { tile_px },
+            };
+            (!tabs.is_empty()).then_some(PanelSnapshot {
+                tabs,
+                active_tab,
+                view_mode,
+            })
+        },
+    );
+    let layout = if let Some(mut layout) = split {
+        for index in removed.into_iter().rev() {
+            layout.remove(index);
+        }
+        layout
+    } else {
+        PanelLayout::columns(panels.len())
+    };
     let session = (!panels.is_empty()).then_some(SessionSnapshot {
+        layout,
         panels,
         active_panel,
         sidebar_collapsed: stored.sidebar_collapsed,
@@ -251,16 +349,32 @@ mod tests {
 
     fn session(path: PathBuf) -> SessionSnapshot {
         SessionSnapshot {
+            layout: PanelLayout::columns(2),
             panels: vec![
                 PanelSnapshot {
-                    tabs: vec![TabSnapshot { dir: "/one".into() }],
+                    tabs: vec![TabSnapshot {
+                        first_visible: 0,
+                        mount: None,
+                        locked: false,
+                        dir: "/one".into(),
+                    }],
                     active_tab: 0,
                     view_mode: SavedViewMode::Details,
                 },
                 PanelSnapshot {
                     tabs: vec![
-                        TabSnapshot { dir: "/two".into() },
-                        TabSnapshot { dir: path },
+                        TabSnapshot {
+                            first_visible: 0,
+                            mount: None,
+                            locked: false,
+                            dir: "/two".into(),
+                        },
+                        TabSnapshot {
+                            first_visible: 0,
+                            mount: None,
+                            locked: false,
+                            dir: path,
+                        },
                     ],
                     active_tab: 1,
                     view_mode: SavedViewMode::Grid { tile_px: 96 },
@@ -344,9 +458,27 @@ mod tests {
         assert_eq!(
             restored.panels[0].tabs,
             [TabSnapshot {
+                first_visible: 0,
+                mount: None,
+                locked: false,
                 dir: "/selected".into()
             }]
         );
+    }
+
+    #[test]
+    fn dropping_a_panel_keeps_the_surviving_split() {
+        use file_explorer_core::layout::SplitAxis;
+        let mut snapshot = session("/chosen".into());
+        snapshot.panels.push(snapshot.panels[0].clone());
+        snapshot.layout = PanelLayout::columns(2);
+        assert!(snapshot.layout.split(1, 2, SplitAxis::Down));
+        assert!(snapshot.layout.adjust(2, 89));
+        let mut stored = StoredSession::encode(&snapshot).unwrap();
+        stored.panels[0].tabs.fill(Value::Null);
+        let (restored, _) = decode_session(stored).unwrap();
+        snapshot.layout.remove(0);
+        assert_eq!(restored.unwrap().layout, snapshot.layout);
     }
 
     #[test]
@@ -365,8 +497,12 @@ mod tests {
         assert_eq!(
             loaded.value.unwrap(),
             SessionSnapshot {
+                layout: PanelLayout::default(),
                 panels: vec![PanelSnapshot {
                     tabs: vec![TabSnapshot {
+                        first_visible: 0,
+                        mount: None,
+                        locked: false,
                         dir: "/selected".into()
                     }],
                     active_tab: 0,

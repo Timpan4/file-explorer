@@ -50,7 +50,7 @@ impl RowTarget {
     }
 
     fn position_in(&self, pane: &Pane) -> Option<usize> {
-        if pane.is_showing_previous_folder() {
+        if !pane.has_complete_listing() {
             return None;
         }
         pane.rows().iter().position(|&index| {
@@ -69,7 +69,7 @@ impl Panel {
     ) {
         let entity = self.active_pane();
         let pane = entity.read(cx);
-        let position = (!pane.is_showing_previous_folder())
+        let position = (pane.has_complete_listing())
             .then(|| pane.selection().cursor_position(pane.rows()))
             .flatten();
         let at = self.keyboard_anchor(pane, position).unwrap_or_else(|| {
@@ -127,7 +127,7 @@ impl Panel {
         }
         let row = if let Some(position) = position {
             let pane = entity.read(cx);
-            if pane.is_showing_previous_folder() || pane.rows().get(position).is_none() {
+            if !pane.has_complete_listing() || pane.rows().get(position).is_none() {
                 return;
             }
             entity.update(cx, |pane, cx| pane.select_for_context_menu(position, cx));
@@ -325,6 +325,20 @@ impl Panel {
                         FileCommand::Transfer(TransferKind::Duplicate, paths),
                         cx,
                     );
+                }
+            }
+            MenuAction::Compress | MenuAction::Extract => {
+                if let Some(paths) = selection {
+                    self.focus_list(window, cx);
+                    if matches!(action, MenuAction::Compress) {
+                        if !paths.is_empty() {
+                            self.emit_file_command(FileCommand::Compress(paths), cx);
+                        }
+                    } else if let [path] = paths.as_slice() {
+                        self.emit_file_command(FileCommand::Extract(path.clone()), cx);
+                    } else {
+                        self.show_action_error("Select one archive to extract".into(), cx);
+                    }
                 }
             }
             MenuAction::CopyPath => {

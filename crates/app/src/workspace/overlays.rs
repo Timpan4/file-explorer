@@ -71,16 +71,45 @@ impl Workspace {
     /// Opens a recursive search below the active tab's folder, or closes it if it
     /// is open.
     pub fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_search_mode(None, window, cx);
+    }
+
+    pub(super) fn toggle_search_mode(
+        &mut self,
+        manager: Option<Entity<crate::search::IndexManager>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let pane = self.active_pane(cx);
         let pane = pane.read(cx);
-        if let Some(message) = pane.archive_action_error("Search", pane.dir()) {
+        if manager.is_none()
+            && let Some(message) = pane.archive_action_error("Search", pane.dir())
+        {
             self.active_panel()
                 .update(cx, |panel, cx| panel.show_action_error(message, cx));
             return;
         }
         let root = pane.dir().to_path_buf();
+        let can_index_here = pane.has_complete_listing() && !pane.is_inside_archive();
+        let query = self
+            .overlay
+            .as_ref()
+            .and_then(|overlay| overlay.view.clone().downcast::<Search>().ok())
+            .and_then(|search| search.read(cx).query_for_switch(manager.is_some(), cx));
+        if query.is_some() {
+            self.overlay = None;
+        }
         let opened = self.toggle_overlay(window, cx, move |window, cx| {
-            Search::new(root, file_explorer_fs::home_dir(), window, cx)
+            let mut search = Search::build(
+                root,
+                file_explorer_fs::home_dir(),
+                manager,
+                query.unwrap_or_default(),
+                window,
+                cx,
+            );
+            search.can_index_here = can_index_here;
+            search
         });
         if let Some(search) = opened {
             let subscription = cx.subscribe_in(&search, window, Self::on_search_event);
@@ -110,6 +139,7 @@ impl Workspace {
         } else {
             let view = cx.new(|cx| build(window, cx));
             let subscription = cx.subscribe_in(&view, window, Self::on_overlay_event);
+            self.index_lookup = None;
             self.overlay = Some(Overlay::new(view.clone().into(), vec![subscription]));
             Some(view)
         };

@@ -1,85 +1,58 @@
 #[cfg(target_os = "linux")]
 use crate::CancelFlag;
 use crate::FsError;
+#[cfg(not(target_os = "linux"))]
 use file_explorer_core::ItemOutcome;
 use std::path::Path;
 
+#[cfg(not(target_os = "linux"))]
 pub(super) fn trash_item(source: &Path) -> Result<ItemOutcome, FsError> {
     ::trash::delete(source).map_err(|error| FsError::Trash(error.to_string()))?;
     Ok(ItemOutcome::Completed { dest: None })
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn retire(source: &Path, cancel: &CancelFlag) -> Result<(), FsError> {
+pub(super) fn retire_checked(
+    anchored: &Path,
+    original: &Path,
+    stamp: crate::recovery::Stamp,
+    cancel: &CancelFlag,
+) -> Result<crate::recovery::Stored, FsError> {
+    use crate::recovery::{Bin, guarded};
     super::check_cancel(cancel)?;
-    require_rename_to_trash(source).map_err(|error| FsError::Trash(error.to_string()))?;
-    super::check_cancel(cancel)?;
-    trash_item(source)?;
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn require_rename_to_trash(source: &Path) -> std::io::Result<()> {
-    use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
-    use std::{env, io, path};
-
-    fn mount_id(path: &Path, flags: AtFlags) -> io::Result<u64> {
-        let info = statx(CWD, path, flags, StatxFlags::MNT_ID)?;
-        if !StatxFlags::from_bits_retain(info.stx_mask).contains(StatxFlags::MNT_ID) {
-            return Err(io::Error::other("filesystem mount identity is unavailable"));
-        }
-        Ok(info.stx_mnt_id)
-    }
-
-    fn enclosing_mount(mut path: &Path) -> io::Result<u64> {
-        loop {
-            match mount_id(path, AtFlags::empty()) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    path = path.parent().ok_or(error)?;
-                }
-                result => return result,
-            }
-        }
-    }
-
-    let data_home = env::var_os("XDG_DATA_HOME")
-        .filter(|value| !value.is_empty())
-        .map(path::PathBuf::from)
-        .or_else(|| {
-            env::var_os("HOME")
-                .filter(|value| !value.is_empty())
-                .map(|home| path::PathBuf::from(home).join(".local/share"))
-        })
-        .ok_or_else(|| io::Error::other("could not locate the home Trash"))?;
-    let home_trash = path::absolute(data_home.join("Trash"))?;
-    let source_mount = mount_id(source, AtFlags::SYMLINK_NOFOLLOW)?;
-    // The trash crate can fall back from per-volume Trash to copy-and-remove
-    // into the home Trash. A failed tree removal can leave a partial source.
-    if source_mount != enclosing_mount(&home_trash)?
-        || source_mount != enclosing_mount(&home_trash.join("files"))?
-    {
-        return Err(io::Error::other(
-            "cannot guarantee a same-mount rename to Trash",
-        ));
-    }
-    Ok(())
+    let bin = Bin::for_entry(original, stamp).map_err(|error| {
+        FsError::Trash(format!(
+            "cannot trash {} using a same-mount rename. {error}",
+            original.display()
+        ))
+    })?;
+    bin.check_parent(
+        anchored
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )?;
+    guarded::take(anchored, stamp, |slot| {
+        super::check_cancel(cancel)?;
+        bin.store(slot)
+    })
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    use crate::transfer::fixture;
     use crate::{CancelFlag, execute_transfer};
     use file_explorer_core::{ConflictChoice, ItemOutcome, TransferKind, TransferRequest};
     use std::fs;
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
 
     #[test]
     fn xdg_trash_and_cross_device_move_use_isolated_trash() {
-        const FIXTURE: &str = "FILE_EXPLORER_TEST_TRASH_FIXTURE";
+        const TEST: &str =
+            "transfer::trash::tests::xdg_trash_and_cross_device_move_use_isolated_trash";
         const SECOND_MOUNT: &str = "FILE_EXPLORER_TEST_TRASH_SECOND_MOUNT";
-        if let Some(root) = std::env::var_os(FIXTURE) {
-            let root = PathBuf::from(root);
+        if let Some(root) = fixture::child(TEST) {
             check_explicit_trash(&root);
             if let Some(mount) = std::env::var_os(SECOND_MOUNT) {
                 check_cross_device_move(&root, &PathBuf::from(mount));
@@ -92,27 +65,12 @@ mod tests {
         let other_mount = tempfile::tempdir_in("/dev/shm").ok().filter(|dir| {
             root.path().metadata().unwrap().dev() != dir.path().metadata().unwrap().dev()
         });
-        let mut child = Command::new(std::env::current_exe().unwrap());
-        child
-            .args([
-                "--exact",
-                "transfer::trash::tests::xdg_trash_and_cross_device_move_use_isolated_trash",
-            ])
-            .env(FIXTURE, root.path())
-            .env("XDG_DATA_HOME", root.path())
-            .env("HOME", root.path())
-            .env_remove(SECOND_MOUNT);
+        let mut child = fixture::command(TEST, root.path());
+        child.env_remove(SECOND_MOUNT);
         if let Some(dir) = &other_mount {
             child.env(SECOND_MOUNT, dir.path());
         }
-        let output = child.output().unwrap();
-        assert!(
-            output.status.success(),
-            "isolated Trash test failed:\n{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        fixture::run(&mut child);
         if other_mount.is_some() {
             assert!(root.path().join("cross-device-verified").exists());
         }
@@ -123,6 +81,14 @@ mod tests {
     }
 
     fn check_explicit_trash(root: &Path) {
+        let swapped = root.join("swapped");
+        fs::write(&swapped, "original").unwrap();
+        let stamp = crate::recovery::Stamp::read(&swapped).unwrap();
+        fs::rename(&swapped, root.join("before")).unwrap();
+        fs::write(&swapped, "unrelated").unwrap();
+        assert!(super::retire_checked(&swapped, &swapped, stamp, &CancelFlag::default()).is_err());
+        assert_eq!(fs::read(&swapped).unwrap(), b"unrelated");
+
         let source_folder = root.join("sources");
         fs::create_dir(&source_folder).unwrap();
         let first = source_folder.join("first");
@@ -198,11 +164,13 @@ mod tests {
             sources: vec![source.clone()],
             ..request
         };
+        let mut inserted = false;
         let reports = execute_transfer(
             &request,
             &CancelFlag::default(),
             |progress| {
-                if progress.bytes_copied > 0 {
+                if progress.bytes_copied > 0 && !inserted {
+                    inserted = true;
                     fs::write(dest.join("changed"), "competing publication").unwrap();
                 }
             },
@@ -211,6 +179,7 @@ mod tests {
                 ConflictChoice::KeepBoth
             },
         );
+        assert!(inserted);
         let published = dest.join("changed (2)");
         assert!(
             matches!(&reports[0].outcome, ItemOutcome::CopiedSourceRetained { source: old, dest, reason } if *old == source && *dest == published && reason.contains("Source changed"))
@@ -221,6 +190,30 @@ mod tests {
             fs::read(dest.join("changed")).unwrap(),
             b"competing publication"
         );
+
+        let source = root.join("preexisting");
+        fs::write(&source, "initial").unwrap();
+        fs::write(dest.join("preexisting"), "competing").unwrap();
+        let preflight = TransferRequest {
+            sources: vec![source.clone()],
+            ..request.clone()
+        };
+        let mut bytes = 0;
+        let reports = execute_transfer(
+            &preflight,
+            &CancelFlag::default(),
+            |p| bytes = p.bytes_copied,
+            |_, target| {
+                assert_eq!(target, dest.canonicalize().unwrap().join("preexisting"));
+                fs::write(&source, "changed before staging").unwrap();
+                ConflictChoice::KeepBoth
+            },
+        );
+        assert!(matches!(reports[0].outcome, ItemOutcome::Failed { .. }));
+        assert_eq!(bytes, 0);
+        assert_eq!(fs::read(&source).unwrap(), b"changed before staging");
+        assert_eq!(fs::read(dest.join("preexisting")).unwrap(), b"competing");
+        assert!(!dest.join("preexisting (2)").exists());
 
         let source = root.join("trash-blocked");
         fs::write(&source, "payload").unwrap();

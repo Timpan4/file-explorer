@@ -602,3 +602,247 @@ async fn copy_and_paste_remain_available_without_a_global(cx: &mut TestAppContex
         "local.txt"
     );
 }
+
+#[gpui_kit::test]
+async fn a_closed_confirmation_cancels_waiting_and_later_speculative_cut_pastes(
+    cx: &mut TestAppContext,
+) {
+    let folders = Folders::new();
+    let source = folders.write("keep.txt");
+    let (ws, recorder, cx) = open_recorded(cx, &folders.source);
+    let release = recorder.pause_next_offer();
+    let issues = errors(&ws, cx);
+    cx.simulate_keystrokes("home ctrl-x");
+    cx.run_until_parked();
+    navigate(&ws, &folders.destination, cx);
+    cx.simulate_keystrokes("ctrl-v");
+    cx.run_until_parked();
+    let queue = cx.update(|_, cx| ws.read(cx).file_operations().clone());
+    assert!(cx.update(|_, cx| queue.read(cx).is_busy()));
+    drop(release);
+    cx.condition(&queue, |queue, _| !queue.is_busy()).await;
+    assert!(recorder.active_generation().is_none());
+    assert!(
+        issues
+            .borrow()
+            .iter()
+            .any(|e| e.contains("selection was lost"))
+    );
+    cx.simulate_keystrokes("ctrl-v");
+    cx.run_until_parked();
+    cx.condition(&queue, |queue, _| !queue.is_busy()).await;
+    assert_eq!(cx.update(|_, cx| queue.read(cx).transfers_started()), 0);
+    assert_eq!(fs::read(source).unwrap(), b"keep.txt");
+    assert!(!folders.destination.join("keep.txt").exists());
+}
+
+#[gpui_kit::test]
+async fn first_pending_paste_claims_the_cut_after_confirmation(cx: &mut TestAppContext) {
+    let folders = Folders::new();
+    let source = folders.write("move.txt");
+    let second = folders.destination.with_file_name("second-destination");
+    fs::create_dir(&second).unwrap();
+    let (ws, recorder, cx) = open_recorded(cx, &folders.source);
+    let confirmed = recorder.pause_next_offer();
+    cx.simulate_keystrokes("home ctrl-x");
+    cx.run_until_parked();
+    for dir in [&folders.destination, &second] {
+        navigate(&ws, dir, cx);
+        cx.simulate_keystrokes("ctrl-v");
+        cx.run_until_parked();
+    }
+    let queue = cx.update(|_, cx| ws.read(cx).file_operations().clone());
+    assert_eq!(cx.update(|_, cx| queue.read(cx).transfers_started()), 0);
+    confirmed.send(()).unwrap();
+    cx.condition(&queue, |queue, _| !queue.is_busy()).await;
+    assert_eq!(cx.update(|_, cx| queue.read(cx).transfers_started()), 1);
+    assert_eq!(
+        fs::read(folders.destination.join("move.txt")).unwrap(),
+        b"move.txt"
+    );
+    assert!(!second.join("move.txt").exists());
+    assert!(!source.exists());
+}
+
+#[gpui_kit::test]
+async fn a_foreign_archive_member_is_reported_by_the_transfer_runner(cx: &mut TestAppContext) {
+    let folders = Folders::new();
+    let archive = folders.write("archive.zip");
+    let member = archive.join("inside.txt");
+    let (workspace, recorder, cx) = open_recorded(cx, &folders.destination);
+    let errors = errors(&workspace, cx);
+    let uri = file_explorer_core::clipboard_formats::file_uri(&member).unwrap();
+    recorder.set_foreign(None, Some(uri.into_bytes()), None);
+    cx.simulate_keystrokes("ctrl-v");
+    cx.run_until_parked();
+    let queue = cx.update(|_, cx| workspace.read(cx).file_operations().clone());
+    cx.condition(&queue, |q, _| q.transfers_started() == 1 && !q.is_busy())
+        .await;
+    cx.run_until_parked();
+    assert!(errors.borrow().is_empty());
+    queue.read_with(cx, |queue, _| {
+        assert!(
+            queue
+                .issues()
+                .iter()
+                .any(|e| e.contains("archive members are read-only") && e.contains("inside.txt"))
+        )
+    });
+    assert!(cx.debug_bounds("file-ops-details").is_some());
+    assert_eq!(fs::read_dir(&folders.destination).unwrap().count(), 0);
+}
+
+#[gpui_kit::test]
+async fn foreign_archive_member_does_not_block_regular_files(cx: &mut TestAppContext) {
+    use file_explorer_core::clipboard_formats::file_uri;
+    let folders = Folders::new();
+    let member = folders.write("archive.zip").join("inside.txt");
+    let file = folders.write("regular.txt");
+    let (workspace, recorder, cx) = open_recorded(cx, &folders.destination);
+    let list = format!(
+        "{}\r\n{}\r\n",
+        file_uri(&member).unwrap(),
+        file_uri(&file).unwrap()
+    );
+    recorder.set_foreign(None, Some(list.into_bytes()), None);
+    cx.simulate_keystrokes("ctrl-v");
+    wait_for_row(&workspace, "regular.txt", cx).await;
+    cx.update(|_, cx| {
+        assert!(
+            workspace
+                .read(cx)
+                .file_operations()
+                .read(cx)
+                .issues()
+                .iter()
+                .any(|e| e.contains("archive members are read-only") && e.contains("inside.txt"))
+        );
+        assert_eq!(
+            workspace
+                .read(cx)
+                .file_operations()
+                .read(cx)
+                .transfers_started(),
+            1
+        )
+    });
+    assert_eq!(
+        fs::read(folders.destination.join("regular.txt")).unwrap(),
+        fs::read(file).unwrap()
+    );
+    assert!(!folders.destination.join("inside.txt").exists());
+}
+
+#[gpui_kit::test]
+async fn superseding_a_gated_cut_unblocks_later_work_before_confirmation(cx: &mut TestAppContext) {
+    let folders = Folders::new();
+    let source = folders.write("a");
+    let other = folders.write("b");
+    let (ws, recorder, cx) = open_recorded(cx, &folders.source);
+    let release = recorder.pause_next_offer();
+    cx.simulate_keystrokes("home ctrl-x");
+    navigate(&ws, &folders.destination, cx);
+    cx.simulate_keystrokes("ctrl-v");
+    cx.run_until_parked();
+    let queue = cx.update(|_, cx| ws.read(cx).file_operations().clone());
+    ws.update(cx, |ws, cx| {
+        ws.enqueue(
+            TransferRequest {
+                id: 0,
+                kind: TransferKind::Copy,
+                sources: vec![other],
+                destination: Some(folders.destination.clone()),
+            },
+            cx,
+        )
+    });
+    assert_eq!(queue.read_with(cx, |q, _| q.transfers_started()), 0);
+    navigate(&ws, &folders.source, cx);
+    cx.simulate_keystrokes("home ctrl-c");
+    cx.condition(&queue, |q, _| q.transfers_started() == 1 && !q.is_busy())
+        .await;
+    assert!(folders.destination.join("b").exists());
+    assert!(source.exists());
+    assert!(!folders.destination.join("a").exists());
+    release.send(()).unwrap();
+    cx.run_until_parked();
+    assert_eq!(queue.read_with(cx, |q, _| q.transfers_started()), 1);
+}
+
+#[gpui_kit::test]
+async fn a_waiting_cut_never_adopts_a_foreign_kde_cut(cx: &mut TestAppContext) {
+    let folders = Folders::new();
+    let local = folders.write("a");
+    let foreign = folders.write("b");
+    let (ws, recorder, cx) = open_recorded(cx, &folders.source);
+    let release = recorder.pause_next_offer();
+    cx.simulate_keystrokes("home ctrl-x");
+    navigate(&ws, &folders.destination, cx);
+    cx.simulate_keystrokes("ctrl-v");
+    cx.run_until_parked();
+    let queue = cx.update(|_, cx| ws.read(cx).file_operations().clone());
+    assert!(queue.read_with(cx, |q, _| q.is_busy()));
+    recorder.set_foreign(
+        None,
+        Some(format!("file://{}", foreign.display()).into_bytes()),
+        Some(b"1".to_vec()),
+    );
+    cx.run_until_parked();
+    assert!(!queue.read_with(cx, |q, _| q.is_busy()));
+    release.send(()).unwrap();
+    cx.run_until_parked();
+    assert_eq!(queue.read_with(cx, |q, _| q.transfers_started()), 0);
+    assert!(foreign.exists() && local.exists());
+    assert!(fs::read_dir(&folders.destination).unwrap().next().is_none());
+    cx.simulate_keystrokes("ctrl-v");
+    wait_for_row(&ws, "b", cx).await;
+    assert!(local.exists() && !foreign.exists());
+}
+
+#[gpui_kit::test]
+async fn confirmed_cut_is_revoked_while_blocked_by_an_earlier_transfer(cx: &mut TestAppContext) {
+    let folders = Folders::new();
+    let local = folders.write("chosen");
+    let conflict = folders.write("collision");
+    let target = folders.destination.join("collision");
+    fs::write(&target, b"existing").unwrap();
+    let (ws, recorder, cx) = open_recorded(cx, &folders.source);
+    let queue = cx.update(|_, cx| ws.read(cx).file_operations().clone());
+    cx.update(|_, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.enqueue(
+                TransferRequest {
+                    id: 0,
+                    kind: TransferKind::Copy,
+                    sources: vec![conflict],
+                    destination: Some(folders.destination.clone()),
+                },
+                cx,
+            )
+        })
+    });
+    cx.condition(&queue, |q, _| q.conflict() == Some(&target))
+        .await;
+    cx.run_until_parked();
+    let confirm = recorder.pause_next_offer();
+    cx.simulate_keystrokes("home ctrl-x");
+    assert!(cx.update(|_, cx| ws.read(cx).is_cut(&local, cx)));
+    navigate(&ws, &folders.destination, cx);
+    cx.simulate_keystrokes("ctrl-v");
+    confirm.send(()).unwrap();
+    cx.run_until_parked();
+    assert!(recorder.active_generation().is_some());
+    assert!(
+        recorder.active_payloads().is_none(),
+        "the queued Cut was claimed"
+    );
+    recorder.set_foreign(None, Some(b"file:///foreign".to_vec()), None);
+    cx.run_until_parked();
+    let skip = cx.debug_bounds("file-ops-skip").unwrap();
+    cx.simulate_click(skip.center(), Modifiers::none());
+    cx.condition(&queue, |q, _| !q.is_busy()).await;
+    assert_eq!(queue.read_with(cx, |q, _| q.transfers_started()), 1);
+    assert_eq!(fs::read(&local).unwrap(), b"chosen");
+    assert!(!folders.destination.join("chosen").exists());
+    assert_eq!(fs::read(&target).unwrap(), b"existing");
+}

@@ -104,6 +104,21 @@ pub(crate) fn launch(launch: DesktopLaunch, cx: &mut App) -> Task<Result<(), Str
     }
 }
 
+/// The archive cache needs a dispatch result to decide whether to retain a copy.
+pub(crate) fn launch_copy(path: PathBuf, cx: &mut App) -> Task<Result<(), String>> {
+    if !matches!(
+        cx.try_global::<DesktopLauncher>(),
+        Some(DesktopLauncher::System)
+    ) {
+        return launch(DesktopLaunch::Default(path), cx);
+    }
+    cx.background_spawn(async move {
+        let uri = gio::File::for_path(path).uri();
+        gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE)
+            .map_err(|error| error.to_string())
+    })
+}
+
 fn refused(launch: &DesktopLaunch) -> String {
     let reason = "desktop launches are not enabled in this context.";
     match launch {

@@ -36,6 +36,7 @@ impl Pane {
             return;
         }
         self.view.show_folder_sizes = show;
+        self.size_warning = None;
         if show {
             self.start_folder_sizes(cx);
         } else {
@@ -69,12 +70,18 @@ impl Pane {
         let cancel = Arc::new(CancelFlag::default());
         let worker_cancel = cancel.clone();
         let (sender, mut receiver) = mpsc::unbounded();
+        let isolate = self.isolate_reads(cx);
         let task = cx.spawn(async move |this, cx| {
             let mut worker = cx
                 .background_spawn(async move {
-                    walk_folders(&dir, &entries, &worker_cancel, sender, dir_size);
+                    super::read_location(isolate, move || {
+                        walk_folders(&dir, &entries, &worker_cancel, sender, dir_size);
+                        Ok(())
+                    })
+                    .await
                 })
                 .fuse();
+            let mut failure = None;
             while let Some(first) = receiver.next().await {
                 let mut batch = vec![first];
                 while let Ok(more) = receiver.try_recv() {
@@ -92,14 +99,20 @@ impl Pane {
                 // time to accumulate. When the walk ends, flush without the delay.
                 if !worker.is_terminated() {
                     let timer = cx.background_executor().timer(BATCH_INTERVAL);
-                    let _ = future::select(&mut worker, timer).await;
+                    if let future::Either::Left((result, _)) =
+                        future::select(&mut worker, timer).await
+                    {
+                        failure = result.err();
+                    }
                 }
             }
             if !worker.is_terminated() {
-                worker.await;
+                failure = worker.await.err();
             }
-            this.update(cx, |pane, cx| pane.finish_folder_sizes(generation, cx))
-                .ok();
+            this.update(cx, |pane, cx| {
+                pane.finish_folder_sizes(generation, failure, cx)
+            })
+            .ok();
         });
         self.size_pass = Some(SizePass {
             cancel,
@@ -130,7 +143,12 @@ impl Pane {
         cx.notify();
     }
 
-    fn finish_folder_sizes(&mut self, generation: u64, cx: &mut Context<Self>) {
+    fn finish_folder_sizes(
+        &mut self,
+        generation: u64,
+        failure: Option<FsError>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(pass) = self.size_pass.take() else {
             return;
         };
@@ -138,8 +156,31 @@ impl Pane {
         // not stack walks. Once it exits, restart on the latest finished load.
         if generation != self.generation || pass.cancel.load(Ordering::Relaxed) {
             self.start_folder_sizes(cx);
-        } else if self.sort().field == SortField::Size {
+            return;
+        }
+        let failed = failure.is_some();
+        if let Some(error) = failure {
+            for entry in Arc::make_mut(&mut self.listing.entries) {
+                if entry.kind == EntryKind::Directory {
+                    entry
+                        .dir_size
+                        .get_or_insert(DirSize {
+                            bytes: 0,
+                            partial: true,
+                        })
+                        .partial = true;
+                }
+            }
+            self.size_warning = Some(format!(
+                "Cannot calculate folder sizes for {}. {error}",
+                self.dir().display()
+            ));
+        }
+        let sorted = self.sort().field == SortField::Size;
+        if sorted {
             self.request_reprojection(false, cx);
+        }
+        if failed || sorted {
             self.changed(cx);
         }
     }
@@ -202,6 +243,59 @@ mod tests {
             Ok(short)
         });
         assert_eq!(receiver.try_recv().ok(), Some((1, short)));
+    }
+
+    #[gpui_kit::test]
+    fn leaving_a_folder_detaches_a_stalled_walk(cx: &mut TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let other = root.path().join("local");
+        std::fs::create_dir_all(other.join("folder")).unwrap();
+        std::fs::write(other.join("folder/file"), b"local").unwrap();
+        let pane = cx.update(|cx| {
+            cx.set_global(LiveRefresh(false));
+            cx.new(|cx| Pane::new(root.path().to_path_buf(), cx))
+        });
+        cx.run_until_parked();
+        pane.update(cx, |pane, cx| {
+            pane.view.show_folder_sizes = true;
+            let cancel = Arc::new(CancelFlag::default());
+            pane.size_pass = Some(SizePass {
+                cancel: cancel.clone(),
+                _task: cx.spawn(async |_, _| futures::future::pending().await),
+            });
+            pane.navigate(other, cx);
+            assert!(cancel.load(Ordering::Relaxed));
+            assert!(pane.size_pass.is_none());
+        });
+        cx.run_until_parked();
+        cx.update(|cx| assert_eq!(pane.read(cx).entries()[0].dir_size.unwrap().bytes, 5));
+    }
+
+    #[gpui_kit::test]
+    fn size_sort_reprojects_after_a_failed_walk(cx: &mut TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join("folder")).unwrap();
+        let pane = cx.update(|cx| {
+            cx.set_global(LiveRefresh(false));
+            cx.new(|cx| Pane::new(home.path().to_owned(), cx))
+        });
+        cx.run_until_parked();
+        pane.update(cx, |pane, cx| {
+            pane.view.show_folder_sizes = true;
+            pane.view.sort.field = SortField::Size;
+            let before = pane.reproject_generation;
+            pane.size_pass = Some(SizePass {
+                cancel: Arc::default(),
+                _task: cx.spawn(async |_, _| futures::future::pending().await),
+            });
+            pane.finish_folder_sizes(
+                pane.generation,
+                Some(FsError::InvalidName("read failed")),
+                cx,
+            );
+            assert!(pane.entries()[0].dir_size.unwrap().partial);
+            assert!(pane.reproject_generation > before);
+        });
     }
 
     #[gpui_kit::test]

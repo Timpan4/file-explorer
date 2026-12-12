@@ -35,11 +35,38 @@ const NEW_TAB_BUTTON: Pixels = px(22.0);
 enum TabCommand {
     ToggleLock,
     Duplicate,
+    Detach,
+    Send,
     Close,
     CloseOthers,
 }
 
 impl Panel {
+    pub(crate) fn show_folder(
+        &mut self,
+        dir: PathBuf,
+        names: Vec<std::ffi::OsString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.pane.read(cx).matches_live_folder(&dir))
+        {
+            self.activate(index, window, cx);
+        } else {
+            self.open_tab(dir, window, cx);
+        }
+        if !names.is_empty() {
+            self.active_pane()
+                .update(cx, |pane, cx| pane.reveal_names(names, cx));
+            self.sync_filter(window, cx);
+        } else {
+            self.active_pane().update(cx, Pane::ensure_loaded);
+        }
+    }
+
     pub fn open_tab(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.insert_tab(self.tabs.len(), dir, window, cx);
     }
@@ -56,7 +83,17 @@ impl Panel {
         self.activate(index, window, cx);
     }
 
-    fn insert_pane(
+    pub(crate) fn append_background(
+        &mut self,
+        pane: gpui_kit::Entity<Pane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.insert_pane(self.tabs.len(), pane, window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn insert_pane(
         &mut self,
         index: usize,
         pane: gpui_kit::Entity<Pane>,
@@ -68,6 +105,7 @@ impl Panel {
             index,
             Tab {
                 pane,
+                pending_error: None,
                 _subscription: subscription,
             },
         );
@@ -81,9 +119,14 @@ impl Panel {
         self.active
     }
 
-    fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
+        self.marquee = None;
+        self.error = self.tabs[index].pending_error.take();
         self.active = index;
+        cx.emit(PanelEvent::Activated(self.active_pane().entity_id()));
+        self.active_pane().update(cx, Pane::sync_git);
+        self.use_folder_view(cx);
         self.reveal_tab(index);
         self.editing_address = false;
         self.sync_filter(window, cx);
@@ -130,7 +173,7 @@ impl Panel {
         self.close_other_tabs(self.active_pane().entity_id(), window, cx);
     }
 
-    fn tab_index(&self, id: EntityId) -> Option<usize> {
+    pub(super) fn tab_index(&self, id: EntityId) -> Option<usize> {
         self.tabs.iter().position(|tab| tab.pane.entity_id() == id)
     }
 
@@ -205,6 +248,15 @@ impl Panel {
         match command {
             TabCommand::ToggleLock => self.toggle_lock_by_id(id, cx),
             TabCommand::Duplicate => self.duplicate_tab_by_id(id, window, cx),
+            TabCommand::Send | TabCommand::Detach => {
+                if let Some(index) = self.tab_index(id) {
+                    self.activate(index, window, cx);
+                    cx.emit(PanelEvent::TransferTab {
+                        pane: id,
+                        detach: matches!(command, TabCommand::Detach),
+                    });
+                }
+            }
             TabCommand::Close => self.close_tab_by_id(id, window, cx),
             TabCommand::CloseOthers => self.close_other_tabs(id, window, cx),
         }
@@ -330,6 +382,7 @@ impl Panel {
                         };
                         let tab = div()
                             .id(("tab", id))
+                            .map(|tab| super::tab_drag::bind(tab, id, window, cx))
                             .debug_selector(move || format!("tab-{index}"))
                             .flex()
                             .flex_1()
@@ -418,6 +471,7 @@ impl Panel {
                     .child(new_tab),
             );
         div()
+            .map(|bar| super::tab_drag::target(bar, None, cx))
             .flex()
             .flex_none()
             .h(px(BAR_HEIGHT))
@@ -479,13 +533,20 @@ fn corner_notches(fill: Hsla) -> [Div; 2] {
 impl Panel {
     pub(crate) fn restore_tabs(
         &mut self,
-        dirs: impl IntoIterator<Item = PathBuf>,
+        dirs: impl IntoIterator<Item = file_explorer_core::TabSnapshot>,
         active: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        for dir in dirs {
-            let pane = cx.new(|cx| Pane::new_deferred(dir, cx));
+        for tab in dirs {
+            let pane = cx.new(|cx| {
+                let mut pane = Pane::new_deferred(tab.dir, cx);
+                pane.restore_tab(tab.first_visible, tab.mount);
+                pane
+            });
+            if tab.locked {
+                pane.update(cx, Pane::toggle_lock);
+            }
             self.insert_pane(self.tabs.len(), pane, window, cx);
         }
         self.active = active;
@@ -527,6 +588,14 @@ impl TabMenu {
             .accessibility_label("Tab actions")
             .item(item(lock_label, TabCommand::ToggleLock).action(Box::new(ToggleTabLock)))
             .item(item("Duplicate tab", TabCommand::Duplicate).action(Box::new(DuplicateTab)))
+            .item(
+                item("Move to next panel", TabCommand::Send)
+                    .action(Box::new(crate::actions::SendTab)),
+            )
+            .item(
+                item("Move to new window", TabCommand::Detach)
+                    .action(Box::new(crate::actions::DetachTab)),
+            )
             .separator()
             .item(
                 item("Close tab", TabCommand::Close)

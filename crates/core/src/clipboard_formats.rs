@@ -77,7 +77,15 @@ fn encode_uri(path: &Path, out: &mut Vec<u8>) {
     out.extend_from_slice(b"file://");
     #[cfg(windows)]
     out.push(b'/');
-    for &byte in path.as_os_str().as_encoded_bytes() {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    #[cfg(windows)]
+    let bytes = if matches!(bytes, [b'a'..=b'z' | b'A'..=b'Z', b':', b'/' | b'\\', ..]) {
+        out.extend_from_slice(&bytes[..2]);
+        &bytes[2..]
+    } else {
+        bytes
+    };
+    for &byte in bytes {
         #[cfg(windows)]
         let byte = if byte == b'\\' { b'/' } else { byte };
         if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
@@ -133,7 +141,29 @@ fn parse_uris<'a>(mode: ClipboardMode, lines: impl Iterator<Item = &'a [u8]>) ->
     }
 }
 
-fn decode_uri(uri: &[u8]) -> Option<PathBuf> {
+/// Encodes an absolute local path, for desktop protocols. Unix names may be non-UTF-8.
+pub fn file_uri(path: &Path) -> Result<String, &'static str> {
+    if !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err("Expected an absolute local path");
+    }
+    #[cfg(windows)]
+    if path.to_str().is_none()
+        || !matches!(path.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_)))
+    {
+        return Err("Expected a Unicode path on a local drive");
+    }
+    let mut bytes = Vec::new();
+    encode_uri(path, &mut bytes);
+    String::from_utf8(bytes).map_err(|_| "Cannot encode file URI")
+}
+
+#[test]
+fn relative_paths_cannot_be_desktop_uris() {
+    assert!(file_uri(Path::new("docs/a")).is_err());
+}
+
+/// Accept only local file URIs.
+pub fn decode_uri(uri: &[u8]) -> Option<PathBuf> {
     let scheme = b"file://";
     if !uri.get(..scheme.len())?.eq_ignore_ascii_case(scheme) {
         return None;
@@ -205,7 +235,7 @@ mod tests {
     #[cfg(not(windows))]
     const ROOT_URI: &str = "file:///tmp/";
     #[cfg(windows)]
-    const ROOT_URI: &str = "file:///C%3A/tmp/";
+    const ROOT_URI: &str = "file:///C:/tmp/";
 
     fn temp_path(name: &str) -> PathBuf {
         #[cfg(not(windows))]
@@ -213,6 +243,26 @@ mod tests {
         #[cfg(windows)]
         let root = Path::new(r"C:\tmp");
         root.join(name)
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn only_windows_drive_paths_can_round_trip() {
+        for path in [
+            r"\\server\share\a",
+            r"\\?\C:\a",
+            r"\\?\UNC\server\share\a",
+            r"\\.\pipe\name",
+        ] {
+            assert!(file_uri(Path::new(path)).is_err(), "{path}");
+        }
+        assert_eq!(file_uri(Path::new(r"C:\a b")).unwrap(), "file:///C:/a%20b");
+        assert_eq!(decode_uri(b"file:///C%3A/tmp/a"), Some(temp_path("a")));
+        let drive = temp_path("å.txt");
+        assert_eq!(
+            decode_uri(file_uri(&drive).unwrap().as_bytes()),
+            Some(drive)
+        );
     }
 
     #[test]

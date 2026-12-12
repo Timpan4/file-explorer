@@ -9,17 +9,42 @@ use std::sync::atomic::Ordering;
 /// from `d_type`, so this does not `stat` regular files. Symlinks are resolved so a
 /// link to a folder navigates like one.
 pub fn list_directory(dir: &Path, cancel: &CancelFlag) -> Result<Vec<Entry>, FsError> {
+    list_with_preview(dir, cancel, |_| {})
+}
+
+/// Invoke the preview callback inline for at most one bounded prefix. The pane sends it without waiting for the UI.
+pub(crate) fn list_with_preview(
+    dir: &Path,
+    cancel: &CancelFlag,
+    preview: impl FnOnce(&[Entry]),
+) -> Result<Vec<Entry>, FsError> {
+    collect_entries(fs::read_dir(dir)?, cancel, preview)
+}
+
+fn collect_entries(
+    items: impl Iterator<Item = std::io::Result<fs::DirEntry>>,
+    cancel: &CancelFlag,
+    preview: impl FnOnce(&[Entry]),
+) -> Result<Vec<Entry>, FsError> {
+    let mut preview = Some(preview);
     let mut entries = Vec::new();
-    for item in fs::read_dir(dir)? {
+    for item in items {
         if cancel.load(Ordering::Relaxed) {
             return Err(FsError::Cancelled);
         }
         let item = item?;
-        let kind = match item.file_type() {
-            Ok(file_type) => kind_of(file_type, &item),
-            Err(_) => EntryKind::Other,
-        };
+        let kind = item
+            .file_type()
+            .map_or(EntryKind::Other, |ty| kind_of(ty, &item));
         entries.push(Entry::from_raw(item.file_name(), kind));
+        if entries.len() == 256
+            && let Some(show) = preview.take()
+        {
+            show(&entries);
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(FsError::Cancelled);
     }
     Ok(entries)
 }
@@ -50,7 +75,11 @@ pub fn read_metadata(
 ) -> Result<Vec<Option<Metadata>>, FsError> {
     entries
         .iter()
-        .map(|entry| read_details(dir, entry, cancel).map(|(metadata, _)| metadata))
+        .map(|entry| match read_details(dir, entry, cancel) {
+            Ok((metadata, _)) => Ok(Some(metadata)),
+            Err(FsError::Io(_)) => Ok(None),
+            Err(error) => Err(error),
+        })
         .collect()
 }
 
@@ -59,39 +88,95 @@ pub(crate) fn populate_metadata(
     entries: &mut [Entry],
     cancel: &CancelFlag,
 ) -> Result<(), FsError> {
-    for entry in entries {
-        (entry.metadata, entry.identity) = read_details(dir, entry, cancel)?;
+    populate_with_report(dir, entries, cancel).map(drop)
+}
+
+/// On refresh only, verify folders with a cached recursive total before
+/// publishing the new rows. Cold loads and regular files pay no extra stat.
+pub fn carry_verified_sizes(
+    dir: &Path,
+    previous: &[Entry],
+    entries: &mut [Entry],
+    cancel: &CancelFlag,
+) -> Result<(), FsError> {
+    let cached: std::collections::HashSet<_> = previous
+        .iter()
+        .filter(|entry| entry.dir_size.is_some() && entry.identity.is_some())
+        .map(|entry| entry.raw_name.as_os_str())
+        .collect();
+    if cached.is_empty() {
+        return Ok(());
     }
+    for entry in entries
+        .iter_mut()
+        .filter(|e| e.kind == EntryKind::Directory && cached.contains(e.raw_name.as_os_str()))
+    {
+        match read_details(dir, entry, cancel) {
+            Ok((_, identity)) => entry.identity = identity,
+            Err(FsError::Io(_)) => entry.identity = None,
+            Err(error) => return Err(error),
+        }
+    }
+    Entry::carry_dir_sizes(previous, entries);
     Ok(())
+}
+
+pub(crate) fn populate_with_report(
+    dir: &Path,
+    entries: &mut [Entry],
+    cancel: &CancelFlag,
+) -> Result<Option<String>, FsError> {
+    let mut first = None;
+    let mut failures = 0usize;
+    for entry in entries {
+        match read_details(dir, entry, cancel) {
+            Ok((metadata, identity)) => {
+                if entry.identity != identity {
+                    entry.dir_size = None;
+                }
+                entry.metadata = Some(metadata);
+                entry.identity = identity;
+            }
+            Err(FsError::Io(error)) => {
+                entry.metadata = None;
+                entry.dir_size = None;
+                entry.identity = None;
+                failures += 1;
+                first.get_or_insert_with(|| {
+                    format!("{}: {error}", dir.join(&entry.raw_name).display())
+                });
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(first.map(|message| format!("Could not read details for {failures} entries. {message}")))
 }
 
 fn read_details(
     dir: &Path,
     entry: &Entry,
     cancel: &CancelFlag,
-) -> Result<(Option<Metadata>, Option<EntryIdentity>), FsError> {
+) -> Result<(Metadata, Option<EntryIdentity>), FsError> {
     if cancel.load(Ordering::Relaxed) {
         return Err(FsError::Cancelled);
     }
     let path = dir.join(&entry.raw_name);
-    let stat = fs::symlink_metadata(&path).ok();
+    let stat = fs::symlink_metadata(&path)?;
     // A name whose type changed since the first pass now holds a different
     // entry than the row shows, so it gets no identity until a fresh listing.
     #[cfg(unix)]
-    let identity = stat
-        .as_ref()
-        .filter(|stat| same_type(entry.kind, stat.file_type()))
-        .map(identity_from_metadata);
+    let identity = same_type(entry.kind, stat.file_type()).then(|| identity_from_metadata(&stat));
     #[cfg(not(unix))]
     let identity = None;
     let target = stat
-        .as_ref()
-        .filter(|stat| stat.is_symlink())
-        .and_then(|_| fs::metadata(&path).ok());
-    let metadata = target.as_ref().or(stat.as_ref()).map(|stat| Metadata {
+        .is_symlink()
+        .then(|| fs::metadata(&path).ok())
+        .flatten();
+    let stat = target.as_ref().unwrap_or(&stat);
+    let metadata = Metadata {
         size: stat.len(),
         modified: stat.modified().ok(),
-    });
+    };
     Ok((metadata, identity))
 }
 
@@ -137,6 +222,54 @@ mod tests {
         assert_eq!(entries[0].kind, EntryKind::File);
         assert_eq!(entries[0].identity, None);
         assert!(entries[1].identity.is_some());
+    }
+
+    #[test]
+    fn preview_precedes_the_rest_and_an_iteration_error_cannot_look_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..300 {
+            fs::write(dir.path().join(n.to_string()), []).unwrap();
+        }
+        let count = std::cell::Cell::new(0);
+        let previewed = std::cell::Cell::new(false);
+        let items = fs::read_dir(dir.path()).unwrap().inspect(|_| {
+            count.set(count.get() + 1);
+            if count.get() > 256 {
+                assert!(previewed.get());
+            }
+        });
+        let result = collect_entries(
+            items.chain(std::iter::once(Err(
+                std::io::ErrorKind::PermissionDenied.into()
+            ))),
+            &CancelFlag::default(),
+            |first| {
+                assert_eq!(first.len(), 256);
+                assert_eq!(count.get(), 256);
+                assert!(first.iter().all(|e| e.metadata.is_none()));
+                assert!(!previewed.replace(true));
+            },
+        );
+        assert!(previewed.get());
+        assert!(
+            matches!(result,Err(FsError::Io(e)) if e.kind()==std::io::ErrorKind::PermissionDenied)
+        );
+    }
+
+    #[test]
+    fn missing_metadata_clears_the_old_value_and_reports_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("good"), b"retained").unwrap();
+        let mut entries = [
+            Entry::new("gone", EntryKind::File).with_metadata(Metadata::default()),
+            Entry::new("good", EntryKind::File),
+        ];
+        let report = populate_with_report(dir.path(), &mut entries, &CancelFlag::default())
+            .unwrap()
+            .unwrap();
+        assert!(report.contains("gone"));
+        assert!(entries[0].metadata.is_none());
+        assert_eq!(entries[1].metadata.unwrap().size, 8);
     }
 
     #[test]

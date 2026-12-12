@@ -42,7 +42,7 @@ impl Fixture {
             cx.set_global(LiveRefresh(false));
         });
         let start = dir.clone();
-        let (window, workspace) = cx.update(|cx| {
+        let open_task = cx.update(|cx| {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds {
                     origin: Point::default(),
@@ -53,8 +53,11 @@ impl Fixture {
             gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| Workspace::new(start, window, cx))
             })
-            .expect("open test window")
         });
+        let (window, workspace) = cx
+            .foreground_executor()
+            .block_test(open_task)
+            .expect("open test window");
         // GPUI reports blur only for an active window.
         cx.update_window(window, |_, window, _| window.activate_window())
             .expect("test window open");

@@ -3,7 +3,11 @@
 //! entries found so far, and starts again whenever more arrived while it ran. Results
 //! from an older walk are dropped. Enter reveals the highlighted entry in its folder.
 
-use crate::actions::{SEARCH, ToggleSearchHidden, ToggleSearchIgnored};
+mod indexed;
+pub use indexed::install_index;
+pub(crate) use indexed::{IndexAction, IndexManager};
+
+use crate::actions::{RefreshSearchIndex, SEARCH, ToggleSearchHidden, ToggleSearchIgnored};
 use crate::glass::Glass;
 use crate::overlay::{self, OverlayEvent, ROW_HEIGHT, VISIBLE_ROWS};
 use file_explorer_core::{SearchCandidate, SearchHit, display_path, rank_hits};
@@ -16,7 +20,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, h_flex,
 };
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, ElementId, Entity, EventEmitter, Focusable as _,
+    AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, Focusable as _,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollStrategy, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
     Window, div, prelude::FluentBuilder as _, px, uniform_list,
@@ -37,7 +41,9 @@ enum Walk {
 }
 
 pub struct Search {
+    indexed: Option<indexed::Session>,
     root: PathBuf,
+    pub(crate) can_index_here: bool,
     home: PathBuf,
     input: Entity<InputState>,
     include_ignored: bool,
@@ -71,10 +77,39 @@ pub struct Search {
 impl EventEmitter<OverlayEvent> for Search {}
 impl EventEmitter<SearchEvent> for Search {}
 
+fn match_count(count: usize, limited: bool) -> String {
+    match (count, limited) {
+        (1, false) => "1 match".into(),
+        (_, false) => format!("{count} matches"),
+        (_, true) => format!("{count}+ matches"),
+    }
+}
+
 impl Search {
     pub fn new(root: PathBuf, home: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search in this folder"));
-        input.update(cx, |input, cx| input.focus(window, cx));
+        Self::build(root, home, None, String::new(), window, cx)
+    }
+
+    pub(crate) fn build(
+        root: PathBuf,
+        home: PathBuf,
+        manager: Option<Entity<IndexManager>>,
+        query: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let hint = if manager.is_some() {
+            "Search indexed folders"
+        } else {
+            "Search in this folder"
+        };
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
+        input.update(cx, |input, cx| {
+            if !query.is_empty() {
+                input.set_value(query, window, cx);
+            }
+            input.focus(window, cx);
+        });
         // The input is the only focusable element; rows and chips leave focus in it.
         let input_focus = input.focus_handle(cx);
         let subscriptions = vec![
@@ -82,6 +117,8 @@ impl Search {
             overlay::dismiss_on_focus_out(&input_focus, window, cx),
         ];
         let mut search = Self {
+            indexed: manager.map(|m| indexed::Session::new(m, cx)),
+            can_index_here: true,
             root,
             home,
             input,
@@ -116,7 +153,11 @@ impl Search {
             .collect()
     }
 
-    fn query(&self, cx: &Context<Self>) -> String {
+    pub(crate) fn query_for_switch(&self, indexed: bool, cx: &App) -> Option<String> {
+        (self.indexed.is_some() != indexed).then(|| self.query(cx))
+    }
+
+    fn query(&self, cx: &App) -> String {
         self.input.read(cx).value().to_string()
     }
 
@@ -143,6 +184,10 @@ impl Search {
 
     /// Cancels any running walk and starts a new one with the current toggles.
     fn start_walk(&mut self, cx: &mut Context<Self>) {
+        if self.indexed.is_some() {
+            self.query_index(cx);
+            return;
+        }
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::default();
         self.generation += 1;
@@ -225,6 +270,10 @@ impl Search {
     /// Ranks every entry found so far for the typed query in the background. A rank
     /// requested while one runs waits for it, so ranks never pile up.
     fn rerank(&mut self, cx: &mut Context<Self>) {
+        if self.indexed.is_some() {
+            self.query_index(cx);
+            return;
+        }
         if self.ranking {
             self.rank_again = true;
             return;
@@ -324,7 +373,9 @@ impl Search {
     /// Reveals the highlighted hit. Returns whether a reveal was sent.
     fn confirm(&mut self, cx: &mut Context<Self>) -> bool {
         // The rows on screen belong to an earlier query until its rank lands.
-        if self.ranked_query != self.query(cx) {
+        if self.ranked_query != self.query(cx)
+            || (self.indexed.is_some() && (self.ranking || self.rank_again))
+        {
             self.confirm_when_ranked = true;
             return false;
         }
@@ -363,8 +414,11 @@ impl Search {
     }
 
     fn status(&self) -> (String, bool) {
+        if let Some(index) = &self.indexed {
+            return (index.status.clone(), matches!(self.walk, Walk::Failed(_)));
+        }
         let found = self.candidates.len() + self.pending.len();
-        let counts = format!("{found} found · {} matches", self.hits.len());
+        let counts = format!("{found} found · {}", match_count(self.hits.len(), false));
         match &self.walk {
             Walk::Scanning => (format!("Scanning… {counts}"), false),
             Walk::Done { unreadable_dirs: 0 } => (counts, false),
@@ -393,6 +447,13 @@ impl Search {
             let (message, failed): (SharedString, bool) = match &self.walk {
                 Walk::Failed(message) => (message.clone().into(), true),
                 Walk::Scanning => ("Searching…".into(), false),
+                Walk::Done { .. } if self.indexed.as_ref().is_some_and(|s| s.empty) => (
+                    "Add this folder with Alt+R or choose roots with Ctrl+Alt+I".into(),
+                    false,
+                ),
+                Walk::Done { .. } if self.indexed.is_some() && self.ranked_query.is_empty() => {
+                    ("Type a name or part of a path".into(), false)
+                }
                 Walk::Done { .. } => ("No matches".into(), false),
             };
             return slot
@@ -523,6 +584,28 @@ impl Render for Search {
         );
         let (status, warn) = self.status();
         let root = display_path(&self.root, &self.home);
+        let progress = self.indexed.as_ref().and_then(|session| {
+            let manager = session.manager.read(cx);
+            (manager.running() || manager.failed).then(|| (manager.status.clone(), manager.failed))
+        });
+        let rebuild = self
+            .indexed
+            .as_ref()
+            .filter(|session| {
+                let state = session.manager.read(cx);
+                state.running_token().is_some() || (!state.running() && self.can_index_here)
+            })
+            .map(|session| {
+                let running = session.manager.read(cx).running();
+                self.render_toggle(
+                    "search-rebuild",
+                    if running { "Stop" } else { "Index here" },
+                    "Update the current folder index or stop indexing   Alt+R",
+                    running,
+                    cx,
+                    Self::refresh_index,
+                )
+            });
         let theme = cx.theme();
         let glass = Glass::of(cx);
         overlay::frame(
@@ -548,6 +631,9 @@ impl Render for Search {
                 .on_action(
                     cx.listener(|this, _: &ToggleSearchHidden, _, cx| this.toggle_hidden(cx)),
                 )
+                .on_action(
+                    cx.listener(|this, _: &RefreshSearchIndex, _, cx| this.refresh_index(cx)),
+                )
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| this.dismiss(cx)))
                 .child(overlay::query(&self.input, IconName::Search, cx))
                 .child(
@@ -560,14 +646,29 @@ impl Render for Search {
                         .border_color(glass.hairline)
                         .child(ignored)
                         .child(hidden)
+                        .children(rebuild)
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
                                 .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(format!("in {root}")),
+                                .text_color(
+                                    if progress.as_ref().is_some_and(|(_, failed)| *failed) {
+                                        theme.warning
+                                    } else {
+                                        theme.muted_foreground
+                                    },
+                                )
+                                .child(if let Some((message, _)) = progress {
+                                    message
+                                } else if self.indexed.is_some() && !self.can_index_here {
+                                    "All indexes".to_owned()
+                                } else if self.indexed.is_some() {
+                                    format!("All indexes    ·    Here  {root}")
+                                } else {
+                                    format!("in {root}")
+                                }),
                         ),
                 )
                 .child(list)
@@ -592,178 +693,4 @@ impl Render for Search {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::Search;
-    use file_explorer_core::SearchCandidate;
-    use gpui_kit::TestAppContext;
-    use std::path::PathBuf;
-
-    fn candidate(root: &std::path::Path, name: &str) -> SearchCandidate {
-        SearchCandidate {
-            rel_path: name.into(),
-            file_name: name.into(),
-            raw_path: root.join(name),
-            parent_rel: String::new(),
-            is_dir: false,
-        }
-    }
-
-    #[gpui_kit::test]
-    fn a_superseded_walk_never_lands(cx: &mut TestAppContext) {
-        cx.update(crate::init);
-        let root = tempfile::Builder::new()
-            .prefix("search")
-            .tempdir()
-            .expect("temp dir");
-        std::fs::write(root.path().join("fresh.txt"), "x").expect("write file");
-        let root = root.path().to_path_buf();
-
-        let (search, cx) = cx.add_window_view(|window, cx| {
-            Search::new(root.clone(), PathBuf::from("/"), window, cx)
-        });
-        search.update(cx, |search, cx| {
-            let stale = search.generation;
-            search.toggle_hidden(cx);
-            search.add_batch(stale, vec![candidate(&root, "stale.txt")], cx);
-            assert!(search.pending.is_empty());
-            search.finish_walk(stale, Ok(Default::default()), cx);
-            assert!(matches!(search.walk, super::Walk::Scanning));
-        });
-        cx.run_until_parked();
-
-        search.read_with(cx, |search, _| {
-            assert_eq!(search.hit_paths(), [root.join("fresh.txt")]);
-            assert!(matches!(search.walk, super::Walk::Done { .. }));
-        });
-    }
-
-    fn open_on<'a>(
-        files: &[&str],
-        cx: &'a mut TestAppContext,
-    ) -> (
-        tempfile::TempDir,
-        PathBuf,
-        gpui_kit::Entity<Search>,
-        &'a mut gpui_kit::VisualTestContext,
-    ) {
-        cx.update(crate::init);
-        let dir = tempfile::Builder::new()
-            .prefix("search")
-            .tempdir()
-            .expect("temp dir");
-        for file in files {
-            std::fs::write(dir.path().join(file), "x").expect("write file");
-        }
-        let root = dir.path().to_path_buf();
-        let start = root.clone();
-        let (search, cx) =
-            cx.add_window_view(|window, cx| Search::new(start, PathBuf::from("/"), window, cx));
-        cx.run_until_parked();
-        (dir, root, search, cx)
-    }
-
-    fn highlighted(
-        search: &gpui_kit::Entity<Search>,
-        cx: &mut gpui_kit::VisualTestContext,
-    ) -> PathBuf {
-        search.read_with(cx, |search, _| {
-            search
-                .highlighted()
-                .expect("a hit is highlighted")
-                .candidate
-                .raw_path
-                .clone()
-        })
-    }
-
-    #[gpui_kit::test]
-    fn a_moved_highlight_stays_on_its_entry_as_results_arrive(cx: &mut TestAppContext) {
-        let (_dir, root, search, cx) = open_on(&["b.txt", "c.txt"], cx);
-        let add = |name: &str,
-                   search: &gpui_kit::Entity<Search>,
-                   cx: &mut gpui_kit::VisualTestContext| {
-            let batch = vec![candidate(&root, name)];
-            search.update(cx, |search, cx| {
-                search.add_batch(search.generation, batch, cx)
-            });
-            cx.run_until_parked();
-        };
-
-        // Untouched, the highlight follows the best match.
-        add("a.txt", &search, cx);
-        assert_eq!(highlighted(&search, cx), root.join("a.txt"));
-
-        search.update(cx, |search, cx| search.move_highlight(1, cx));
-        assert_eq!(highlighted(&search, cx), root.join("b.txt"));
-        add("0.txt", &search, cx);
-        assert_eq!(highlighted(&search, cx), root.join("b.txt"));
-    }
-
-    #[gpui_kit::test]
-    fn enter_on_a_query_with_no_hits_leaves_later_results_showing(cx: &mut TestAppContext) {
-        let (_dir, root, search, cx) = open_on(&["x.txt"], cx);
-        let revealed = std::rc::Rc::new(std::cell::Cell::new(false));
-        let _subscription = cx.update(|_, cx| {
-            let revealed = revealed.clone();
-            cx.subscribe(&search, move |_, _: &super::SearchEvent, _| {
-                revealed.set(true)
-            })
-        });
-
-        // Enter before "zz" is ranked waits for that rank, which finds nothing.
-        // A batch that arrived meanwhile must still be ranked and shown.
-        cx.update(|window, cx| {
-            search.update(cx, |search, cx| {
-                search
-                    .input
-                    .update(cx, |input, cx| input.set_value("zz", window, cx));
-                search.rerank(cx);
-                assert!(!search.confirm(cx));
-                let generation = search.generation;
-                search.add_batch(generation, vec![candidate(&root, "zz.txt")], cx);
-            })
-        });
-        cx.run_until_parked();
-
-        assert_eq!(
-            search.read_with(cx, |search, _| search.hit_paths()),
-            [root.join("zz.txt")]
-        );
-        assert!(!revealed.get(), "Enter applied to the empty result only");
-    }
-
-    #[gpui_kit::test]
-    fn clicking_a_row_reveals_the_hit_it_was_drawn_for(cx: &mut TestAppContext) {
-        let (_dir, root, search, cx) = open_on(&["alpha.txt", "beta.txt"], cx);
-        let revealed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let _subscription = cx.update(|_, cx| {
-            let revealed = revealed.clone();
-            cx.subscribe(&search, move |_, event: &super::SearchEvent, _| {
-                let super::SearchEvent::Reveal { path, .. } = event;
-                revealed.borrow_mut().push(path.clone());
-            })
-        });
-
-        let beta = root.join("beta.txt");
-        cx.update(|window, cx| {
-            search.update(cx, |search, cx| {
-                assert!(search.hit_paths().contains(&beta));
-                search
-                    .input
-                    .update(cx, |input, cx| input.set_value("alp", window, cx));
-                search.rerank(cx);
-            })
-        });
-        // The newer rank lands before the click on beta's row is handled.
-        cx.run_until_parked();
-        cx.update(|_, cx| {
-            search.update(cx, |search, cx| {
-                assert!(!search.hit_paths().contains(&beta));
-                search.click_hit(beta.clone(), false, cx);
-            })
-        });
-        cx.run_until_parked();
-
-        assert_eq!(*revealed.borrow(), [beta]);
-    }
-}
+mod tests;

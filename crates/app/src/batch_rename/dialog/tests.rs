@@ -33,11 +33,26 @@ fn escape_on_an_empty_selection_discards_a_pending_batch_restore(cx: &mut TestAp
     }])
     .unwrap();
     let (refresh, pane) = cx.update(|_, cx| {
-        let workspace = workspace.read(cx);
-        let pane = workspace.active_pane(cx);
-        assert_eq!(pane.read(cx).selected_paths(), std::slice::from_ref(&old));
-        (workspace.batch_refresh(folder.path(), &plan, cx), pane)
+        workspace.update(cx, |workspace, cx| {
+            let pane = workspace.active_pane(cx);
+            assert_eq!(pane.read(cx).selected_paths(), std::slice::from_ref(&old));
+            (
+                workspace.batch_refresh(folder.path(), None, &plan, cx),
+                pane,
+            )
+        })
     });
+    // This tab was never captured with the selection. It still needs the completed listing.
+    cx.simulate_keystrokes("ctrl-t");
+    cx.run_until_parked();
+    let late = cx.update(|_, cx| workspace.read(cx).active_pane(cx));
+    assert_ne!(pane, late);
+    assert_eq!(
+        cx.update(|_, cx| late.read(cx).entries()[0].name.clone()),
+        "old"
+    );
+    cx.simulate_keystrokes("ctrl-shift-tab");
+    cx.run_until_parked();
 
     // Let a pane refresh see the renamed file before the worker delivers its restore.
     fs::rename(old, new).unwrap();
@@ -45,9 +60,89 @@ fn escape_on_an_empty_selection_discards_a_pending_batch_restore(cx: &mut TestAp
     cx.run_until_parked();
     assert!(cx.update(|_, cx| pane.read(cx).selected_paths().is_empty()));
     cx.simulate_keystrokes("escape");
-    cx.update(|_, cx| refresh.applied(cx));
+    cx.update(|_, cx| refresh.finish(true, cx));
     cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, cx| late.read(cx).entries()[0].name.clone()),
+        "new"
+    );
     assert!(cx.update(|_, cx| pane.read(cx).selected_paths().is_empty()));
+}
+
+#[gpui_kit::test]
+fn committed_batch_refresh_survives_the_origin_window(cx: &mut TestAppContext) {
+    use gpui_kit::{VisualTestContext, px, size};
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("folder");
+    let alias = root.path().join("alias");
+    fs::create_dir(&folder).unwrap();
+    std::os::unix::fs::symlink(&folder, &alias).unwrap();
+    let dir = folder.as_path();
+    // Create in reverse order. Directory iteration order differs across filesystems.
+    fs::write(dir.join("second"), "two").unwrap();
+    fs::write(dir.join("before"), "one").unwrap();
+    cx.update(|cx| {
+        crate::init(cx);
+        cx.set_global(LiveRefresh(false));
+    });
+    let make = |cx: &mut TestAppContext, dir: &std::path::Path| {
+        let mut workspace = None;
+        let handle = cx.open_window(size(px(1100.), px(720.)), |window, cx| {
+            let view = cx.new(|cx| Workspace::new(dir.to_owned(), window, cx));
+            workspace = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        (
+            workspace.unwrap(),
+            VisualTestContext::from_window(handle.into(), cx),
+        )
+    };
+    let (first, mut origin) = make(cx, dir);
+    let (second, mut survivor) = make(cx, &alias);
+    origin.update(|window, _| window.activate_window());
+    origin.run_until_parked();
+    let (release, gate) = futures::channel::oneshot::channel();
+    first.update(cx, |ws, _| ws.batch_rename.completion_gate = Some(gate));
+    origin.simulate_keystrokes("ctrl-a f2");
+    origin.run_until_parked();
+    origin.simulate_input("after-{n}");
+    origin.run_until_parked();
+    origin.simulate_keystrokes("enter");
+    origin.run_until_parked();
+    assert_eq!(fs::read(dir.join("after-1")).unwrap(), b"one");
+    assert_eq!(fs::read(dir.join("after-2")).unwrap(), b"two");
+    assert!(!dir.join("before").exists() && !dir.join("second").exists());
+    let queue = second.read_with(cx, |ws, _| ws.file_operations().clone());
+    assert!(queue.read_with(cx, |q, _| q.is_busy()));
+    origin.update(|window, _| window.remove_window());
+    let weak = first.downgrade();
+    drop(first);
+    survivor.run_until_parked();
+    assert!(weak.upgrade().is_none());
+    let pane = cx.update(|cx| second.read(cx).active_pane(cx));
+    let assert_visible = |cx: &mut TestAppContext, expected: [&str; 2]| {
+        pane.read_with(cx, |pane, _| {
+            assert_eq!(pane.dir(), alias);
+            let names = pane
+                .rows()
+                .iter()
+                .map(|&row| pane.entries()[row as usize].name.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(names, expected);
+        });
+    };
+    assert_visible(cx, ["before", "second"]);
+    release.send(()).unwrap();
+    survivor.run_until_parked();
+    assert!(!queue.read_with(cx, |q, _| q.is_busy()));
+    assert_visible(cx, ["after-1", "after-2"]);
+    survivor.update(|w, _| w.activate_window());
+    survivor.simulate_keystrokes("ctrl-z");
+    survivor.run_until_parked();
+    assert_eq!(fs::read(dir.join("before")).unwrap(), b"one");
+    assert_eq!(fs::read(dir.join("second")).unwrap(), b"two");
+    assert!(!dir.join("after-1").exists() && !dir.join("after-2").exists());
+    assert_visible(cx, ["before", "second"]);
 }
 
 #[gpui_kit::test]

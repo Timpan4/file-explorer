@@ -29,6 +29,7 @@ pub(super) struct GridState {
     layout: Rc<Cell<Option<GridLayout>>>,
     /// What the grid last scrolled to show.
     followed: Rc<RefCell<Option<Followed>>>,
+    restore: Rc<Cell<bool>>,
 }
 
 struct Followed {
@@ -43,6 +44,7 @@ struct FollowTarget {
     pane: EntityId,
     dir: PathBuf,
     cursor: Option<usize>,
+    ready: bool,
     cols: usize,
 }
 
@@ -56,7 +58,8 @@ impl GridState {
     }
 
     /// Scrolls to the cursor or the top on the next frame.
-    pub(super) fn reset(&self) {
+    pub(super) fn reset(&self, restore: bool) {
+        self.restore.set(restore);
         self.followed.replace(None);
     }
 
@@ -78,18 +81,39 @@ impl GridState {
         let now = FollowTarget {
             pane: pane.entity_id(),
             dir: state.dir().to_path_buf(),
+            ready: state.has_complete_listing(),
             cursor: state.selection().cursor_position(state.rows()),
             cols: layout.cols,
         };
         let last = followed.take().map(|last| last.target);
         if last.as_ref() != Some(&now) {
-            let elsewhere = last
-                .as_ref()
-                .is_none_or(|last| last.pane != now.pane || last.dir != now.dir);
+            let elsewhere = last.as_ref().is_none_or(|last| {
+                last.pane != now.pane
+                    || last.dir != now.dir
+                    || last.cols != now.cols
+                    || (!last.ready && now.ready)
+            });
+            let restore = now.ready && self.restore.replace(false);
             match now.cursor {
+                _ if restore && state.filter().is_empty() => {
+                    state.restore_viewport(&self.scroll, layout.cols)
+                }
+                _ if elsewhere
+                    && now.ready
+                    && state.filter().is_empty()
+                    && last.as_ref().is_some_and(|prev| {
+                        prev.pane != now.pane
+                            || (prev.cols != now.cols
+                                && prev.dir == now.dir
+                                && prev.cursor == now.cursor)
+                    }) =>
+                {
+                    state.restore_viewport(&self.scroll, layout.cols)
+                }
                 Some(position) => self
                     .scroll
                     .scroll_to_item(position / layout.cols, ScrollStrategy::Nearest),
+                None if elsewhere && now.ready => state.restore_viewport(&self.scroll, layout.cols),
                 None if elsewhere => self.scroll.scroll_to_item(0, ScrollStrategy::Top),
                 None => {}
             }
@@ -303,6 +327,7 @@ impl Panel {
                             })
                             .ok();
                     });
+                let body = super::marquee::bind(body, &pane, &panel, cx);
                 let list = div().flex().flex_col().size_full();
                 match view_mode {
                     ViewMode::Details => {

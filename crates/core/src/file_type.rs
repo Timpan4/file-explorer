@@ -44,6 +44,20 @@ impl TypeLabel<'_> {
 
 impl Ord for TypeLabel<'_> {
     fn cmp(&self, other: &Self) -> Ordering {
+        // Most comparisons are between the same few static ASCII labels.
+        if let (Self::Known(a), Self::Known(b)) = (*self, *other) {
+            if a == b {
+                return Ordering::Equal;
+            }
+            if a.is_ascii() && b.is_ascii() {
+                let lower = |byte: u8| byte.to_ascii_lowercase();
+                return a
+                    .bytes()
+                    .map(lower)
+                    .cmp(b.bytes().map(lower))
+                    .then_with(|| a.cmp(b));
+            }
+        }
         let folded = |label: Self| label.chars().flat_map(char::to_lowercase);
         folded(*self)
             .cmp(folded(*other))
