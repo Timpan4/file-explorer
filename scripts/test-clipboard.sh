@@ -24,7 +24,8 @@ run_seat() (
     printf 'sent' > "$fixture/files/out file"
     printf 'copied' > "$fixture/peer/new file"
     printf 'moved' > "$fixture/peer/move file"
-    timeout 20 "$binary" --exact wayland_clipboard_interoperability --ignored --nocapture | tee "$fixture/result"
+    timeout -k 3 20 bwrap --die-with-parent --unshare-pid --ro-bind / / --proc /proc --dev /dev \
+        --bind "$fixture" "$fixture" -- "$binary" --exact wayland_clipboard_interoperability --ignored --nocapture | tee "$fixture/result"
     grep -q '1 passed' "$fixture/result"
 )
 run_seat ext

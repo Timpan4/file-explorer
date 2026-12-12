@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
 # Run the real binary on a private session bus and isolated Xvfb/Wayland display.
 set -euo pipefail
+script=$(realpath -e -- "$0")
+cd "$(dirname "$script")/.."
 if [[ ${1:-} != --inside ]]; then
     fixture=$(mktemp -d /tmp/explorer-portal.XXXXXXXX)
     trap 'rm -rf -- "$fixture"' EXIT
     export HOME="$fixture" XDG_RUNTIME_DIR="$fixture" XDG_STATE_HOME="$fixture/state" XDG_CONFIG_HOME="$fixture/stage/.config"
     export XDG_CACHE_HOME="$fixture/cache" XDG_DATA_HOME="$fixture/stage/.local/share"
     export XDG_CURRENT_DESKTOP=COSMIC
+    export XDG_CONFIG_DIRS="$fixture/system-config" XDG_DATA_DIRS=/usr/share
+    mkdir -p "$XDG_CONFIG_DIRS/xdg-desktop-portal"
+    cp packaging/linux/cosmic-portals.conf.example "$XDG_CONFIG_DIRS/xdg-desktop-portal/cosmic-portals.conf"
+    unset XDG_DESKTOP_PORTAL_DIR
     unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET XDG_ACTIVATION_TOKEN DBUS_SESSION_BUS_ADDRESS
     if [[ ${1:-} == --package ]];then
         export EXPLORER_TEST_BIN=/usr/bin/file-explorer CARGO_HOME="$fixture/.cargo"
@@ -19,22 +25,31 @@ if [[ ${1:-} != --inside ]]; then
         export EXPLORER_TEST_BIN="$fixture/stage/.cargo/bin/file-explorer"
     fi
     test "$(xdg-mime query default inode/directory)" = dev.file-explorer.desktop
+    expected=/usr/share/applications/dev.file-explorer.desktop
+    if [[ ${1:-} != --package ]]; then expected="$XDG_DATA_HOME/applications/dev.file-explorer.desktop"; fi
+    timeout -k 2 15 uv run --no-project --python /usr/bin/python --no-managed-python python - "$expected" <<'PY'
+from gi.repository import Gio
+import sys
+entry = Gio.DesktopAppInfo.new("dev.file-explorer.desktop")
+if not entry or entry.get_filename() != sys.argv[1]:
+    raise SystemExit("GIO picked a desktop entry outside the installation under test")
+PY
     gio mime inode/directory | sed -n '1p' | grep -q dev.file-explorer.desktop
     # No activation of system portal, keyring or volume daemons in a test.
-    cat > "$fixture/bus.conf" <<'BUS'
+    cat > "$fixture/bus.conf" <<BUS
 <busconfig>
-  <type>session</type><listen>unix:tmpdir=/tmp</listen>
+  <type>session</type><listen>unix:path=$fixture/bus</listen>
   <policy context="default">
     <allow send_destination="*" eavesdrop="true"/><allow receive_sender="*"/><allow own="*"/>
   </policy>
 </busconfig>
 BUS
     cc -O2 -DNDEBUG scripts/test-input.c -o "$fixture/input" -lX11 -lXtst
-    WAYLAND_DISPLAY=wayland-test dbus-run-session --config-file="$fixture/bus.conf" -- \
+    WAYLAND_DISPLAY=wayland-test timeout -k 5 75 dbus-run-session --config-file="$fixture/bus.conf" -- \
         xvfb-run -a -s '-extension GLX -screen 0 1640x1060x24' \
         weston --no-config --backend=x11 --renderer=pixman --idle-time=0 \
         --width=1440 --height=960 --socket=wayland-test --log="$fixture/weston.log" \
-        -- bash "$0" --inside
+        -- bash "$script" --inside
     test -f "$fixture/passed"
     exit
 fi
@@ -48,10 +63,12 @@ cleanup() {
     # The window can start before its bus name or PID is available.
     if [[ -n ${service:-} ]]; then
         kill -- "-$service" 2>/dev/null || true
+        timeout --foreground 3 tail --pid="$service" -s .05 -f /dev/null || kill -KILL -- "-$service" 2>/dev/null || true
         wait "$service" 2>/dev/null || true
     fi
     if [[ -n ${applet:-} ]]; then
         kill "$applet" 2>/dev/null || true
+        timeout --foreground 3 tail --pid="$applet" -s .05 -f /dev/null || kill -KILL "$applet" 2>/dev/null || true
         wait "$applet" 2>/dev/null || true
     fi
 }
@@ -142,7 +159,7 @@ grep -Fq 'absent' "$HOME/no-target-warm"
 await_tab one 1
 timeout 15 "$EXPLORER_TEST_BIN" "$HOME/two"
 await_tab two 2
-gio open "$HOME/four"
+timeout --foreground -k 2 12 gio open "$HOME/four"
 await_tab four 3
 fm ShowFolders "file://$HOME/one"
 await_tab one 3
@@ -157,8 +174,13 @@ await_tab three/selected 4
 await_tab three 4
 fm ShowItemProperties "file://$HOME/three/a%20file"
 await_tab three 4 true
-if fm ShowItems 'file://remote.invalid/path' 2>/dev/null; then exit 1; fi
+if fm ShowItems 'file://remote.invalid/path' 2>"$HOME/invalid-uri"; then exit 1; fi
+grep -Fq 'org.freedesktop.DBus.Error.InvalidArgs' "$HOME/invalid-uri"
+grep -Fq 'Expected a local file URI' "$HOME/invalid-uri"
 if gdbus call --session --dest org.freedesktop.FileManager1 --object-path /org/freedesktop/FileManager1 \
-    --method org.freedesktop.FileManager1.ShowItemProperties "['file://$HOME/three/a%20file','file://$HOME/two']" '' 2>/dev/null; then exit 1; fi
+    --method org.freedesktop.FileManager1.ShowItemProperties "['file://$HOME/three/a%20file','file://$HOME/two']" '' 2>"$HOME/invalid-parent"; then exit 1; fi
+grep -Fq 'org.freedesktop.DBus.Error.InvalidArgs' "$HOME/invalid-parent"
+grep -Fq 'one folder' "$HOME/invalid-parent"
+test "$(owner)" = "(uint32 $service,)"
 kill -0 "$window"
 touch "$HOME/passed"
