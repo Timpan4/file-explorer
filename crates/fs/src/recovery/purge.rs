@@ -15,7 +15,7 @@ pub fn purge_entries(
             .with_links(&links)
             .purge_batch(cancel, &mut removed, &mut links)
             .map_err(|error| match error {
-                FsError::Cancelled => error,
+                FsError::Cancelled | FsError::TrashCleanup(_) => error,
                 _ => FsError::Trash(format!(
                     "Cannot remove {} from Trash. {error}",
                     entry.original().display()
@@ -181,8 +181,20 @@ impl TrashEntry {
             return Err(error);
         }
         removed();
-        links.finish(pin, self.stamp, true)?;
-        self.remove_info()
+        // The payload is gone regardless of a concurrent edit to another name.
+        self.remove_info().map_err(|error| {
+            FsError::TrashCleanup(format!(
+                "Permanently removed {}. Cannot remove the Trash record {}. {error}",
+                self.original.display(),
+                self.info.display()
+            ))
+        })?;
+        links.finish(pin, self.stamp, true).map_err(|error| {
+            FsError::TrashCleanup(format!(
+                "Permanently removed {}. Stopped emptying Trash. {error}",
+                self.original.display()
+            ))
+        })
     }
 }
 
@@ -227,6 +239,35 @@ mod tests {
         assert_eq!(fs::read(&alias).unwrap(), b"outside change");
         assert!(!entry.file.join("child").exists());
     }
+    #[test]
+    fn editing_a_surviving_link_never_leaves_a_record_for_a_removed_payload() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("payload");
+        let alias = home.path().join("sibling");
+        let info = home.path().join("payload.trashinfo");
+        fs::write(&file, b"before").unwrap();
+        fs::hard_link(&file, &alias).unwrap();
+        fs::write(&info, b"metadata").unwrap();
+        let entry = TrashEntry {
+            original: home.path().join("original"),
+            deleted: 0,
+            stamp: Stamp::read(&file).unwrap(),
+            info_stamp: Stamp::read(&info).unwrap(),
+            file,
+            info,
+            tree: None,
+            purge_blocked: None,
+            original_parent: None,
+        };
+        let error = purge_entries(std::slice::from_ref(&entry), &CancelFlag::default(), || {
+            fs::write(&alias, b"external edit").unwrap();
+        })
+        .unwrap_err();
+        assert!(!entry.file.exists() && !entry.info.exists());
+        assert_eq!(fs::read(alias).unwrap(), b"external edit");
+        assert!(error.to_string().contains("Permanently removed"), "{error}");
+    }
+
     #[test]
     fn cancellation_after_one_removal_preserves_and_reports_the_remainder() {
         let dir = tempfile::tempdir().unwrap();
