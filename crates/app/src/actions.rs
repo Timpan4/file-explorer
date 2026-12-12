@@ -260,22 +260,29 @@ pub(crate) fn rebind(cx: &mut App) {
 pub fn bind_keys(cx: &mut App) {
     let custom = crate::preferences::current(cx).map(|p| &p.shortcuts);
     let mut bindings = Vec::new();
+    let overrides = custom
+        .map(|keys| active_overrides(keys, cx))
+        .unwrap_or_default();
     let mut effective = EffectiveKeys::default();
     for spec in COMMANDS {
         let start = bindings.len();
         if let Some(keys) = custom
             && let Some(key) = keys.get(spec.id)
-            && valid_shortcut(spec, key, keys, cx).is_ok()
+            && overrides.contains_key(spec.id)
             && let Some(binding) = binding(spec, key, cx)
         {
             bindings.push(binding);
             effective.custom.insert(spec.id, key.clone());
         } else {
-            bindings.extend(
-                spec.keys
-                    .iter()
-                    .filter_map(|(context, key)| load_binding(spec, context, key, cx)),
-            );
+            bindings.extend(spec.keys.iter().filter_map(|(context, key)| {
+                match load_binding(spec, context, key, cx) {
+                    Ok(binding) => Some(binding),
+                    Err(error) => {
+                        eprintln!("Cannot bind {} to {key} in {context}. {error}", spec.id);
+                        None
+                    }
+                }
+            }));
         }
         let hints = bindings[start..]
             .iter()
@@ -298,26 +305,27 @@ pub fn bind_keys(cx: &mut App) {
     bind_context_menu_keys(cx);
 }
 
-fn load_binding(spec: &CommandSpec, context: &str, key: &str, cx: &App) -> Option<KeyBinding> {
+fn load_binding(
+    spec: &CommandSpec,
+    context: &str,
+    key: &str,
+    cx: &App,
+) -> Result<KeyBinding, String> {
     let context = if context == WORKSPACE {
         "Workspace && !ContextMenu"
     } else {
         context
     };
-    let context = KeyBindingContextPredicate::parse(context).ok()?;
-    KeyBinding::load(key, (spec.action)(), Some(context.into()), false, None, cx).ok()
+    let context = KeyBindingContextPredicate::parse(context).map_err(|error| error.to_string())?;
+    KeyBinding::load(key, (spec.action)(), Some(context.into()), false, None, cx)
+        .map_err(|error| error.to_string())
 }
 
 fn binding(spec: &CommandSpec, key: &str, cx: &App) -> Option<KeyBinding> {
-    load_binding(spec, spec.custom_scope, key, cx)
+    load_binding(spec, spec.custom_scope, key, cx).ok()
 }
 
-pub(crate) fn valid_shortcut(
-    spec: &CommandSpec,
-    key: &str,
-    keys: &BTreeMap<String, String>,
-    cx: &App,
-) -> Result<(), String> {
+fn custom_key(spec: &CommandSpec, key: &str, cx: &App) -> Result<Keystroke, String> {
     let Some(parsed) = binding(spec, key, cx) else {
         return Err("Invalid shortcut".into());
     };
@@ -341,16 +349,73 @@ pub(crate) fn valid_shortcut(
     {
         return Err("Already assigned in a search, dialog or file operation".into());
     }
-    for other in COMMANDS.iter().filter(|item| item.id != spec.id) {
-        let matches = |key: &str| {
-            Keystroke::parse_with_os(key, cx.platform_info().os)
-                .is_ok_and(|value| &value == keystroke)
-        };
-        if other.keys.iter().any(|(_, key)| matches(key))
-            || keys.get(other.id).is_some_and(|key| matches(key))
-        {
-            return Err(format!("Already assigned to {}", other.name));
+    Ok(keystroke.clone())
+}
+
+// Each invalid override puts its defaults back into use. Repeat until
+// falling back no longer displaces another shortcut.
+fn active_overrides(
+    keys: &BTreeMap<String, String>,
+    cx: &App,
+) -> BTreeMap<&'static str, Keystroke> {
+    let mut active = COMMANDS
+        .iter()
+        .filter_map(|spec| Some((spec.id, custom_key(spec, keys.get(spec.id)?, cx).ok()?)))
+        .collect::<BTreeMap<_, _>>();
+    loop {
+        let conflicts = active
+            .iter()
+            .filter_map(|(&id, key)| {
+                COMMANDS
+                    .iter()
+                    .any(|other| {
+                        if other.id == id {
+                            return false;
+                        }
+                        if let Some(assigned) = active.get(other.id) {
+                            return assigned == key;
+                        }
+                        other.keys.iter().any(|(_, default)| {
+                            Keystroke::parse_with_os(default, cx.platform_info().os)
+                                .as_ref()
+                                .is_ok_and(|value| value == key)
+                        })
+                    })
+                    .then_some(id)
+            })
+            .collect::<Vec<_>>();
+        if conflicts.is_empty() {
+            return active;
         }
+        for id in conflicts {
+            active.remove(id);
+        }
+    }
+}
+
+pub(crate) fn valid_shortcut(
+    spec: &CommandSpec,
+    key: &str,
+    keys: &BTreeMap<String, String>,
+    cx: &App,
+) -> Result<(), String> {
+    let stroke = custom_key(spec, key, cx)?;
+    let mut proposed = keys.clone();
+    proposed.insert(spec.id.into(), key.into());
+    if !active_overrides(&proposed, cx).contains_key(spec.id) {
+        let occupied = COMMANDS.iter().find(|other| {
+            other.id != spec.id
+                && (keys.get(other.id).is_some_and(|assigned| {
+                    custom_key(other, assigned, cx).is_ok_and(|s| s == stroke)
+                }) || other.keys.iter().any(|(_, default)| {
+                    Keystroke::parse_with_os(default, cx.platform_info().os)
+                        .is_ok_and(|s| s == stroke)
+                }))
+        });
+        return Err(occupied.map_or_else(
+            || "Shortcut unavailable".into(),
+            |other| format!("Already assigned to {}", other.name),
+        ));
     }
     Ok(())
 }
@@ -529,6 +594,12 @@ mod tests {
     ) {
         cx.update(|cx| {
             crate::init(cx);
+            for spec in COMMANDS {
+                for (context, key) in spec.keys {
+                    load_binding(spec, context, key, cx)
+                        .unwrap_or_else(|error| panic!("{} {context} {key}: {error}", spec.id));
+                }
+            }
             let command = COMMANDS.iter().find(|c| c.id == "NewTab").unwrap();
             let mut prefs = file_explorer_core::state::Preferences::default();
             for key in ["alt-r", "alt-i", "alt-k", "ctrl-enter", "shift-tab"] {
@@ -544,6 +615,10 @@ mod tests {
             crate::preferences::change(cx, |p| {
                 p.shortcuts.insert(command.id.into(), "ctrl-j".into());
             });
+            let other = COMMANDS.iter().find(|spec| spec.id == "NewWindow").unwrap();
+            let keys = &crate::preferences::current(cx).unwrap().shortcuts;
+            assert!(valid_shortcut(other, "ctrl-t", keys, cx).is_ok());
+            assert!(valid_shortcut(other, "ctrl-j", keys, cx).is_err());
             assert_eq!(shortcut(command, cx), Some("ctrl-j"));
             assert_eq!(hints(command, cx), [Keystroke::parse("ctrl-j").unwrap()]);
         });

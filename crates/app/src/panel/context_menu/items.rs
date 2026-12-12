@@ -1,5 +1,6 @@
 use crate::actions::*;
 use crate::desktop_actions::OpenWithApp;
+use file_explorer_core::EntryKind;
 use file_explorer_core::menu::{Group, ItemSpec, is_pinnable_action_id};
 use gpui_kit::{Action, SharedString};
 
@@ -137,14 +138,21 @@ pub(super) fn menu_items(target: &Target, apps: Vec<OpenWithApp>) -> Vec<Item> {
         if !target.inside_archive {
             if target.row.as_ref().is_some_and(|row| {
                 row.selection.len() == 1
-                    && !row.kind.is_navigable()
+                    && matches!(row.kind, EntryKind::File | EntryKind::Symlink)
                     && file_explorer_fs::archive::is_archive_name(&row.name)
             }) {
                 items.push(
                     item("extract", "Extract to folder", 2, Run::Extract).hint(ExtractArchive),
                 );
             }
-            items.push(item("compress", "Create ZIP archive", 2, Run::Compress).hint(CompressZip));
+            if target.row.as_ref().is_some_and(|row| {
+                row.selection.len() > 1
+                    || matches!(row.kind, EntryKind::File | EntryKind::Directory)
+            }) {
+                items.push(
+                    item("compress", "Create ZIP archive", 2, Run::Compress).hint(CompressZip),
+                );
+            }
         }
         items.push(item("trash", "Move to trash", 2, Run::Trash).hint(TrashSelected));
     }

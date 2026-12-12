@@ -32,20 +32,27 @@ impl Workspace {
     /// Reuse an existing tab for each folder and leave unrelated tabs alone.
     pub fn show_targets(&mut self, targets: Targets, window: &mut Window, cx: &mut Context<Self>) {
         self.startup_warnings.extend(targets.errors);
+        let reveal_properties = targets.properties && !targets.folders.is_empty();
         for (dir, names) in targets.folders {
-            if let Some(index) = self.panels.iter().position(|slot| {
-                slot.panel
-                    .read(cx)
-                    .panes()
-                    .any(|pane| pane.read(cx).matches_live_folder(&dir))
-            }) {
+            if !self
+                .active_panel()
+                .read(cx)
+                .panes()
+                .any(|p| p.read(cx).matches_live_folder(&dir))
+                && let Some(index) = self.panels.iter().position(|slot| {
+                    slot.panel
+                        .read(cx)
+                        .panes()
+                        .any(|pane| pane.read(cx).matches_live_folder(&dir))
+                })
+            {
                 self.active = index;
             }
             self.recent.visit(&dir);
             self.active_panel()
                 .update(cx, |panel, cx| panel.show_folder(dir, names, window, cx));
         }
-        if targets.properties && self.inspector.is_none() {
+        if reveal_properties && self.inspector.is_none() {
             self.open_inspector(cx);
         }
         self.focus_active(window, cx);

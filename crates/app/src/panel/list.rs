@@ -29,6 +29,7 @@ pub(super) struct GridState {
     layout: Rc<Cell<Option<GridLayout>>>,
     /// What the grid last scrolled to show.
     followed: Rc<RefCell<Option<Followed>>>,
+    restore: Rc<Cell<bool>>,
 }
 
 struct Followed {
@@ -57,7 +58,8 @@ impl GridState {
     }
 
     /// Scrolls to the cursor or the top on the next frame.
-    pub(super) fn reset(&self) {
+    pub(super) fn reset(&self, restore: bool) {
+        self.restore.set(restore);
         self.followed.replace(None);
     }
 
@@ -91,7 +93,11 @@ impl GridState {
                     || last.cols != now.cols
                     || (!last.ready && now.ready)
             });
+            let restore = now.ready && self.restore.replace(false);
             match now.cursor {
+                _ if restore && state.filter().is_empty() => {
+                    state.restore_viewport(&self.scroll, layout.cols)
+                }
                 _ if elsewhere
                     && now.ready
                     && state.filter().is_empty()

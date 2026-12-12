@@ -478,6 +478,21 @@ impl Workspace {
                     }
                     PanelEvent::Closed => this.close_panel(panel, window, cx),
                     PanelEvent::CloseWindow => this.close_window(window, cx),
+                    PanelEvent::TransferTab { pane, detach } => {
+                        if panel.read(cx).active_pane().entity_id() != *pane {
+                            return;
+                        }
+                        let Some(index) = this.panels.iter().position(|slot| slot.panel == *panel)
+                        else {
+                            return;
+                        };
+                        this.active = index;
+                        if *detach {
+                            this.new_window(true, window, cx);
+                        } else {
+                            this.send_tab(window, cx);
+                        }
+                    }
                     PanelEvent::Activated(pane) => {
                         if panel == this.active_panel() {
                             this.index_lookup = None;

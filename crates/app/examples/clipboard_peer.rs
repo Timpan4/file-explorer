@@ -57,6 +57,14 @@ mod linux {
                 ensure!(read(URI)? == uri);
                 if arg == "cut" {
                     ensure!(read(KDE)? == "1");
+                } else {
+                    ensure!(
+                        !paste::get_mime_types(
+                            paste::ClipboardType::Regular,
+                            paste::Seat::Unspecified
+                        )?
+                        .contains(KDE)
+                    );
                 }
                 println!("Explorer → peer {arg} passed");
                 return Ok(());

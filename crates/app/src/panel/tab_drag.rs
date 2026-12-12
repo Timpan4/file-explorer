@@ -164,7 +164,10 @@ impl Panel {
             let Some(from) = self.tab_index(drag.pane) else {
                 return false;
             };
-            if before == Some(drag.pane) {
+            if before == Some(drag.pane)
+                || self.tabs[from].pane.read(cx).renaming().is_some()
+                || self.active_pane().read(cx).renaming().is_some()
+            {
                 return false;
             }
             let tab = self.tabs.remove(from);

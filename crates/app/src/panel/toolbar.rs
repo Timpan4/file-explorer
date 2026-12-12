@@ -221,7 +221,7 @@ impl Panel {
     ) {
         match event {
             InputEvent::PressEnter { .. } => {
-                let typed = input.read(cx).value().to_string();
+                let typed = input.read(cx).value().trim().to_owned();
                 if typed.starts_with("sftp://") || typed.starts_with("smb://") {
                     if let Err(message) = crate::devices::validate_remote(&typed) {
                         self.show_action_error(message, cx);

@@ -20,8 +20,12 @@ use std::time::{Duration, Instant};
 pub enum PaneEvent {
     /// The pane's folder changed; the address bar follows it.
     Navigated,
-    SortChanged,
-    VisibilityChanged,
+    ViewChanged {
+        dir: PathBuf,
+        sort: SortSpec,
+        hidden: bool,
+        sorting: bool,
+    },
     Scrolled,
     /// A filesystem action failed; the workspace shows the message.
     Failed(String),
@@ -577,14 +581,24 @@ impl Pane {
 
     pub fn sort_by(&mut self, field: SortField, cx: &mut Context<Self>) {
         self.view.sort = self.view.sort.clicked(field);
-        cx.emit(PaneEvent::SortChanged);
+        cx.emit(PaneEvent::ViewChanged {
+            dir: self.dir().to_owned(),
+            sort: self.view.sort,
+            hidden: self.view.show_hidden,
+            sorting: true,
+        });
         self.request_reprojection(true, cx);
         self.changed(cx);
     }
 
     pub fn toggle_hidden(&mut self, cx: &mut Context<Self>) {
         self.view.show_hidden = !self.view.show_hidden;
-        cx.emit(PaneEvent::VisibilityChanged);
+        cx.emit(PaneEvent::ViewChanged {
+            dir: self.dir().to_owned(),
+            sort: self.view.sort,
+            hidden: self.view.show_hidden,
+            sorting: false,
+        });
         self.selection_revision += 1;
         self.request_reprojection(false, cx);
         self.changed(cx);

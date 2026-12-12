@@ -45,6 +45,10 @@ pub(crate) enum PanelEvent {
     /// One of the panel's tabs arrived at a folder.
     Visited(gpui_kit::EntityId, PathBuf),
     Activated(gpui_kit::EntityId),
+    TransferTab {
+        pane: gpui_kit::EntityId,
+        detach: bool,
+    },
     Scrolled(gpui_kit::EntityId),
     FileOperation(FileCommand),
     DropTransfer(TransferRequest),
@@ -58,6 +62,7 @@ pub(crate) enum PanelEvent {
 
 struct Tab {
     pane: Entity<Pane>,
+    pending_error: Option<String>,
     _subscription: Subscription,
 }
 
@@ -91,6 +96,7 @@ pub struct Panel {
     clipboard: Entity<FileClipboard>,
     /// Details or grid, shared by the panel's tabs.
     view_mode: ViewMode,
+    fallback_mode: ViewMode,
     /// The grid's tile size, kept while the details view shows.
     density: GridDensity,
     grid: GridState,
@@ -157,6 +163,7 @@ impl Panel {
             _column_widths_subscription: column_widths_subscription,
             clipboard,
             view_mode: ViewMode::default(),
+            fallback_mode: ViewMode::default(),
             density: GridDensity::default(),
             grid: GridState::default(),
             marquee: None,
@@ -206,37 +213,42 @@ impl Panel {
 
     /// Switches between details and grid. A grid mode also sets the remembered density.
     pub fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
-        self.apply_mode(mode, cx);
-        self.save_view(cx, |view, _| view.mode = mode.into());
-    }
-
-    fn save_view(
-        &self,
-        cx: &mut Context<Self>,
-        change: impl FnOnce(&mut file_explorer_core::state::FolderView, &Pane),
-    ) {
+        if !crate::preferences::current(cx).is_some_and(|p| p.remember_views) {
+            self.fallback_mode = mode;
+        }
+        self.apply_mode_with_anchor(mode, false, cx);
         let pane = self.active_pane().read(cx);
-        // Another panel may already have changed one of the other fields.
-        let mut view = crate::preferences::folder(pane.dir(), cx)
-            .cloned()
-            .unwrap_or_else(|| file_explorer_core::state::FolderView {
-                path: pane.dir().to_owned(),
-                mode: self.view_mode.into(),
-                sort: pane.sort(),
-                hidden: pane.show_hidden(),
-            });
-        change(&mut view, pane);
+        let mut view = self.folder_view(pane.dir(), pane.sort(), pane.show_hidden(), cx);
+        view.mode = mode.into();
         crate::preferences::remember(view, cx);
     }
 
+    fn folder_view(
+        &self,
+        dir: &std::path::Path,
+        sort: file_explorer_core::SortSpec,
+        hidden: bool,
+        cx: &gpui_kit::App,
+    ) -> file_explorer_core::state::FolderView {
+        crate::preferences::folder(dir, cx)
+            .cloned()
+            .unwrap_or_else(|| file_explorer_core::state::FolderView {
+                path: dir.to_owned(),
+                mode: self.view_mode.into(),
+                sort,
+                hidden,
+            })
+    }
+
     fn use_folder_view(&mut self, cx: &mut Context<Self>) {
-        if let Some(view) = crate::preferences::folder(self.active_pane().read(cx).dir(), cx) {
-            self.apply_mode_with_anchor(view.mode.into(), true, cx);
-        }
+        let mode = crate::preferences::folder(self.active_pane().read(cx).dir(), cx)
+            .map_or(self.fallback_mode, |v| v.mode.into());
+        self.apply_mode_with_anchor(mode, true, cx);
     }
 
     pub(crate) fn apply_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
-        self.apply_mode_with_anchor(mode, false, cx);
+        self.fallback_mode = mode;
+        self.use_folder_view(cx);
     }
 
     fn apply_mode_with_anchor(&mut self, mode: ViewMode, restore: bool, cx: &mut Context<Self>) {
@@ -262,7 +274,9 @@ impl Panel {
                     pane.restore_viewport(&pane.scroll, 1);
                 }
             }
-            ViewMode::Grid(_) if matches!(self.view_mode, ViewMode::Details) => self.grid.reset(),
+            ViewMode::Grid(_) if matches!(self.view_mode, ViewMode::Details) => {
+                self.grid.reset(restore)
+            }
             ViewMode::Grid(_) => {}
         }
         self.marquee = None;
@@ -370,6 +384,9 @@ impl Panel {
     ) {
         match event {
             PaneEvent::Navigated => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.pane == *pane) {
+                    tab.pending_error = None;
+                }
                 cx.emit(PanelEvent::Visited(
                     pane.entity_id(),
                     pane.read(cx).dir().to_path_buf(),
@@ -383,20 +400,25 @@ impl Panel {
             }
             // Prepaint already showed the new viewport. Saving it needs no redraw.
             PaneEvent::Scrolled => return cx.emit(PanelEvent::Scrolled(pane.entity_id())),
-            PaneEvent::SortChanged | PaneEvent::VisibilityChanged => {
-                if pane == self.active_pane() {
-                    self.save_view(cx, |view, pane| {
-                        if matches!(event, PaneEvent::SortChanged) {
-                            view.sort = pane.sort();
-                        } else {
-                            view.hidden = pane.show_hidden();
-                        }
-                    });
+            PaneEvent::ViewChanged {
+                dir,
+                sort,
+                hidden,
+                sorting,
+            } => {
+                let mut view = self.folder_view(dir, *sort, *hidden, cx);
+                if *sorting {
+                    view.sort = *sort;
+                } else {
+                    view.hidden = *hidden;
                 }
+                crate::preferences::remember(view, cx);
             }
             PaneEvent::Failed(message) => {
                 if pane == self.active_pane() {
                     self.error = Some(message.clone());
+                } else if let Some(tab) = self.tabs.iter_mut().find(|t| t.pane == *pane) {
+                    tab.pending_error = Some(message.clone());
                 }
             }
         }

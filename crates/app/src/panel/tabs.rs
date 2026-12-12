@@ -105,6 +105,7 @@ impl Panel {
             index,
             Tab {
                 pane,
+                pending_error: None,
                 _subscription: subscription,
             },
         );
@@ -121,7 +122,7 @@ impl Panel {
     pub(super) fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.marquee = None;
-        self.error = None;
+        self.error = self.tabs[index].pending_error.take();
         self.active = index;
         cx.emit(PanelEvent::Activated(self.active_pane().entity_id()));
         self.active_pane().update(cx, Pane::sync_git);
@@ -250,11 +251,10 @@ impl Panel {
             TabCommand::Send | TabCommand::Detach => {
                 if let Some(index) = self.tab_index(id) {
                     self.activate(index, window, cx);
-                    if matches!(command, TabCommand::Detach) {
-                        window.dispatch_action(Box::new(crate::actions::DetachTab), cx);
-                    } else {
-                        window.dispatch_action(Box::new(crate::actions::SendTab), cx);
-                    }
+                    cx.emit(PanelEvent::TransferTab {
+                        pane: id,
+                        detach: matches!(command, TabCommand::Detach),
+                    });
                 }
             }
             TabCommand::Close => self.close_tab_by_id(id, window, cx),
