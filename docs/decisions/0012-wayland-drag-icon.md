@@ -14,6 +14,8 @@ A small Linux-only library supplies the label shared by the app and that backend
 
 The FileManager1 helper keeps the executable location it resolved on startup. It launches that same path after atomic upgrades so a running service can open the updated application.
 
+The benchmark may use the same Linux bridge to observe one renderer submission on the current thread. Restrict this observer to development builds with the benchmark feature. It keys the next draw to the window surface. A compositor callback without a successful renderer submission invalidates the run.
+
 ## Consequences
 
 The native image adds a build dependency on Pango and Cairo. Verify a visible label beyond the source window in a private Wayland compositor and verify delivery to a separate client. On GPUI upgrades review the local patch and remove it when GPUI supports native drag images.

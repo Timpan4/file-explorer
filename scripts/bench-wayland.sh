@@ -46,11 +46,21 @@ fi
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/explorer-bench.XXXXXXXX")
 runtime=
+launcher=
 cleanup() {
+    trap '' INT HUP TERM
+    if [[ -n $launcher ]]; then
+        # The outer timeout owns an isolated process group and forwards TERM.
+        kill -TERM "$launcher" 2>/dev/null || true
+        wait "$launcher" 2>/dev/null || true
+    fi
     rm -rf -- "$work"
     if [[ -n $runtime ]]; then rm -rf -- "$runtime"; fi
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 runtime=$(mktemp -d /tmp/explorer-display.XXXXXXXX)
 work=$(realpath "$work")
 echo "Kernel $(uname -rm), $(rustc --version), release"
@@ -87,10 +97,19 @@ else
         --socket="$WAYLAND_DISPLAY" --log="$runtime/weston.log" --renderer="$renderer"
         --width="$width" --height="$height" --refresh-rate="$refresh" --)
 fi
-# Timeout the client inside the session so Weston and the private bus exit with it.
-if ! "${command[@]}" timeout -k 2 "${EXPLORER_BENCH_TIMEOUT:-90}" "$examples/bench_workspace" \
-    "$work/listing" "$work/empty" "$entries" "$runs" | tee "$runtime/result" ||
-    ! grep -qx BENCHMARK_COMPLETE "$runtime/result"; then
+# Give the client an earlier deadline so Weston can normally reap it. Keep
+# the whole private bus and compositor in the outer timeout's process group.
+seconds=${EXPLORER_BENCH_TIMEOUT:-90}
+[[ $seconds =~ ^[1-9][0-9]{0,4}$ ]] || usage
+timeout -k 3 "$((seconds + 5))" "${command[@]}" timeout --foreground -k 2 "$seconds" \
+    "$examples/bench_workspace" "$work/listing" "$work/empty" "$entries" "$runs" \
+    > "$runtime/result" &
+launcher=$!
+result=0
+wait "$launcher" || result=$?
+launcher=
+cat "$runtime/result"
+if (( result != 0 )) || ! grep -qx BENCHMARK_COMPLETE "$runtime/result"; then
     [[ ! -s $runtime/weston.log ]] || tail -n 8 "$runtime/weston.log" >&2
     echo "Benchmark failed or incomplete" >&2
     exit 1

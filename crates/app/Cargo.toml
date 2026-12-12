@@ -47,4 +47,5 @@ tempfile = "3"
 anyhow = "1"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+file-explorer-drag-icon = { path = "../drag-icon", features = ["benchmark"] }
 wl-clipboard-rs = "0.9.5"

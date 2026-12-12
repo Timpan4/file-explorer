@@ -1,6 +1,7 @@
 //! Benchmark-only Wayland presentation timestamps. A GPUI draw or a frame
 //! callback by itself does not say whether the compositor showed the update.
 use anyhow::{Context as _, Result, ensure};
+use file_explorer_drag_icon::submission;
 use gpui_kit::Window;
 use raw_window_handle::{
     HasDisplayHandle as _, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
@@ -115,6 +116,7 @@ impl Recorder {
         let id =
             unsafe { ObjectId::from_ptr(WlSurface::interface(), raw.surface.as_ptr().cast()) }?;
         let surface = WlSurface::from_id(&self.conn, id)?;
+        submission::arm(surface.id().protocol_id());
         let index = self.events.frames.len();
         self.events.frames.push(Sample::Pending);
         self.protocol

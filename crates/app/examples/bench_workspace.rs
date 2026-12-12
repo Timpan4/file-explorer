@@ -49,6 +49,7 @@ struct Probe {
     loaded_rows: usize,
     frame_count: usize,
     min_fps: u16,
+    passed: std::rc::Rc<std::cell::Cell<bool>>,
     passive: bool,
     recorder: Option<presentation::Recorder>,
     frames: Vec<(Duration, Duration)>,
@@ -86,6 +87,13 @@ impl Render for Probe {
             settled: !p.is_loading() && !p.projection_pending(),
             failed: matches!(p.load_state(), LoadState::Failed(_)),
         };
+        if self.dispatched_step.is_some() {
+            self.recorder
+                .as_mut()
+                .expect("scroll timer")
+                .request(window)
+                .expect("request presentation timestamp");
+        }
         let this = cx.weak_entity();
         // GPUI drains deferred callbacks after the draw. Keep the observations
         // belonging to that exact frame, even when a worker finishes meanwhile.
@@ -233,6 +241,10 @@ impl Probe {
                     return;
                 };
                 assert!(
+                    file_explorer_drag_icon::submission::take_success(),
+                    "no successful renderer submission for the scroll frame"
+                );
+                assert!(
                     offset > self.previous_offset,
                     "scroll stalled at {offset}px (previous {}px, requested {step}px)",
                     self.previous_offset
@@ -302,6 +314,7 @@ impl Probe {
         }
         let fps = self.report_frames();
         if fps >= f64::from(self.min_fps) {
+            self.passed.set(true);
             println!("BENCHMARK_COMPLETE");
         } else {
             println!(
@@ -361,11 +374,6 @@ impl Probe {
                 );
                 println!("scroll_step_px {step:.2} events_per_draw {events}");
             }
-            this.recorder
-                .as_mut()
-                .expect("scroll timer")
-                .request(window)
-                .expect("request presentation timestamp");
             this.dispatched_step = Some(step);
             for _ in 0..events {
                 window.dispatch_event(
@@ -464,12 +472,18 @@ fn passive_output(cx: &App, rate_mhz: u32, options: &mut WindowOptions) -> anyho
 
 fn main() -> anyhow::Result<()> {
     let started = Instant::now();
-    let mut args = std::env::args().skip(1);
-    let large = PathBuf::from(args.next().expect("fixture")).canonicalize()?;
-    let empty = PathBuf::from(args.next().expect("empty folder")).canonicalize()?;
-    let expected: usize = args.next().expect("entry count").parse()?;
-    let runs: usize = args.next().expect("number of runs").parse()?;
-    anyhow::ensure!(expected >= 1000 && runs >= 2 && args.next().is_none());
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let [large, empty, expected, runs] = args.as_slice() else {
+        anyhow::bail!("Usage: bench_workspace FIXTURE EMPTY_DIRECTORY ENTRIES RUNS");
+    };
+    let large = PathBuf::from(large).canonicalize()?;
+    let empty = PathBuf::from(empty).canonicalize()?;
+    let expected: usize = expected.to_string_lossy().parse()?;
+    let runs: usize = runs.to_string_lossy().parse()?;
+    anyhow::ensure!(
+        expected >= 1000 && runs >= 2,
+        "need at least 1000 entries and two runs"
+    );
     let min_fps = std::env::var("EXPLORER_BENCH_MIN_FPS")
         .unwrap_or_else(|_| "0".into())
         .parse::<u16>()?;
@@ -492,6 +506,8 @@ fn main() -> anyhow::Result<()> {
     let passive = output.is_some();
     let state = tempfile::tempdir()?;
     let locations = Locations::new(state.path().join("config"), state.path().join("state"));
+    let outcome = std::rc::Rc::new(std::cell::Cell::new(false));
+    let passed = outcome.clone();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx: &mut App| {
@@ -558,6 +574,7 @@ fn main() -> anyhow::Result<()> {
                             recorder: None,
                             frame_count,
                             min_fps,
+                            passed,
                             passive,
                             frames: Vec::with_capacity(frame_count),
                             previous_offset: 0.,
@@ -573,5 +590,6 @@ fn main() -> anyhow::Result<()> {
             })
             .detach();
         });
+    anyhow::ensure!(outcome.get(), "benchmark failed or did not finish");
     Ok(())
 }

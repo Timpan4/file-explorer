@@ -1,3 +1,4 @@
+// Modified for File Explorer: report renderer submission to the benchmark. See PATCH.md.
 use std::{
     cell::{Cell, Ref, RefCell, RefMut},
     ffi::c_void,
@@ -2082,7 +2083,10 @@ impl PlatformWindow for WaylandWindow {
             let callback = state.surface.frame(&state.globals.qh, state.surface.id());
             state.pending_frame_callback = Some(callback);
         }
-        if renderer.draw(scene) {
+        let submitted = renderer.draw(scene);
+        #[cfg(target_os = "linux")]
+        file_explorer_drag_icon::report_draw(&state.surface, submitted);
+        if submitted {
             state.presentation = PresentationState::Presented;
             self.0.frame_loop.set(FrameLoop::AwaitingCallback);
         } else {

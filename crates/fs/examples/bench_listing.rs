@@ -243,12 +243,20 @@ fn benchmark(dir: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
     rows.push((format!("project: filter \"{FILTER}\""), filter_times));
 
     if options.dir.is_none() {
+        let expected = entries.iter().filter(|entry| !entry.hidden).count();
         let walk = sample(options.runs, || {
+            let mut received = 0;
             let stats = file_explorer_fs::walk_search(dir, &Default::default(), &cancel, |batch| {
-                black_box(batch);
+                received += black_box(batch).len();
             })
             .map_err(std::io::Error::other)?;
-            if stats.unreadable_dirs > 0 || stats.scanned != entries.len() || stats.emitted == 0 {
+            if stats.unreadable_dirs > 0
+                || stats.scanned != entries.len()
+                || stats.emitted != expected
+                || received != expected
+                || stats.cancelled
+                || stats.truncated
+            {
                 return Err(std::io::Error::other("incomplete search walk"));
             }
             Ok(stats)

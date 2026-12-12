@@ -3,6 +3,17 @@
 
 mod paint;
 
+#[cfg(feature = "benchmark")]
+pub mod submission;
+
+#[inline]
+pub fn report_draw(surface: &wl_surface::WlSurface, submitted: bool) {
+    #[cfg(feature = "benchmark")]
+    submission::record(wayland_client::Proxy::id(surface).protocol_id(), submitted);
+    #[cfg(not(feature = "benchmark"))]
+    let _ = (surface, submitted);
+}
+
 use rustix::fs::{MemfdFlags, memfd_create};
 use std::cell::Cell;
 use std::fs::File;

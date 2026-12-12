@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+benchmark = []
+
 [target.'cfg(target_os = "linux")'.dependencies]
 pangocairo = "0.22.9"
 rustix = { workspace = true, features = ["fs"] }
