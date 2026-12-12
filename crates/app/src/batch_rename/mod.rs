@@ -17,6 +17,8 @@ use std::sync::{Arc, atomic::Ordering::Relaxed};
 #[derive(Default)]
 pub(super) struct BatchRename {
     pending: Option<Arc<CancelFlag>>,
+    #[cfg(test)]
+    completion_gate: Option<futures::channel::oneshot::Receiver<()>>,
 }
 
 impl Drop for BatchRename {
@@ -212,12 +214,27 @@ impl Workspace {
             return;
         }
         let cancel = Arc::new(CancelFlag::default());
+        let queue = self.file_ops.clone();
+        let Some(revision) =
+            queue.update(cx, |queue, cx| queue.begin_batch(cancel.clone(), false, cx))
+        else {
+            dialog.update(cx, |dialog, cx| {
+                dialog.failed(
+                    "Wait for the current file operation to finish.".into(),
+                    true,
+                    None,
+                    cx,
+                )
+            });
+            return;
+        };
+        #[cfg(test)]
+        let gate = self.batch_rename.completion_gate.take();
         self.batch_rename.pending = Some(cancel.clone());
         dialog.update(cx, |dialog, cx| dialog.set_running(window, cx));
         let refresh = self.batch_refresh(dir, &plan, cx);
         let count = plan.changed_count();
         let dialog = dialog.downgrade();
-        let queue = self.file_ops.clone();
         cx.spawn_in(window, async move |this, cx| {
             let (result, listing) = cx
                 .background_spawn({
@@ -233,9 +250,15 @@ impl Workspace {
                     }
                 })
                 .await;
-            let result = result.map(|undo| {
-                queue.update(cx, |queue, cx| queue.record_batch(undo, cx));
-            });
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                let _ = gate.await;
+            }
+            let (result, undo) = match result {
+                Ok(undo) => (Ok(()), Some(undo)),
+                Err(error) => (Err(error), None),
+            };
+            queue.update(cx, |queue, cx| queue.finish_batch(revision, undo, cx));
             let dir = AsyncApp::update(cx, |cx| refresh.finish(result.is_ok(), cx));
             this.update_in(cx, |workspace, window, cx| {
                 if !workspace.complete_batch(&cancel) {
@@ -281,11 +304,13 @@ impl Workspace {
         if self.batch_rename.pending.is_some() || self.batch_dialog_open() {
             return;
         }
-        let Some((revision, undo)) = self.file_ops.update(cx, |queue, cx| queue.take_batch(cx))
+        let cancel = Arc::new(CancelFlag::default());
+        let Some((revision, undo)) = self
+            .file_ops
+            .update(cx, |queue, cx| queue.take_batch(cancel.clone(), cx))
         else {
             return;
         };
-        let cancel = Arc::new(CancelFlag::default());
         self.batch_rename.pending = Some(cancel.clone());
         let count = undo.plan().changed_count();
         let refresh = self.batch_refresh(undo.dir(), undo.plan(), cx);
@@ -297,9 +322,9 @@ impl Workspace {
                     async move { (undo.execute(&cancel), undo) }
                 })
                 .await;
-            if result.is_err() {
-                queue.update(cx, |queue, cx| queue.retry_batch(revision, undo, cx));
-            }
+            queue.update(cx, |queue, cx| {
+                queue.finish_batch(revision, result.is_err().then_some(undo), cx)
+            });
             let dir = AsyncApp::update(cx, |cx| refresh.finish(result.is_ok(), cx));
             this.update_in(cx, |workspace, window, cx| {
                 if !workspace.complete_batch(&cancel) {

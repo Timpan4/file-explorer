@@ -72,6 +72,7 @@ fn committed_batch_refresh_survives_the_origin_window(cx: &mut TestAppContext) {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
     fs::write(dir.join("before"), "test").unwrap();
+    fs::write(dir.join("second"), "test").unwrap();
     cx.update(|cx| {
         crate::init(cx);
         cx.set_global(LiveRefresh(false));
@@ -89,16 +90,21 @@ fn committed_batch_refresh_survives_the_origin_window(cx: &mut TestAppContext) {
         )
     };
     let (first, mut origin) = make(cx);
-    let (second, survivor) = make(cx);
+    let (second, mut survivor) = make(cx);
+    origin.update(|window, _| window.activate_window());
     origin.run_until_parked();
-    let plan = Plan::from_preview(&[Row {
-        old: "before".into(),
-        new: Some("after".into()),
-        status: Status::Renamed,
-    }])
-    .unwrap();
-    let refresh = first.update(cx, |ws, cx| ws.batch_refresh(dir, &plan, cx));
-    fs::rename(dir.join("before"), dir.join("after")).unwrap();
+    let (release, gate) = futures::channel::oneshot::channel();
+    first.update(cx, |ws, _| ws.batch_rename.completion_gate = Some(gate));
+    origin.simulate_keystrokes("ctrl-a f2");
+    origin.run_until_parked();
+    origin.simulate_input("after-{n}");
+    origin.run_until_parked();
+    origin.simulate_keystrokes("enter");
+    origin.run_until_parked();
+    assert!(dir.join("after-1").exists());
+    assert!(!dir.join("before").exists());
+    let queue = second.read_with(cx, |ws, _| ws.file_operations().clone());
+    assert!(queue.read_with(cx, |q, _| q.is_busy()));
     origin.update(|window, _| window.remove_window());
     let weak = first.downgrade();
     drop(first);
@@ -109,11 +115,20 @@ fn committed_batch_refresh_survives_the_origin_window(cx: &mut TestAppContext) {
         cx.update(|cx| pane.read(cx).entries()[0].name.clone()),
         "before"
     );
-    cx.update(|cx| refresh.finish(true, cx));
+    release.send(()).unwrap();
     survivor.run_until_parked();
+    assert!(!queue.read_with(cx, |q, _| q.is_busy()));
     assert_eq!(
         cx.update(|cx| pane.read(cx).entries()[0].name.clone()),
-        "after"
+        "after-1"
+    );
+    survivor.update(|w, _| w.activate_window());
+    survivor.simulate_keystrokes("ctrl-z");
+    survivor.run_until_parked();
+    assert!(dir.join("before").exists() && dir.join("second").exists());
+    assert_eq!(
+        cx.update(|cx| pane.read(cx).entries()[0].name.clone()),
+        "before"
     );
 }
 

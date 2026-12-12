@@ -158,26 +158,57 @@ impl FileOpsQueue {
         true
     }
 
-    pub(crate) fn record_batch(&mut self, undo: BatchUndo, cx: &mut Context<Self>) {
-        self.replace_undo(Some(UndoRecord::Batch(undo)));
-        cx.notify();
-    }
-
-    pub(crate) fn take_batch(&mut self, cx: &mut Context<Self>) -> Option<(u64, BatchUndo)> {
-        if self.is_busy() || !matches!(self.undo, Some(UndoRecord::Batch(_))) {
+    pub(crate) fn begin_batch(
+        &mut self,
+        cancel: Arc<CancelFlag>,
+        undo: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        if self.is_busy() {
             return None;
         }
+        self.auxiliary = Some(Running {
+            title: if undo {
+                "Undoing batch rename"
+            } else {
+                "Renaming entries"
+            },
+            cancellable: true,
+            cancel,
+        });
+        cx.notify();
+        Some(self.undo_revision)
+    }
+
+    pub(crate) fn take_batch(
+        &mut self,
+        cancel: Arc<CancelFlag>,
+        cx: &mut Context<Self>,
+    ) -> Option<(u64, BatchUndo)> {
+        if !matches!(self.undo, Some(UndoRecord::Batch(_))) {
+            return None;
+        }
+        let revision = self.begin_batch(cancel, true, cx)?;
         let Some(UndoRecord::Batch(undo)) = self.undo.take() else {
-            return None;
+            unreachable!("checked batch record")
         };
-        cx.notify();
-        Some((self.undo_revision, undo))
+        Some((revision, undo))
     }
 
-    pub(crate) fn retry_batch(&mut self, revision: u64, undo: BatchUndo, cx: &mut Context<Self>) {
-        if self.undo_revision == revision && self.undo.is_none() {
-            self.record_batch(undo, cx);
+    pub(crate) fn finish_batch(
+        &mut self,
+        revision: u64,
+        undo: Option<BatchUndo>,
+        cx: &mut Context<Self>,
+    ) {
+        self.auxiliary = None;
+        if self.undo_revision == revision
+            && let Some(undo) = undo
+        {
+            self.replace_undo(Some(UndoRecord::Batch(undo)));
         }
+        self.start_next(cx);
+        cx.notify();
     }
 
     pub(crate) fn work(&mut self, work: Work, cx: &mut Context<Self>) {
@@ -251,11 +282,12 @@ impl FileOpsQueue {
                             if trash_changed && queue.undo_revision == revision {
                                 queue.replace_undo(None);
                             }
-                        } else if status.is_ok()
-                            || matches!(
-                                status,
-                                Err(FsError::TrashCleanup(_) | FsError::PublishedElsewhere(_))
-                            )
+                        } else if queue.undo_revision == revision
+                            && (status.is_ok()
+                                || matches!(
+                                    status,
+                                    Err(FsError::TrashCleanup(_) | FsError::PublishedElsewhere(_))
+                                ))
                         {
                             queue.replace_undo(log.filter(Undo::available).map(UndoRecord::Files));
                         }
@@ -358,11 +390,16 @@ mod tests {
             let clipboard = cx.new(|_| FileClipboard::default());
             let queue = cx.new(|cx| FileOpsQueue::new(clipboard, cx));
             queue.update(cx, |q, cx| {
-                q.record_batch(undo, cx);
-                let (revision, batch) = q.take_batch(cx).unwrap();
+                let revision = q.begin_batch(Arc::default(), false, cx).unwrap();
+                assert!(q.is_busy());
+                assert!(q.begin_batch(Arc::default(), false, cx).is_none());
+                q.finish_batch(revision, Some(undo), cx);
+                let (revision, batch) = q.take_batch(Arc::default(), cx).unwrap();
+                assert!(q.is_busy());
                 q.record_edit(edit, cx);
                 assert!(matches!(q.undo.take(), Some(UndoRecord::Files(_))));
-                q.retry_batch(revision, batch, cx);
+                q.finish_batch(revision, Some(batch), cx);
+                assert!(!q.is_busy());
                 assert!(q.undo.is_none());
             });
         });

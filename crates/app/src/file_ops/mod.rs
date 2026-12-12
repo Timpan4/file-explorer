@@ -175,6 +175,7 @@ impl FileOpsQueue {
             return;
         };
         self.transfers_started += 1;
+        let revision = self.undo_revision;
         let request = Arc::new(request);
 
         let cancel = Arc::new(CancelFlag::default());
@@ -297,7 +298,7 @@ impl FileOpsQueue {
                 )
             });
             this.update(cx, |queue, cx| {
-                if undo.available() || undo.incomplete() {
+                if (undo.available() || undo.incomplete()) && queue.undo_revision == revision {
                     queue.replace_undo(undo.available().then_some(UndoRecord::Files(undo)));
                 }
                 queue.finish(&request, cut, reports, cx);
