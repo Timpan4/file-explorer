@@ -31,9 +31,49 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(8);
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(7);
 pub const LAUNCH_FLAG: &str = "--file-manager-request";
 
-pub fn acknowledge() -> io::Result<()> {
-    let fd = io::stdin().as_fd().try_clone_to_owned()?;
-    UnixStream::from(fd).write_all(b"1")
+fn manager_socket() -> io::Result<UnixStream> {
+    Ok(UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?))
+}
+
+pub fn acknowledge() {
+    if let Err(error) = manager_socket().and_then(|mut peer| peer.write_all(b"1")) {
+        eprintln!(
+            "file-explorer: window opened but the FileManager1 acknowledgment failed. {error}"
+        );
+    }
+}
+
+// One bounded JSON message, delimited by the launcher's write-half shutdown.
+// Even a URI that exceeds the kernel's per-argument limit never enters argv.
+const MAX_MESSAGE: usize = 2 * MAX_URI_BYTES + 4 * LIMIT + 64;
+
+fn send_request(mut peer: &UnixStream, mut message: &[u8], deadline: Instant) -> io::Result<()> {
+    while !message.is_empty() {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(io::ErrorKind::TimedOut)?;
+        peer.set_write_timeout(Some(remaining))?;
+        let sent = peer.write(message)?;
+        if sent == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        message = &message[sent..];
+    }
+    peer.shutdown(std::net::Shutdown::Write)
+}
+
+fn deliver(peer: UnixStream, message: &[u8]) -> io::Result<()> {
+    let deadline = Instant::now() + CALL_TIMEOUT;
+    send_request(&peer, message, deadline).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("Explorer did not acknowledge a window. {error}"),
+        )
+    })?;
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .ok_or(io::ErrorKind::TimedOut)?;
+    wait_for_window(peer, remaining)
 }
 
 fn wait_for_window(mut peer: UnixStream, timeout: Duration) -> io::Result<()> {
@@ -81,6 +121,41 @@ pub struct Request {
 }
 
 impl Request {
+    pub fn from_manager() -> Result<Self, String> {
+        let peer = manager_socket().map_err(|error| error.to_string())?;
+        Self::read_message(&peer)
+            .map_err(|error| format!("Cannot receive the folder request. {error}"))
+    }
+
+    fn read_message(peer: &UnixStream) -> io::Result<Self> {
+        peer.set_read_timeout(Some(CALL_TIMEOUT))?;
+        let mut bytes = Vec::new();
+        peer.take(MAX_MESSAGE as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_MESSAGE {
+            return Err(io::Error::other("folder request is too large"));
+        }
+        let (mode, uris): (String, Vec<String>) = serde_json::from_slice(&bytes)?;
+        Self::from_message(&mode, &uris).map_err(io::Error::other)
+    }
+
+    fn mode(&self) -> &'static str {
+        match self.intent {
+            Intent::Open => "open",
+            Intent::Reveal => "select",
+            Intent::Properties => "properties",
+        }
+    }
+
+    fn from_message(mode: &str, uris: &[String]) -> fdo::Result<Self> {
+        let intent = match mode {
+            "open" => Intent::Open,
+            "select" => Intent::Reveal,
+            "properties" => Intent::Properties,
+            _ => return Err(fdo::Error::InvalidArgs("Unknown file action".into())),
+        };
+        Self::from_uris(intent, uris)
+    }
+
     pub fn parse(args: Vec<OsString>) -> Result<Self, String> {
         let mut args = args.into_iter().peekable();
         let intent = match args.peek().and_then(|s| s.to_str()) {
@@ -148,7 +223,15 @@ impl Request {
             })
             .map_err(|error| error.to_string())?;
         match select(receive, executor.timer(Duration::from_secs(5))).await {
-            Either::Left((result, _)) => result.map_err(|_| "Folder reader stopped".into()),
+            Either::Left((result, _)) => {
+                let targets = result.map_err(|_| "Folder reader stopped".to_owned())?;
+                if targets.folders.is_empty()
+                    && let Some(message) = targets.errors.first()
+                {
+                    return Err(message.clone());
+                }
+                Ok(targets)
+            }
             Either::Right(_) => Err("Timed out opening the requested location".into()),
         }
     }
@@ -160,11 +243,7 @@ impl Request {
             .map(|path| file_uri(path))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| zbus::Error::Failure(error.into()))?;
-        let mode = match self.intent {
-            Intent::Open => "open",
-            Intent::Reveal => "select",
-            Intent::Properties => "properties",
-        };
+        let mode = self.mode();
         connection
             .call_method(Some(APP), PATH, Some(APP), "Open", &(mode, uris))
             .await?;
@@ -196,13 +275,7 @@ struct Application(async_channel::Sender<Delivery>);
 #[zbus::interface(name = "dev.file_explorer.Application")]
 impl Application {
     async fn open(&self, mode: &str, uris: Vec<String>) -> fdo::Result<()> {
-        let intent = match mode {
-            "open" => Intent::Open,
-            "select" => Intent::Reveal,
-            "properties" => Intent::Properties,
-            _ => return Err(fdo::Error::InvalidArgs("Unknown file action".into())),
-        };
-        let request = Request::from_uris(intent, &uris)?;
+        let request = Request::from_message(mode, &uris)?;
         static PENDING: AtomicUsize = AtomicUsize::new(0);
         let _slot = Slot::reserve(&PENDING, 32)
             .ok_or_else(|| fdo::Error::LimitsExceeded("Too many pending folder requests".into()))?;
@@ -309,6 +382,21 @@ impl Instance {
     }
 }
 
+// A slow child may own a working application before the delivery deadline.
+// Never terminate an adopted GUI. A failed bus lookup also leaves it alone.
+fn unregistered_child(connection: &Connection, pid: u32) -> bool {
+    zbus::block_on(async {
+        let (Ok(bus), Ok(name)) = (fdo::DBusProxy::new(connection).await, APP.try_into()) else {
+            return false;
+        };
+        match bus.get_connection_unix_process_id(name).await {
+            Ok(owner) => owner != pid,
+            Err(fdo::Error::NameHasNoOwner(_)) => true,
+            Err(_) => false,
+        }
+    })
+}
+
 struct FileManager {
     executable: PathBuf,
 }
@@ -341,28 +429,30 @@ impl FileManager {
         command
             .stdin(Stdio::from(OwnedFd::from(child)))
             .arg(LAUNCH_FLAG);
-        match intent {
-            Intent::Open => {}
-            Intent::Reveal => {
-                command.arg("--select");
-            }
-            Intent::Properties => {
-                command.arg("--properties");
-            }
-        }
-        command.arg("--").args(uris);
+        let message = serde_json::to_vec(&(request.mode(), uris))
+            .map_err(|error| fdo::Error::Failed(error.to_string()))?;
         let (send, receive) = oneshot::channel();
+        let connection = connection.clone();
         // Start the waiter first, so even a failed thread launch cannot orphan a child.
         std::thread::Builder::new()
             .name("desktop-launch".into())
             .spawn(move || {
-                let _slot = slot;
                 let spawned = command.spawn();
                 // Do not retain a second copy of the child's socket on exit.
                 drop(command);
                 match spawned {
                     Ok(mut child) => {
-                        let _ = send.send(wait_for_window(peer, CALL_TIMEOUT));
+                        let result = deliver(peer, &message);
+                        drop(slot);
+                        let failed = result.is_err();
+                        let _ = send.send(result);
+                        if failed
+                            && matches!(child.try_wait(), Ok(None))
+                            && unregistered_child(&connection, child.id())
+                        {
+                            let _ = child.kill();
+                        }
+                        drop(connection);
                         let _ = child.wait();
                     }
                     Err(error) => {
@@ -456,6 +546,21 @@ mod tests {
         let (peer, mut child) = UnixStream::pair().unwrap();
         child.write_all(b"1").unwrap();
         wait_for_window(peer, CALL_TIMEOUT).unwrap();
+    }
+
+    #[test]
+    fn cold_launch_carries_large_requests_without_command_line_arguments() {
+        let uri = format!("file:///{}", "a".repeat(220_000));
+        let uris = vec![uri; 4];
+        let message = serde_json::to_vec(&("select", &uris)).unwrap();
+        let (peer, mut child) = UnixStream::pair().unwrap();
+        let reply = std::thread::spawn(move || deliver(peer, &message));
+        let received = Request::read_message(&child).unwrap();
+        assert_eq!(received.intent, Intent::Reveal);
+        assert_eq!(received.paths.len(), 4);
+        assert_eq!(file_uri(&received.paths[3]).unwrap(), uris[3]);
+        child.write_all(b"1").unwrap();
+        reply.join().unwrap().unwrap();
     }
 
     #[test]

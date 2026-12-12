@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static WINDOW_FAILED: AtomicBool = AtomicBool::new(false);
 
 fn main() -> ExitCode {
-    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.first().is_some_and(|s| s == "--portal") {
         return file_explorer::portal::serve();
     }
@@ -23,10 +23,12 @@ fn main() -> ExitCode {
         return desktop_bus::serve();
     }
     let from_manager = args.first().is_some_and(|s| s == desktop_bus::LAUNCH_FLAG);
-    if from_manager {
-        args.remove(0);
-    }
-    let request = match Request::parse(args) {
+    let request = if from_manager {
+        Request::from_manager()
+    } else {
+        Request::parse(args)
+    };
+    let request = match request {
         Ok(request) => request,
         Err(error) => {
             eprintln!("file-explorer: {error}");
@@ -37,7 +39,7 @@ fn main() -> ExitCode {
         Ok(Some(instance)) => instance,
         Ok(None) => {
             if from_manager {
-                let _ = desktop_bus::acknowledge();
+                desktop_bus::acknowledge();
             }
             return ExitCode::SUCCESS;
         }
@@ -75,13 +77,15 @@ fn main() -> ExitCode {
             let initial = cx.spawn(async move |_| request.resolve(&executor).await);
             cx.spawn(async move |cx| {
                 let mut startup = startup.await;
-                let initial =
-                    initial
-                        .await
-                        .unwrap_or_else(|error| file_explorer_fs::launch::Targets {
-                            errors: vec![error],
-                            ..Default::default()
-                        });
+                let initial = match initial.await {
+                    Ok(targets) => targets,
+                    Err(error) => {
+                        eprintln!("file-explorer: {error}");
+                        WINDOW_FAILED.store(true, Ordering::Relaxed);
+                        cx.update(|cx| cx.quit());
+                        return;
+                    }
+                };
                 startup.start_in(initial.folders.first().map(|(dir, _)| dir.clone()));
                 let opened = cx.update(|cx| Workspace::open_main(startup, initial, cx));
                 if let Err(error) = opened.await {
@@ -92,7 +96,7 @@ fn main() -> ExitCode {
                 }
                 let _ = opened_window.send(());
                 if from_manager {
-                    let _ = desktop_bus::acknowledge();
+                    desktop_bus::acknowledge();
                 }
             })
             .detach();

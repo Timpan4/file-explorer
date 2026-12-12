@@ -114,6 +114,9 @@ if [[ $EXPLORER_TEST_BIN == "$HOME/stage/.cargo/bin/file-explorer" ]]; then
     grep -Fq 'did not acknowledge a window' "$HOME/no-window"
     mv -T "$EXPLORER_TEST_BIN.real" "$EXPLORER_TEST_BIN"
 fi
+# Both resolution paths must reject a request with no usable targets.
+if fm ShowFolders "file://$HOME/not-found" 2>"$HOME/no-target"; then exit 1; fi
+grep -Fq 'did not acknowledge a window' "$HOME/no-target"
 # Exercise the cold launch after replacing the executable, then the live route.
 fm ShowFolders "file://$HOME/one"
 gdbus wait --session -t 10 dev.file_explorer.Application
@@ -122,6 +125,9 @@ pid=$(gdbus call --session --dest org.freedesktop.DBus --object-path /org/freede
     sed -n 's/^(uint32 \([0-9]*\),)$/\1/p')
 [[ $pid =~ ^[0-9]+$ && /proc/$pid/exe -ef $EXPLORER_TEST_BIN ]]
 window=$pid
+await_tab one 1
+if fm ShowItems "file://$HOME/absent" 2>"$HOME/no-target-warm"; then exit 1; fi
+grep -Fq 'absent' "$HOME/no-target-warm"
 await_tab one 1
 timeout 15 "$EXPLORER_TEST_BIN" "$HOME/two"
 await_tab two 2
