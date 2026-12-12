@@ -91,15 +91,29 @@ impl ThumbnailStore {
             (!ok).then(|| std::time::Instant::now() + std::time::Duration::from_secs(5));
     }
 
-    pub fn reset(&mut self) {
-        self.permit.revoke();
-        *self = Self::new(self.directory.clone());
+    /// Stop new writes immediately. Drain the last admitted rename off the UI thread.
+    #[must_use]
+    pub fn reset(&mut self) -> crate::WritePermit {
+        self.permit.stop();
+        let fresh = Self::new(self.directory.clone());
+        std::mem::replace(self, fresh).permit
     }
 
     #[cfg(target_os = "linux")]
     pub fn probe(&self) {
         if self.permit.active() {
-            let result = crate::cache::private_directory(&self.directory.join("thumbnails"));
+            let result = crate::cache::private_directory(&self.directory.join("thumbnails"))
+                .and_then(|dir| {
+                    use std::io::Write;
+                    use std::os::fd::AsRawFd;
+                    match dir.try_lock() {
+                        Ok(()) => {}
+                        Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
+                        Err(std::fs::TryLockError::Error(error)) => return Err(error),
+                    }
+                    let path = format!("/proc/self/fd/{}", dir.as_raw_fd());
+                    tempfile::tempfile_in(path)?.write_all(b"probe")
+                });
             self.directory_status(result.is_ok());
         }
     }

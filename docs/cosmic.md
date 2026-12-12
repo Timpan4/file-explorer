@@ -14,6 +14,8 @@ The normal application uses the session bus to forward subsequent launches to on
 
 Only the opt-in desktop service requests replacement of a replaceable FileManager1 owner. An owner that refuses replacement keeps the name. Desktop icons remain with the COSMIC applet. Keep COSMIC Files installed. Apps that launch a specific binary or use their own dialogs can bypass these integrations.
 
+Media previews need an FFmpeg build with the `fd:` input protocol, Bubblewrap with permission to create user namespaces, and `prlimit`. PDF previews also need the Poppler tools. If a valid file cannot be previewed, check `ffmpeg -protocols` for `fd` under Input. The packaged decoder tests exercise these capabilities. A disk thumbnail cache marked unavailable indicates that the directory probe or a previous tile write failed. Cached reads can still work. A successful tile write clears a previous write failure.
+
 ## Installation
 
 Run the desktop switch in a COSMIC session. If `XDG_CURRENT_DESKTOP` names several desktops, COSMIC must come first so its portal preference takes precedence. Use absolute home and XDG paths without `..` components. Migration refuses user paths that alias the package's own files. Staging and restoring backups do not require a COSMIC session.

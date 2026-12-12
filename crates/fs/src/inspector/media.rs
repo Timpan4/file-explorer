@@ -203,7 +203,11 @@ pub(super) fn render(
                     }
                     break;
                 }
-                poll(&mut [], Some(&pause)).map_err(io::Error::from)?;
+                if let Err(error) = poll(&mut [], Some(&pause))
+                    && error != rustix::io::Errno::INTR
+                {
+                    return Err(io::Error::from(error).into());
+                }
             }
             Ok(n) => {
                 if (png.len() + n) as u64 > limits.max_image_bytes.min(6 * 1024 * 1024) {

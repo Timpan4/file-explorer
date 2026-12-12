@@ -50,8 +50,10 @@ impl DiskCache {
         }
         let cache = cx.global_mut::<Self>();
         if !enabled {
-            cache.store.reset();
+            let retiring = cache.store.reset();
             cache.available = true;
+            cx.background_spawn(async move { retiring.revoke() })
+                .detach();
             return;
         }
         #[cfg(target_os = "linux")]

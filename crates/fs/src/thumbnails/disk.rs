@@ -268,6 +268,54 @@ mod tests {
     }
 
     #[test]
+    fn disable_does_not_wait_for_an_admitted_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = ThumbnailStore::new(temp.path().to_owned());
+        let old = store.clone();
+        let (entered, wait) = std::sync::mpsc::channel();
+        let (resume, gate) = std::sync::mpsc::channel();
+        let active = old.clone();
+        let thread = std::thread::spawn(move || {
+            active
+                .permit
+                .publish(|| {
+                    entered.send(()).unwrap();
+                    gate.recv_timeout(std::time::Duration::from_secs(3))
+                        .unwrap();
+                    Ok(())
+                })
+                .unwrap()
+        });
+        wait.recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+        let retiring = store.reset();
+        assert!(!old.permit.active() && store.permit.active());
+        resume.send(()).unwrap();
+        retiring.revoke();
+        assert!(thread.join().unwrap());
+        assert!(!old.permit.publish(|| panic!("revoked")).unwrap());
+    }
+
+    #[test]
+    fn probe_detects_a_read_only_directory_before_the_first_tile() {
+        use std::os::unix::fs::PermissionsExt;
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("thumbnails");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let store = ThumbnailStore::new(temp.path().into());
+        store.probe();
+        assert!(!store.available());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        store.probe();
+        assert!(store.available());
+        assert!(fs::read_dir(dir).unwrap().next().is_none());
+    }
+
+    #[test]
     fn unavailable_cache_keeps_memory_thumbnails_and_recovers() {
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join("sample.png");
