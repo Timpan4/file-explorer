@@ -8,9 +8,9 @@ GPUI hands the gesture to Wayland when the pointer leaves a window. The Linux ba
 
 ## Decision
 
-Keep GPUI Kit as the app's sole GPUI dependency. Carry a pinned crates.io patch of the Linux backend with the original license. The patch passes an optional icon surface to the existing drag request and retains it through finish or cancellation. It leaves URI negotiation and file operations alone.
+Keep GPUI Kit as the app's sole GPUI dependency. Carry a pinned crates.io patch of the Linux backend with the original license. The patch passes an optional icon surface to the existing drag request and retains it through finish or cancellation. File payloads remain URI lists. A tab adds a fresh per-gesture MIME marker. The receiver checks the marker against the active source before moving the live pane.
 
-A small Linux-only library supplies the label shared by the app and that backend. The app supplies theme colors and text for a file, selection or tab. The pending label is a weak reference scoped to the current UI thread and the GPUI drag view. The backend consumes it once. It paints one bounded, scale-aware, premultiplied image into anonymous memory. The compositor moves the surface. Failure to create an icon leaves file transfer available. No extra seat, pointer grab, wire format, helper process or persisted state is needed.
+A small Linux-only library supplies the label shared by the app and that backend. The app supplies theme colors and text for a file, selection or tab. The pending label is a weak reference scoped to the current UI thread and the GPUI drag view. The backend consumes it once. It paints one bounded, scale-aware, premultiplied image into anonymous memory. The compositor moves the surface. Failure to create an icon leaves file transfer available. No extra seat, pointer grab, helper process or persisted state is needed.
 
 The FileManager1 helper keeps the executable location it resolved on startup. It launches that same path after atomic upgrades so a running service can open the updated application.
 

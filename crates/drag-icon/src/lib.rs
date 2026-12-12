@@ -28,6 +28,43 @@ thread_local! {
     // GPUI has one active drag per UI thread. A drag completed locally
     // drops its view before the next gesture, so it leaves no live payload.
     static PENDING: Cell<Weak<Label>> = const { Cell::new(Weak::new()) };
+    static TAB: Cell<Weak<TabSession>> = const { Cell::new(Weak::new()) };
+}
+
+/// Binds the tab preview to one native Wayland offer. The session is only
+/// actionable while a destination is handling that exact offer.
+pub struct TabSession {
+    mime: String,
+    entered: Cell<bool>,
+}
+
+impl TabSession {
+    pub fn prepare() -> Rc<Self> {
+        use std::hash::{BuildHasher as _, RandomState};
+        let nonce = RandomState::new().hash_one(());
+        let session = Rc::new(Self {
+            mime: format!("application/x-file-explorer-tab-{nonce:016x}"),
+            entered: Cell::new(false),
+        });
+        TAB.set(Rc::downgrade(&session));
+        session
+    }
+
+    pub fn take() -> Option<Rc<Self>> {
+        TAB.take().upgrade()
+    }
+
+    pub fn mime(&self) -> &str {
+        &self.mime
+    }
+
+    pub fn set_entered(&self, entered: bool) {
+        self.entered.set(entered);
+    }
+
+    pub fn entered(&self) -> bool {
+        self.entered.get()
+    }
 }
 
 /// Held by the ordinary GPUI drag view. No native resources until handoff.
@@ -126,6 +163,20 @@ impl Drop for DragIcon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_matching_native_offer_can_move_the_tab() {
+        let session = TabSession::prepare();
+        assert!(!session.entered());
+        let native = TabSession::take().unwrap();
+        assert!(TabSession::take().is_none());
+        let other = TabSession::prepare();
+        native.set_entered(native.mime() == other.mime());
+        assert!(!session.entered());
+        native.set_entered(native.mime() == session.mime());
+        assert!(session.entered());
+        assert!(!other.entered());
+    }
 
     #[test]
     fn cancelled_local_drag_does_not_leak_its_label() {

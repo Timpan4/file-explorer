@@ -40,6 +40,8 @@ impl Global for PlatformTab {}
 struct Transfer {
     drag: TabDrag,
     path: PathBuf,
+    #[cfg(target_os = "linux")]
+    session: Rc<file_explorer_drag_icon::TabSession>,
 }
 struct Badge {
     _transfer: Rc<Transfer>,
@@ -51,8 +53,17 @@ impl Render for Badge {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+pub(super) fn external(_: &ExternalPaths, _: &App) -> Option<TabDrag> {
+    None
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn external(paths: &ExternalPaths, cx: &App) -> Option<TabDrag> {
     let transfer = cx.try_global::<PlatformTab>()?.0.upgrade()?;
+    if !transfer.session.entered() {
+        return None;
+    }
     if paths.paths().len() != 1 || paths.paths().first()? != &transfer.path {
         return None;
     }
@@ -79,6 +90,8 @@ pub(super) fn bind(
             let transfer = Rc::new(Transfer {
                 drag: drag.clone(),
                 path,
+                #[cfg(target_os = "linux")]
+                session: file_explorer_drag_icon::TabSession::prepare(),
             });
             cx.set_global(PlatformTab(Rc::downgrade(&transfer)));
             let name = transfer

@@ -520,6 +520,8 @@ pub(crate) enum DataSourceKind {
 
 pub(crate) struct ExternalDrag {
     #[cfg(target_os = "linux")]
+    tab: Option<Rc<file_explorer_drag_icon::TabSession>>,
+    #[cfg(target_os = "linux")]
     _icon: Option<file_explorer_drag_icon::DragIcon>,
     source: wl_data_source::WlDataSource,
     bytes: Vec<u8>,
@@ -701,6 +703,12 @@ impl WaylandClientStatePtr {
         let source =
             data_device_manager.create_data_source(&state.globals.qh, DataSourceKind::Drag);
         source.offer(FILE_LIST_MIME_TYPE.to_string());
+        #[cfg(target_os = "linux")]
+        let tab = file_explorer_drag_icon::TabSession::take();
+        #[cfg(target_os = "linux")]
+        if let Some(session) = &tab {
+            source.offer(session.mime().to_owned());
+        }
         source.set_actions(DndAction::Copy | DndAction::Move);
         #[cfg(target_os = "linux")]
         let icon = {
@@ -722,6 +730,8 @@ impl WaylandClientStatePtr {
         data_device.start_drag(Some(&source), surface, None, serial.as_raw());
 
         state.external_drag = Some(ExternalDrag {
+            #[cfg(target_os = "linux")]
+            tab,
             #[cfg(target_os = "linux")]
             _icon: icon,
             source,
@@ -2922,6 +2932,14 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 id: data_offer,
             } => {
                 state.serial_tracker.update(SerialKind::DataDevice, serial);
+                #[cfg(target_os = "linux")]
+                if let Some(tab) = state.external_drag.as_ref().and_then(|drag| drag.tab.as_ref()) {
+                    tab.set_entered(data_offer.as_ref().is_some_and(|offer| {
+                        state.data_offers.iter().any(|entry| {
+                            entry.inner.id() == offer.id() && entry.has_mime_type(tab.mime())
+                        })
+                    }));
+                }
                 if let Some(data_offer) = data_offer {
                     let Some(drag_window) = get_window(&mut state, &surface.id()) else {
                         return;
@@ -3010,6 +3028,10 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 drag_window.handle_input(input);
             }
             wl_data_device::Event::Leave => {
+                #[cfg(target_os = "linux")]
+                if let Some(tab) = state.external_drag.as_ref().and_then(|drag| drag.tab.as_ref()) {
+                    tab.set_entered(false);
+                }
                 let input = state.drag.handle_leave();
                 drop(state);
                 if let Some((drag_window, input)) = input {
@@ -3017,10 +3039,16 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 }
             }
             wl_data_device::Event::Drop => {
+                #[cfg(target_os = "linux")]
+                let tab = state.external_drag.as_ref().and_then(|drag| drag.tab.clone());
                 let input = state.drag.handle_drop();
                 drop(state);
                 if let Some((drag_window, input)) = input {
                     drag_window.handle_input(input);
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(tab) = tab {
+                    tab.set_entered(false);
                 }
             }
             _ => {}
@@ -3083,8 +3111,10 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
             (DataSourceKind::Clipboard, wl_data_source::Event::Cancelled) => {
                 data_source.destroy();
             }
-            (DataSourceKind::Drag, wl_data_source::Event::Send { fd, .. }) => {
-                let Some(external_drag) = state.external_drag.as_ref() else {
+            (DataSourceKind::Drag, wl_data_source::Event::Send { fd, mime_type }) => {
+                let Some(external_drag) = state.external_drag.as_ref().filter(|drag| {
+                    drag.source.id() == data_source.id() && mime_type == FILE_LIST_MIME_TYPE
+                }) else {
                     return;
                 };
                 let bytes = external_drag.bytes.clone();
@@ -3094,6 +3124,10 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
                 DataSourceKind::Drag,
                 wl_data_source::Event::DndFinished | wl_data_source::Event::Cancelled,
             ) => {
+                if state.external_drag.as_ref().is_none_or(|drag| drag.source.id() != data_source.id()) {
+                    data_source.destroy();
+                    return;
+                }
                 let Some(external_drag) = state.external_drag.take() else {
                     return;
                 };
