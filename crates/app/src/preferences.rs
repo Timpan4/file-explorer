@@ -14,6 +14,7 @@ pub fn install(value: Preferences, writer: Option<Entity<Persistence>>, cx: &mut
         return;
     }
     let rebind = !value.shortcuts.is_empty();
+    crate::thumbnails::DiskCache::configure(value.disk_thumbnails, cx);
     cx.set_global(Settings { value, writer });
     if rebind {
         crate::actions::rebind(cx);
@@ -42,6 +43,7 @@ pub fn change(cx: &mut App, edit: impl FnOnce(&mut Preferences)) {
     }
     let global = cx.global_mut::<Settings>();
     let shortcuts = global.value.shortcuts.clone();
+    let was_caching = global.value.disk_thumbnails;
     edit(&mut global.value);
     let rebind = global.value.shortcuts != shortcuts;
     let caching = global.value.disk_thumbnails;
@@ -49,8 +51,8 @@ pub fn change(cx: &mut App, edit: impl FnOnce(&mut Preferences)) {
         let value = global.value.clone();
         writer.update(cx, |p, cx| p.write_preferences(value, cx));
     }
-    if !caching {
-        crate::thumbnails::DiskCache::revoke(cx);
+    if caching != was_caching {
+        crate::thumbnails::DiskCache::configure(caching, cx);
     }
     if rebind {
         crate::actions::rebind(cx);

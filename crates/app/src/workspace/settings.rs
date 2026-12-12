@@ -16,7 +16,14 @@ impl Workspace {
             format!("Remember folder views    {}", on(prefs.remember_views)),
             format!("Git status    {}", on(prefs.git)),
             format!("PDF and media previews    {}", on(prefs.media)),
-            format!("Disk thumbnail cache    {}", on(prefs.disk_thumbnails)),
+            format!(
+                "Disk thumbnail cache    {}",
+                if prefs.disk_thumbnails && !crate::thumbnails::DiskCache::available(cx) {
+                    "Unavailable"
+                } else {
+                    on(prefs.disk_thumbnails)
+                }
+            ),
             "Search indexes".into(),
             "Manage drives".into(),
             "Connect to server".into(),

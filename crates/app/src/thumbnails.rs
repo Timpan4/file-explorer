@@ -7,7 +7,9 @@
 //! image must be released from the atlas, which needs to know what was evicted.
 
 use crate::inspector;
-use file_explorer_fs::thumbnails::{ThumbnailKey, ThumbnailLimits, generate_cached_thumbnail};
+use file_explorer_fs::thumbnails::{
+    ThumbnailKey, ThumbnailLimits, ThumbnailStore, generate_cached_thumbnail,
+};
 use file_explorer_fs::{CancelFlag, FsError};
 use gpui_kit::{App, AppContext as _, Context, RenderImage, Subscription, Task};
 use std::collections::{HashMap, VecDeque};
@@ -16,20 +18,28 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 #[derive(Clone)]
-pub struct DiskCache {
-    directory: PathBuf,
-    permit: file_explorer_fs::WritePermit,
-}
+pub struct DiskCache(ThumbnailStore);
 impl DiskCache {
     pub fn new(directory: PathBuf) -> Self {
-        Self {
-            directory,
-            permit: Default::default(),
-        }
+        Self(ThumbnailStore::new(directory))
     }
-    pub(crate) fn revoke(cx: &mut App) {
-        if cx.has_global::<Self>() {
-            std::mem::take(&mut cx.global_mut::<Self>().permit).revoke();
+    pub(crate) fn available(cx: &App) -> bool {
+        cx.try_global::<Self>()
+            .is_some_and(|cache| cache.0.available())
+    }
+    pub(crate) fn configure(enabled: bool, cx: &mut App) {
+        if !cx.has_global::<Self>() {
+            return;
+        }
+        let cache = &mut cx.global_mut::<Self>().0;
+        if !enabled {
+            cache.reset();
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let store = cache.clone();
+            cx.background_spawn(async move { store.probe() }).detach();
         }
     }
 }
@@ -154,7 +164,7 @@ impl Thumbnails {
             .cloned();
         let work = cx.background_spawn(async move {
             let thumbnail = generate_cached_thumbnail(
-                cache.as_ref().map(|d| (d.directory.as_path(), &d.permit)),
+                cache.as_ref().map(|d| &d.0),
                 &path,
                 max_edge,
                 &LIMITS,

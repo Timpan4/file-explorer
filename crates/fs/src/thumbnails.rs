@@ -56,8 +56,43 @@ pub fn generate_thumbnail(
     generate_cached_thumbnail(None, path, max_edge, limits, cancel)
 }
 
+/// Shared across background decoders for one enabled cache generation.
+#[derive(Clone)]
+pub struct ThumbnailStore {
+    directory: PathBuf,
+    permit: crate::WritePermit,
+    unavailable: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ThumbnailStore {
+    pub fn new(directory: PathBuf) -> Self {
+        Self {
+            directory,
+            permit: Default::default(),
+            unavailable: Default::default(),
+        }
+    }
+
+    pub fn available(&self) -> bool {
+        !self.unavailable.load(Ordering::Relaxed)
+    }
+
+    pub fn reset(&mut self) {
+        self.permit.revoke();
+        *self = Self::new(self.directory.clone());
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn probe(&self) {
+        if self.permit.active() {
+            let result = crate::cache::private_directory(&self.directory.join("thumbnails"));
+            self.unavailable.store(result.is_err(), Ordering::Relaxed);
+        }
+    }
+}
+
 pub fn generate_cached_thumbnail(
-    cache: Option<(&Path, &crate::WritePermit)>,
+    cache: Option<&ThumbnailStore>,
     path: &Path,
     max_edge: u32,
     limits: &ThumbnailLimits,
@@ -86,19 +121,24 @@ pub fn generate_cached_thumbnail(
     let _ = cache;
     #[cfg(target_os = "linux")]
     let slot = cache
-        .filter(|(_, permit)| permit.active())
-        .and_then(|(cache, permit)| {
-            disk::Slot::new(cache, &opened, max_edge, limits)
-                .ok()
-                .map(|slot| (slot, permit))
-        });
+        .filter(|store| store.permit.active())
+        .and_then(
+            |store| match disk::Slot::new(&store.directory, &opened, max_edge, limits) {
+                Ok(slot) => Some((slot, store)),
+                Err(_) => {
+                    store.unavailable.store(true, Ordering::Relaxed);
+                    None
+                }
+            },
+        );
     #[cfg(target_os = "linux")]
-    if let Some((slot, permit)) = &slot
-        && permit.active()
+    if let Some((slot, store)) = &slot
+        && store.permit.active()
         && let Ok(image) = slot.load()
         && slot.current(&file)
     {
         check(cancel)?;
+        store.unavailable.store(false, Ordering::Relaxed);
         return Ok(Some(image));
     }
     let Some(bytes) = read_bounded(&file, limits.max_file_bytes, cancel)? else {
@@ -109,13 +149,14 @@ pub fn generate_cached_thumbnail(
     };
     let image = decode(bytes, format, max_edge, limits.max_source_pixels, cancel)?;
     #[cfg(target_os = "linux")]
-    if let (Some((slot, permit)), Some(image)) = (slot, &image)
-        && permit.active()
+    if let (Some((slot, store)), Some(image)) = (slot, &image)
+        && store.permit.active()
         && slot.current(&file)
     {
         check(cancel)?;
         // Cache failures must never hide a successfully decoded thumbnail.
-        let _ = slot.store(image, &file, permit);
+        let result = slot.store(image, &file, &store.permit);
+        store.unavailable.store(result.is_err(), Ordering::Relaxed);
     }
     Ok(image)
 }

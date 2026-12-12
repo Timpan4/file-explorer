@@ -97,7 +97,7 @@ Ctrl+Alt+F searches completed indexes across roots. Switching between live and i
 | `$XDG_CONFIG_HOME/file-explorer/settings.json` | Shortcuts, named layouts, feature switches and up to 256 folder views |
 | `$XDG_STATE_HOME/file-explorer/session.json` | All windows, split layouts, tabs, locks, active panels and tabs, scroll positions, mount hints, views and inspector |
 | `$XDG_CACHE_HOME/file-explorer/indexes` | Rebuildable SQLite snapshots |
-| `$XDG_CACHE_HOME/file-explorer/thumbnails` | Disposable thumbnail slots, limited to 128 MiB |
+| `$XDG_CACHE_HOME/file-explorer/thumbnails` | Disposable thumbnail slots, limited to 128 MiB including the staging slot. A symlinked or untrusted cache directory shows as unavailable in Settings. In-memory thumbnails still work. |
 
 ## File chooser
 

@@ -3,14 +3,17 @@
 use super::*;
 use crate::WritePermit;
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
-use rustix::fs::{AtFlags, Mode, OFlags, linkat, openat, unlinkat};
+use rustix::fs::{AtFlags, Mode, OFlags, openat, renameat, unlinkat};
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 
 const SLOT_CAP: u64 = 256 * 1024;
-const SLOTS: u16 = 512;
+// Reserve the last 256 KiB slot for staging. The directory lock lets
+// the next writer reclaim this one name even after an abrupt exit.
+const SLOTS: u16 = 511;
+const STAGING: &str = "1ff.tile";
 const HEADER: usize = 32 + 32 + 8;
 
 pub(super) struct Slot {
@@ -127,32 +130,52 @@ impl Slot {
         if !permit.active() {
             return Ok(());
         }
-        // Unnamed staging cannot leave debris after a crash. If the filesystem
-        // lacks O_TMPFILE the caller still gets the in-memory thumbnail.
+        match self.directory.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+        let result = self.publish(image, &bytes, source, permit);
+        let _ = self.directory.unlock();
+        result
+    }
+
+    fn publish(
+        &self,
+        image: &ThumbnailImage,
+        bytes: &[u8],
+        source: &File,
+        permit: &WritePermit,
+    ) -> io::Result<()> {
+        let dir = &self.directory;
+        match unlinkat(dir, STAGING, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
+        }
         let mut staged = File::from(openat(
-            &self.directory,
-            ".",
-            OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC,
+            dir,
+            STAGING,
+            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
             Mode::RUSR | Mode::WUSR,
         )?);
-        staged.write_all(&self.key)?;
-        staged.write_all(&Sha256::digest(&image.bgra_pixels))?;
-        staged.write_all(&image.width.to_le_bytes())?;
-        staged.write_all(&image.height.to_le_bytes())?;
-        staged.write_all(&bytes)?;
-        if !self.current(source) {
-            return Ok(());
-        }
-        permit.publish(|| {
-            let name = self.name.as_str();
-            match unlinkat(&self.directory, name, AtFlags::empty()) {
-                Ok(()) | Err(Errno::NOENT) => {}
-                Err(error) => return Err(error.into()),
+        let result = (|| {
+            staged.write_all(&self.key)?;
+            staged.write_all(&Sha256::digest(&image.bgra_pixels))?;
+            staged.write_all(&image.width.to_le_bytes())?;
+            staged.write_all(&image.height.to_le_bytes())?;
+            staged.write_all(bytes)?;
+            if !self.current(source) {
+                return Ok(false);
             }
-            linkat(&staged, "", &self.directory, name, AtFlags::EMPTY_PATH)?;
-            Ok(())
-        })?;
-        Ok(())
+            permit.publish(|| {
+                renameat(dir, STAGING, dir, self.name.as_str())?;
+                Ok(())
+            })
+        })();
+        if !matches!(result, Ok(true)) {
+            let _ = unlinkat(dir, STAGING, AtFlags::empty());
+        }
+        result.map(|_| ())
     }
 }
 
@@ -206,28 +229,88 @@ mod tests {
     }
 
     #[test]
+    fn publication_preserves_old_slot_on_failure_and_reclaims_the_staging_slot() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("source");
+        fs::write(&file, "data").unwrap();
+        let source = File::open(file).unwrap();
+        let limits = ThumbnailLimits::new(1_000_000, 256 * 256);
+        let slot = Slot::new(temp.path(), &source.metadata().unwrap(), 200, &limits).unwrap();
+        let first = ThumbnailImage {
+            width: 1,
+            height: 1,
+            bgra_pixels: vec![0; 4],
+        };
+        let second = ThumbnailImage {
+            width: 1,
+            height: 1,
+            bgra_pixels: vec![1; 4],
+        };
+        let permit = WritePermit::default();
+        slot.store(&first, &source, &permit).unwrap();
+        let stage = temp.path().join("thumbnails").join(STAGING);
+        fs::create_dir(&stage).unwrap();
+        assert!(slot.store(&second, &source, &permit).is_err());
+        assert_eq!(slot.load().unwrap(), first);
+        fs::remove_dir(&stage).unwrap();
+        fs::write(&stage, "stale").unwrap();
+        let lock = File::open(stage.parent().unwrap()).unwrap();
+        lock.try_lock().unwrap();
+        slot.store(&second, &source, &permit).unwrap();
+        assert_eq!(fs::read(&stage).unwrap(), b"stale");
+        assert_eq!(slot.load().unwrap(), first);
+        drop(lock);
+        slot.store(&second, &source, &permit).unwrap();
+        assert_eq!(slot.load().unwrap(), second);
+        assert!(!stage.exists());
+    }
+
+    #[test]
+    fn unavailable_cache_keeps_memory_thumbnails_and_recovers() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("sample.png");
+        image::RgbaImage::new(20, 20).save(&file).unwrap();
+        let cache = temp.path().join("cache");
+        std::os::unix::fs::symlink(temp.path(), &cache).unwrap();
+        let store = ThumbnailStore::new(cache.clone());
+        let worker = store.clone();
+        let load = || {
+            generate_cached_thumbnail(
+                Some(&worker),
+                &file,
+                200,
+                &ThumbnailLimits::new(1_000_000, 256 * 256),
+                &CancelFlag::default(),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        assert_eq!(load().width, 20);
+        assert!(!store.available());
+        assert!(!temp.path().join("thumbnails").exists());
+        fs::remove_file(cache).unwrap();
+        assert_eq!(load().width, 20);
+        assert!(store.available());
+    }
+
+    #[test]
     fn validates_pixels_and_source_before_reusing_a_slot() {
         let temp = tempfile::tempdir().unwrap();
         let cache = temp.path();
         let file = cache.join("source.png");
         let write = |edge| image::RgbaImage::new(edge, edge).save(&file).unwrap();
         let limits = ThumbnailLimits::new(1_000_000, 256 * 256);
-        let permit = WritePermit::default();
+        let store = ThumbnailStore::new(cache.to_owned());
         let load = || {
-            generate_cached_thumbnail(
-                Some((cache, &permit)),
-                &file,
-                200,
-                &limits,
-                &CancelFlag::default(),
-            )
-            .unwrap()
-            .unwrap()
+            generate_cached_thumbnail(Some(&store), &file, 200, &limits, &CancelFlag::default())
+                .unwrap()
+                .unwrap()
         };
         write(60);
         let image = load();
         let slot = Slot::new(cache, &file.metadata().unwrap(), 200, &limits).unwrap();
         assert_eq!(image, slot.load().unwrap());
+        assert!(store.available());
         fs::write(cache.join("thumbnails").join(&slot.name), b"incomplete").unwrap();
         assert_eq!(load(), image);
         assert_eq!(slot.load().unwrap(), image);
