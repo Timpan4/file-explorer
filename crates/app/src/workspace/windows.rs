@@ -487,7 +487,11 @@ fn open_window(
             }
             moved
         })?;
-        anyhow::ensure!(moved, "The source tab is no longer available to move");
+        if !moved {
+            return Err(
+                std::io::Error::other("The source tab is no longer available to move").into(),
+            );
+        }
         Ok(handle)
     })
 }
