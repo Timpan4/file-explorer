@@ -4,6 +4,7 @@ use file_explorer_fs::recovery::Undo;
 pub(crate) use work::Work;
 pub(crate) mod native_clipboard;
 
+use crate::devices::Drives;
 use clipboard::CutGeneration;
 pub(crate) use clipboard::{ClipboardMode, FileClipboard};
 use native_clipboard::NativePaste;
@@ -58,8 +59,8 @@ struct Job {
 /// A queued transfer, or the place held for a foreign paste whose clipboard read
 /// has not finished. Holding the place keeps every transfer in request order.
 enum Pending {
-    Job(Job),
-    Paste(u64),
+    Job(Job, Drives),
+    Paste(u64, Drives),
 }
 
 struct ActiveJob {
@@ -156,7 +157,8 @@ impl FileOpsQueue {
 
     fn push(&mut self, job: Job, cx: &mut Context<Self>) {
         if !job.request.sources.is_empty() {
-            self.pending.push_back(Pending::Job(job));
+            self.pending
+                .push_back(Pending::Job(job, Drives::snapshot(cx)));
             self.start_next(cx);
             cx.notify();
         }
@@ -167,17 +169,17 @@ impl FileOpsQueue {
             return;
         }
         // A Cut can lose ownership behind another job, including a conflict prompt.
-        while let Some(Pending::Job(Job { cut: Some(cut), .. })) = self.pending.front()
+        while let Some(Pending::Job(Job { cut: Some(cut), .. }, _)) = self.pending.front()
             && !self.cut_still_owned(*cut, cx)
         {
             self.pending.pop_front();
         }
         // A paste still reading the clipboard blocks everything requested after it.
-        if !matches!(self.pending.front(), Some(Pending::Job(_))) {
+        if !matches!(self.pending.front(), Some(Pending::Job(..))) {
             self.clear_close_request_if_idle();
             return;
         }
-        let Some(Pending::Job(Job { request, cut })) = self.pending.pop_front() else {
+        let Some(Pending::Job(Job { request, cut }, drives)) = self.pending.pop_front() else {
             return;
         };
         self.transfers_started += 1;
@@ -209,6 +211,28 @@ impl FileOpsQueue {
         let guard = cut.map(|cut| self.cut_guard(cut, cx));
         let worker = cx.background_spawn(async move {
             let execute = move || {
+                if !cancel.load(Ordering::Relaxed)
+                    && let Err(error) = drives.check_all(
+                        worker_request
+                            .sources
+                            .iter()
+                            .chain(worker_request.destination.iter())
+                            .map(PathBuf::as_path),
+                    )
+                {
+                    let reports = worker_request
+                        .sources
+                        .iter()
+                        .map(|source| ItemReport {
+                            source: source.clone(),
+                            changed_directories: Vec::new(),
+                            outcome: ItemOutcome::Failed {
+                                message: format!("Cannot transfer {}. {error}", source.display()),
+                            },
+                        })
+                        .collect();
+                    return (reports, Undo::default());
+                }
                 // Publication can be revoked while the background executor
                 // hands a dequeued Cut to this transfer thread.
                 if guard.is_some_and(|owned| !owned()) {

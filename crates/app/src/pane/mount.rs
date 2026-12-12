@@ -81,16 +81,9 @@ impl Pane {
     }
 
     fn invalidate_volume(&mut self, cx: &mut Context<Self>) {
-        self.size_pass = None;
-        self.abandon_rename(cx);
-        self.rename_after_load = None;
-        self.selection.clear();
-        self.selection_revision += 1;
-        self.pending_reveal = None;
-        self.select_after_load = None;
-        self.reveal_after_load = None;
-        self.batch_selection = None;
+        self.clear_volume_actions(cx);
         self.listing.resolved = false;
+        self.listing.directory_id = None;
         self.listing.archive = None;
         self.listing.entries = Default::default();
         self.rows.clear();
@@ -114,13 +107,29 @@ impl Pane {
         self.load(cx);
     }
 
+    pub(crate) fn matches_live_folder(&self, dir: &Path) -> bool {
+        !self.offline && self.dir() == dir
+    }
+
+    fn clear_volume_actions(&mut self, cx: &mut Context<Self>) {
+        self.cancel_reprojection();
+        self.member_task = None;
+        self.size_pass = None;
+        self.abandon_rename(cx);
+        self.rename_after_load = None;
+        self.selection.clear();
+        self.selection_revision += 1;
+        self.counts.selected = 0;
+        self.pending_reveal = None;
+        self.select_after_load = None;
+        self.reveal_after_load = None;
+        self.batch_selection = None;
+    }
+
     pub(super) fn disconnect(&mut self, cx: &mut Context<Self>) {
         self._load_task = None;
         self._git = None;
-        self.member_task = None;
-        self.rename_after_load = None;
-        self.size_pass = None;
-        self.abandon_rename(cx);
+        self.clear_volume_actions(cx);
         let reason = io::Error::new(
             io::ErrorKind::NotConnected,
             if self
@@ -142,12 +151,23 @@ impl Pane {
 
 // A kernel read on a disconnected share can outlive cancellation. Bound the
 // number of those calls, and let unrelated panes keep the shared workers.
-static MOUNT_READS: AtomicUsize = AtomicUsize::new(0);
+static MOUNT_THREADS: AtomicUsize = AtomicUsize::new(0);
 const MAX_MOUNT_READS: usize = 6;
-struct Slot(&'static AtomicUsize);
-impl Drop for Slot {
+static ACTIVE: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+static FREE: std::sync::Condvar = std::sync::Condvar::new();
+struct ThreadSlot;
+impl Drop for ThreadSlot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        MOUNT_THREADS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+struct ReadSlot;
+impl Drop for ReadSlot {
+    fn drop(&mut self) {
+        *ACTIVE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) -= 1;
+        FREE.notify_one();
     }
 }
 
@@ -158,31 +178,62 @@ pub(crate) async fn read_location<T: Send + 'static>(
     if !isolate {
         return read();
     }
-    MOUNT_READS
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-            (count < MAX_MOUNT_READS).then_some(count + 1)
+    // Allow one further wave to wait on dedicated threads. Never park
+    // GPUI workers behind a drive that could remain in a syscall.
+    MOUNT_THREADS
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < 2 * MAX_MOUNT_READS).then_some(n + 1)
         })
         .map_err(|_| io::Error::other("too many pending drive reads"))?;
-    let slot = Slot(&MOUNT_READS);
-    isolated(move || {
-        let _slot = slot;
-        read()
-    })
-    .await
+    let slot = ThreadSlot;
+    let (send, receive) = futures::channel::oneshot::channel();
+    std::thread::Builder::new()
+        .name("mount-read".into())
+        .spawn(move || {
+            let _slot = slot;
+            let active = ACTIVE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (mut active, _) = FREE
+                .wait_timeout_while(active, std::time::Duration::from_secs(2), |n| {
+                    *n >= MAX_MOUNT_READS && !send.is_canceled()
+                })
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if send.is_canceled() {
+                FREE.notify_one();
+                return;
+            }
+            if *active >= MAX_MOUNT_READS {
+                let _ = send.send(Err(io::Error::other("too many pending drive reads").into()));
+                return;
+            }
+            *active += 1;
+            drop(active);
+            let _permit = ReadSlot;
+            let _ = send.send(read());
+        })?;
+    receive
+        .await
+        .map_err(|_| io::Error::other("drive reader stopped"))?
 }
 
-// Only two libgit2 scans can be in blocking calls at a time. Waiting for
+// Each pool admits at most two blocking libgit2 calls. Waiting for
 // capacity is asynchronous, so a dropped pane also drops its queued scan.
 #[derive(Clone)]
-pub(super) struct GitSlots(async_channel::Sender<()>, async_channel::Receiver<()>);
+struct Pool(async_channel::Sender<()>, async_channel::Receiver<()>);
+#[derive(Default, Clone)]
+pub(super) struct GitSlots {
+    local: Pool,
+    mounted: Pool,
+}
 impl gpui_kit::Global for GitSlots {}
-impl Default for GitSlots {
+impl Default for Pool {
     fn default() -> Self {
         let (send, receive) = async_channel::bounded(2);
         Self(send, receive)
     }
 }
-impl GitSlots {
+impl Pool {
     async fn acquire(&self) -> GitSlot {
         self.0.send(()).await.expect("slot receiver stays open");
         GitSlot(self.1.clone())
@@ -200,7 +251,11 @@ pub(super) async fn read_git<T: Send + 'static>(
     isolate: bool,
     read: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, FsError> {
-    let permit = slots.acquire().await;
+    let permit = if isolate {
+        slots.mounted.acquire().await
+    } else {
+        slots.local.acquire().await
+    };
     if !isolate {
         return Ok(read());
     }
@@ -296,13 +351,14 @@ mod tests {
     fn git_scans_wait_for_a_slot_without_losing_a_request() {
         use futures::{FutureExt as _, executor::block_on};
         let slots = GitSlots::default();
-        let first = block_on(slots.acquire());
-        let _second = block_on(slots.acquire());
-        let mut queued = Box::pin(slots.acquire());
+        let first = block_on(slots.mounted.acquire());
+        let _second = block_on(slots.mounted.acquire());
+        let mut queued = Box::pin(slots.mounted.acquire());
         assert!(queued.as_mut().now_or_never().is_none());
         drop(first);
         let _third = queued.now_or_never().expect("next scan admitted");
-        assert_eq!(slots.1.len(), 2);
+        assert_eq!(slots.mounted.1.len(), 2);
+        assert!(slots.local.acquire().now_or_never().is_some());
     }
 
     #[gpui_kit::test]
@@ -377,6 +433,10 @@ mod tests {
             23
         );
         assert_eq!(block_on(read_location(false, || Ok(42))).unwrap(), 42);
+        let mut seventh = Box::pin(read_location(true, || Ok(7)));
+        assert!(seventh.as_mut().now_or_never().is_none());
+        releases.pop().unwrap().send(()).unwrap();
+        assert_eq!(block_on(seventh).unwrap(), 7);
         for send in releases {
             send.send(()).unwrap();
         }

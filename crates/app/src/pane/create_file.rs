@@ -27,21 +27,22 @@ impl Pane {
             } else {
                 "destination unavailable, retry with F5"
             };
-            return Task::ready(Err(std::io::Error::other(format!(
-                "Cannot create in {}. {reason}",
-                self.dir().display()
-            ))
-            .into()));
+            return Task::ready(Err(std::io::Error::other(reason).into()));
         }
         // The new entry must be visible for its inline rename to show.
         self.set_filter("", cx);
         let dir = self.dir().to_path_buf();
         let window = window.window_handle();
+        let drives = crate::devices::Drives::snapshot(cx);
         let queue = crate::Workspace::shared_queue(cx);
         cx.spawn(async move |this, cx| {
             let (name, edit) = {
                 let dir = dir.clone();
-                cx.background_spawn(async move { create(&dir) }).await?
+                cx.background_spawn(async move {
+                    drives.check(&dir)?;
+                    create(&dir)
+                })
+                .await?
             };
             if let Some(queue) = queue {
                 queue.update(cx, |queue, cx| queue.record_edit(edit, cx));

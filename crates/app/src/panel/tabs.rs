@@ -52,7 +52,7 @@ impl Panel {
         if let Some(index) = self
             .tabs
             .iter()
-            .position(|tab| tab.pane.read(cx).dir() == dir)
+            .position(|tab| tab.pane.read(cx).matches_live_folder(&dir))
         {
             self.activate(index, window, cx);
         } else {

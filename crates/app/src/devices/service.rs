@@ -36,6 +36,7 @@ fn list(monitor: &VolumeMonitor) {
                 id,
                 label: volume.name().into(),
                 location: None,
+                identity: None,
                 uuid: None,
                 mount: true,
                 unmount: false,
@@ -52,6 +53,9 @@ fn list(monitor: &VolumeMonitor) {
             id: root.uri().into(),
             label: mount.name().into(),
             location: root.path().and_then(|p| file_uri(&p).ok()),
+            identity: root.path().and_then(|p| {
+                file_explorer_fs::mount::MountIdentity::observe(&p, root.is_native()).ok()
+            }),
             uuid: mount
                 .uuid()
                 .or_else(|| mount.volume()?.uuid())
@@ -99,6 +103,11 @@ fn respond(challenge: &Challenge, serial: u64, response: Option<Response>) {
         op.reply(MountOperationResult::Aborted);
         return;
     };
+    if response.guest {
+        op.set_anonymous(true);
+        op.reply(MountOperationResult::Handled);
+        return;
+    }
     if let Some(user) = response.user {
         op.set_username(Some(&user));
     }
@@ -121,6 +130,15 @@ fn operation(
 ) -> MountOperation {
     let op = MountOperation::new();
     let pending = challenge.clone();
+    op.connect_aborted(move |op| {
+        let mut current = pending.borrow_mut();
+        if current.as_ref().is_some_and(|(_, active)| active == op)
+            && let Some((id, _)) = current.take()
+        {
+            send(Event::Withdraw(id));
+        }
+    });
+    let pending = challenge.clone();
     let next = serial.clone();
     let cancelled = cancel.clone();
     op.connect_ask_password(move |op, message, user, domain, flags| {
@@ -137,6 +155,14 @@ fn operation(
         }
         if flags.contains(gio::AskPasswordFlags::NEED_PASSWORD) {
             fields.push(Field::Password);
+        }
+        if flags.contains(gio::AskPasswordFlags::ANONYMOUS_SUPPORTED) {
+            fields.insert(
+                0,
+                Field::Access {
+                    registered: !fields.is_empty(),
+                },
+            );
         }
         op.set_password_save(gio::PasswordSave::Never);
         prompt(op, &pending, &next, message, fields);
@@ -259,6 +285,18 @@ async fn perform(
     }
 }
 
+fn cancel_operation(busy: &RefCell<Option<gio::Cancellable>>, challenge: &Challenge) {
+    let active = busy.borrow().clone();
+    if let Some(handle) = active {
+        handle.cancel();
+    }
+    let pending = challenge.borrow_mut().take();
+    if let Some((serial, op)) = pending {
+        send(Event::Withdraw(serial));
+        op.reply(MountOperationResult::Aborted);
+    }
+}
+
 pub fn serve() -> ExitCode {
     let context = glib::MainContext::default();
     let main = glib::MainLoop::new(Some(&context), false);
@@ -298,13 +336,7 @@ pub fn serve() -> ExitCode {
                 continue;
             }
             if matches!(command, Action::Cancel) {
-                if let Some(handle) = busy.borrow().as_ref() {
-                    handle.cancel();
-                }
-                let pending = challenge.borrow_mut().take();
-                if let Some((_, op)) = pending {
-                    op.reply(MountOperationResult::Aborted);
-                }
+                cancel_operation(&busy, &challenge);
                 continue;
             }
             if matches!(command, Action::Refresh) {
@@ -333,6 +365,7 @@ pub fn serve() -> ExitCode {
                 send(Event::Complete(result));
             });
         }
+        cancel_operation(&busy, &challenge);
         quit.quit();
     });
     main.run();

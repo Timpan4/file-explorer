@@ -16,6 +16,8 @@ GVolumeMonitor needs a main thread and the default GLib context. Run it in the s
 
 Prepare Undo information from the private archive output before publication. A later cancellation or edit must never turn newly visible files into an approved removal snapshot.
 
+Keep kernel mount and root identities in memory only. The device helper observes them when it lists a mounted drive. Check the observation before and after a mounted listing, and again on the transfer worker for the volume that was accepted when the user queued the operation. Invalidate outstanding observations and clear name-based actions on disconnect. A reconnect restores the folder without reviving an old selection. Isolate blocking Git scans on mounted locations from local scans.
+
 ## Consequences
 
 Network support depends on installed GVfs backends. Remote protocols are not part of the listing model. Mutations use the same safeguards as local copies and can be refused by a backend lacking those operations.

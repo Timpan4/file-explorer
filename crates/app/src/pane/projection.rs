@@ -41,6 +41,7 @@ impl Pane {
     }
 
     pub(super) fn request_reprojection(&mut self, scroll: bool, cx: &mut Context<Self>) {
+        let scroll = scroll || (self.reproject_task.is_some() && self.reproject_scroll);
         self.cancel_reprojection();
         if self.is_showing_previous_folder() {
             return;
@@ -49,6 +50,7 @@ impl Pane {
     }
 
     fn spawn_reprojection(&mut self, scroll: bool, cx: &mut Context<Self>) {
+        self.reproject_scroll = scroll;
         let entries = self.listing.entries.clone();
         let target = self.pending_reveal.as_ref().map(|(name, _)| name.clone());
         let metadata_revision = self.metadata_revision;

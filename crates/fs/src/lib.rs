@@ -17,6 +17,8 @@ pub mod index;
 pub mod inspector;
 pub mod launch;
 mod listing;
+#[cfg(target_os = "linux")]
+pub mod mount;
 mod ops;
 mod places;
 #[cfg(target_os = "linux")]

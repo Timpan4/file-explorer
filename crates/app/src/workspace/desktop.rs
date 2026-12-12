@@ -37,7 +37,7 @@ impl Workspace {
                 slot.panel
                     .read(cx)
                     .panes()
-                    .any(|pane| pane.read(cx).dir() == dir)
+                    .any(|pane| pane.read(cx).matches_live_folder(&dir))
             }) {
                 self.active = index;
             }

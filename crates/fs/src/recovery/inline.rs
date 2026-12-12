@@ -48,7 +48,7 @@ impl EntryEdit {
             .map_err(io::Error::from)?,
         );
         let root = fd_path(&parent);
-        let direct = || crate::create_folder(&root).map(|name| (name, None));
+        let direct = || crate::create_folder(dir).map(|name| (name, None));
         let Ok(stage) = Holding::new(&parent) else {
             return direct();
         };

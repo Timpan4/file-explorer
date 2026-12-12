@@ -42,6 +42,7 @@ impl Pane {
         }
         let restoring = self.restoring;
         let mounted = self.mount.is_some();
+        let drives = crate::devices::Drives::snapshot(cx);
         let isolate = self.isolate_reads(cx);
         self.changed(cx);
 
@@ -52,7 +53,9 @@ impl Pane {
             let (send, receive) = futures::channel::oneshot::channel();
             let listing = {
                 let (dir, cancel) = (dir.clone(), cancel.clone());
+                let drives = drives.clone();
                 cx.background_spawn(super::read_location(isolate, move || {
+                    drives.check(&dir)?;
                     let dir = if restoring {
                         fs::archive::restored_folder(&dir, mounted, &cancel)?
                     } else {
@@ -77,6 +80,7 @@ impl Pane {
                             fs::carry_verified_sizes(&dir, &previous, &mut entries, &cancel)?;
                         }
                     }
+                    drives.check(&dir)?;
                     let projected = Projection::new(view, &entries);
                     Ok::<_, FsError>((dir, Arc::<[Entry]>::from(entries), projected, source))
                 }))
@@ -147,8 +151,10 @@ impl Pane {
             let Ok(view) = this.update(cx, |pane, _| pane.view.clone()) else {
                 return;
             };
+            let metadata_path = dir.clone();
             let enriched = cx
                 .background_spawn(super::read_location(isolate, move || {
+                    drives.check(&metadata_path)?;
                     let mut entries = entries.to_vec();
                     let warning = source.populate_with_report(&mut entries, &cancel)?;
                     let projected = view
@@ -194,6 +200,7 @@ impl Pane {
         self.stale = false;
         self.provisional = true;
         self.details_warning = None;
+        self.size_warning = None;
         self.git_status.clear();
         self.selection.clear();
         self.listing = Listing {
@@ -224,6 +231,7 @@ impl Pane {
         self.stale = false;
         self.provisional = false;
         self.details_warning = None;
+        self.size_warning = None;
         if let Some((name, revision)) = self.pending_reveal.take()
             && revision == self.selection_revision
         {
@@ -454,6 +462,7 @@ impl Pane {
         self.stale = true;
         self.provisional = false;
         self.details_warning = None;
+        self.size_warning = None;
         self.watcher = None;
         self.load = LoadState::Failed(format!("{message}. Retry with F5"));
         self.refresh_pending = false;

@@ -30,6 +30,7 @@ impl Copies {
     fn evictable(&self) -> Option<usize> {
         self.0.iter().position(|entry| {
             entry.pending == 0
+                && Arc::strong_count(&entry.copy) == 1
                 && entry
                     .launched
                     .is_some_and(|at| at.elapsed() >= MIN_RETENTION)
@@ -138,12 +139,13 @@ impl Pane {
                 .await
             }
             .await;
+            let mut result = Some(result);
             this.update(cx, |pane, cx| {
                 if generation != pane.generation {
                     return;
                 }
                 pane.member_task = None;
-                let (copy, ticket) = match result {
+                let (copy, ticket) = match result.take().expect("single update") {
                     Ok(copy) => copy,
                     Err(error) => {
                         cx.emit(PaneEvent::Failed(format!(
@@ -183,6 +185,9 @@ impl Pane {
                 .detach();
             })
             .ok();
+            if let Some(orphan) = result {
+                cx.background_spawn(async move { drop(orphan) }).detach();
+            }
         }));
     }
 }
@@ -263,6 +268,14 @@ mod tests {
         let _ = release.send(());
         cx.run_until_parked();
         assert!(recorder.take().is_empty());
+        cx.update(|_, cx| {
+            assert_eq!(
+                cx.global::<Copies>()
+                    .1
+                    .load(std::sync::atomic::Ordering::Acquire),
+                0
+            )
+        });
         cx.simulate_keystrokes("end enter");
         cx.run_until_parked();
         assert_eq!(recorder.take().len(), 1);

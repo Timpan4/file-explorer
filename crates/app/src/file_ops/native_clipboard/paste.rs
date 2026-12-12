@@ -157,7 +157,7 @@ impl FileOpsQueue {
             .collect::<std::collections::HashSet<_>>();
         if !ids.is_empty() {
             self.pending
-                .retain(|entry| !matches!(entry, Pending::Paste(id) if ids.contains(id)));
+                .retain(|entry| !matches!(entry, Pending::Paste(id,_) if ids.contains(id)));
             self.start_next(cx);
             cx.notify();
         }
@@ -220,7 +220,8 @@ impl FileOpsQueue {
             native.next_paste += 1;
             id
         });
-        self.pending.push_back(Pending::Paste(id));
+        self.pending
+            .push_back(Pending::Paste(id, crate::devices::Drives::snapshot(cx)));
         if let Some(native) = &mut self.native
             && let Some(source) = &native.publishing
         {
@@ -274,12 +275,17 @@ impl FileOpsQueue {
         let Some(index) = self
             .pending
             .iter()
-            .position(|pending| matches!(pending, Pending::Paste(slot) if *slot == id))
+            .position(|pending| matches!(pending, Pending::Paste(slot,_) if *slot == id))
         else {
             return;
         };
         match job {
-            Some(job) => self.pending[index] = Pending::Job(job),
+            Some(job) => {
+                let Pending::Paste(_, drives) = &self.pending[index] else {
+                    return;
+                };
+                self.pending[index] = Pending::Job(job, drives.clone());
+            }
             None => {
                 self.pending.remove(index);
             }

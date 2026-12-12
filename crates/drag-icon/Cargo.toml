@@ -12,4 +12,4 @@ benchmark = []
 [target.'cfg(target_os = "linux")'.dependencies]
 pangocairo = "0.22.9"
 rustix = { workspace = true, features = ["fs"] }
-wayland-client = "0.31.15"
+wayland-client.workspace = true

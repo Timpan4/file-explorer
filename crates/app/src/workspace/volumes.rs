@@ -55,6 +55,7 @@ impl Drop for Prompt {
 pub(super) struct Volumes {
     commands: Option<async_channel::Sender<Action>>,
     drives: Vec<Device>,
+    challenge: Option<(u64, gpui_kit::EntityId)>,
     pub(super) mounts: Option<Vec<file_explorer_core::state::MountHint>>,
     pub(super) generation: u64,
     pub(super) pending: Option<gpui_kit::WeakEntity<Panel>>,
@@ -112,6 +113,7 @@ impl Workspace {
     }
 
     fn set_drives(&mut self, drives: Vec<Device>, cx: &mut Context<Self>) {
+        devices::Drives::update(&drives, cx);
         let mounts: Vec<_> = drives
             .iter()
             .filter_map(|drive| {
@@ -159,7 +161,9 @@ impl Workspace {
             Event::List(drives) => {
                 self.set_drives(drives, cx);
             }
+            Event::Withdraw(serial) => self.dismiss_challenge(Some(serial), window, cx),
             Event::Complete(result) => {
+                self.dismiss_challenge(None, window, cx);
                 let origin = self.volumes.pending.take();
                 match result {
                     Ok(Some(uri)) => {
@@ -187,6 +191,7 @@ impl Workspace {
                 }
             }
             Event::Stopped(error) => {
+                self.dismiss_challenge(None, window, cx);
                 self.volumes.pending = None;
                 self.volumes.commands = None;
                 self.set_drives(Vec::new(), cx);
@@ -215,6 +220,29 @@ impl Workspace {
         cx.notify();
     }
 
+    fn dismiss_challenge(
+        &mut self,
+        serial: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((active, id)) = self.volumes.challenge else {
+            return;
+        };
+        if serial.is_some_and(|serial| serial != active) {
+            return;
+        }
+        self.volumes.challenge = None;
+        if self
+            .overlay
+            .as_ref()
+            .is_some_and(|overlay| overlay.view.entity_id() == id)
+        {
+            self.overlay = None;
+            self.focus_list(window, cx);
+        }
+    }
+
     fn prompt_device(&mut self, mut prompt: Prompt, window: &mut Window, cx: &mut Context<Self>) {
         let Some(field) = prompt.fields.next() else {
             let values = std::mem::take(&mut prompt.values);
@@ -227,6 +255,13 @@ impl Workspace {
             masked,
         };
         let (label, content) = match &field {
+            Field::Access { registered } => {
+                let mut options = vec!["Cancel".to_owned(), "Guest".to_owned()];
+                if *registered {
+                    options.push("Registered user".to_owned());
+                }
+                ("Connect as", Content::Choices(options))
+            }
             Field::User(value) => ("Username", input("Username", value.clone(), false)),
             Field::Domain(value) => ("Domain", input("Domain", value.clone(), false)),
             Field::Password => ("Password", input("Password", String::new(), true)),
@@ -238,8 +273,17 @@ impl Workspace {
             }
         };
         let title = format!("{label}    ·    {}", prompt.message);
+        let serial = prompt.serial;
         self.sheet(title, content, window, cx, move |this, answer, w, cx| {
+            this.volumes.challenge = None;
             match (answer, field) {
+                (Answer::Row(1), Field::Access { .. }) => {
+                    prompt.values.guest = true;
+                    let values = std::mem::take(&mut prompt.values);
+                    prompt.reply(Some(values));
+                    return;
+                }
+                (Answer::Row(2), Field::Access { registered: true }) => {}
                 (Answer::Text(value), Field::User(_)) => prompt.values.user = Some(value.clone()),
                 (Answer::Text(value), Field::Domain(_)) => {
                     prompt.values.domain = Some(value.clone())
@@ -256,6 +300,10 @@ impl Workspace {
             }
             this.prompt_device(prompt, w, cx);
         });
+        self.volumes.challenge = self
+            .overlay
+            .as_ref()
+            .map(|overlay| (serial, overlay.view.entity_id()));
     }
 
     fn device_error(&self, message: String, cx: &mut Context<Self>) {
@@ -381,6 +429,7 @@ mod tests {
                     id: "local".into(),
                     uuid: Some(uuid.into()),
                     label: "Drive".into(),
+                    identity: None,
                     location: Some(file_uri(root).unwrap()),
                     mount: false,
                     unmount: true,
@@ -418,12 +467,13 @@ mod tests {
             assert!(p.archive_action_error("New folder", root).is_some());
             assert_eq!(p.entries().len(), 1);
         });
+        std::fs::write(root.join("old"), b"replaced while offline").unwrap();
         drives(Some("first"), cx);
         cx.update(|_, cx| {
             let p = pane.read(cx);
             assert!(!p.is_showing_previous_folder());
             assert_eq!(p.entries().len(), 2);
-            assert_eq!(p.selected_paths(), [root.join("old")]);
+            assert!(p.selected_paths().is_empty());
         });
     }
 
@@ -441,6 +491,7 @@ mod tests {
         let drive = |id: &str| Device {
             id: "same".into(),
             label: "Drive".into(),
+            identity: None,
             location: Some(file_uri(&mount).unwrap()),
             uuid: Some(id.into()),
             mount: false,
@@ -530,6 +581,40 @@ mod tests {
             );
             assert!(receive.try_recv().is_err());
         }
+    }
+
+    #[gpui_kit::test]
+    fn only_a_matching_withdrawal_closes_the_drive_sheet(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.set_global(crate::pane::LiveRefresh(false));
+        });
+        let mut ws = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Workspace::new(dir.path().to_owned(), window, cx));
+            ws = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let (tx, _rx) = async_channel::bounded(4);
+        cx.update(|window, cx| {
+            ws.unwrap().update(cx, |ws, cx| {
+                ws.volumes.commands = Some(tx);
+                ws.device_event(
+                    Event::Prompt {
+                        serial: 9,
+                        message: "Test".into(),
+                        fields: vec![Field::Access { registered: false }],
+                    },
+                    window,
+                    cx,
+                );
+                ws.device_event(Event::Withdraw(8), window, cx);
+                assert!(ws.sheet_open());
+                ws.device_event(Event::Withdraw(9), window, cx);
+                assert!(!ws.sheet_open());
+            })
+        });
     }
 
     #[gpui_kit::test]

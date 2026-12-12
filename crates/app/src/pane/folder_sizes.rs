@@ -36,6 +36,7 @@ impl Pane {
             return;
         }
         self.view.show_folder_sizes = show;
+        self.size_warning = None;
         if show {
             self.start_folder_sizes(cx);
         } else {
@@ -167,7 +168,7 @@ impl Pane {
                     });
                 }
             }
-            self.details_warning = Some(format!(
+            self.size_warning = Some(format!(
                 "Cannot calculate folder sizes for {}. {error}",
                 self.dir().display()
             ));

@@ -75,8 +75,49 @@ pub fn containing_archive(path: &Path) -> Option<PathBuf> {
 /// snapshot even if the file changed or its index has since been evicted.
 pub struct ListingSource(Source);
 
+// Pin the directory used for enumeration through enrichment. A later
+// rename must not attribute the rows to a new directory at the old name.
+struct Directory {
+    path: PathBuf,
+    #[cfg(target_os = "linux")]
+    handle: fs::File,
+}
+impl Directory {
+    fn open(path: &Path) -> Result<Self, FsError> {
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{Mode, OFlags, open};
+            let handle = fs::File::from(
+                open(
+                    path,
+                    OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::RDONLY,
+                    Mode::empty(),
+                )
+                .map_err(std::io::Error::from)?,
+            );
+            let pinned = crate::transfer::publish::fd_path(&handle);
+            static PROC: std::sync::LazyLock<bool> =
+                std::sync::LazyLock::new(|| Path::new("/proc/self/fd").is_dir());
+            let path = if *PROC { pinned } else { path.to_owned() };
+            Ok(Self { path, handle })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(Self {
+                path: path.to_owned(),
+            })
+        }
+    }
+}
+impl std::ops::Deref for Directory {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
 enum Source {
-    Directory(PathBuf),
+    Directory(Directory),
     Archive {
         path: PathBuf,
         index: Arc<Index>,
@@ -92,6 +133,9 @@ impl ListingSource {
         let Source::Directory(path) = &self.0 else {
             return None;
         };
+        #[cfg(target_os = "linux")]
+        let metadata = path.handle.metadata().ok()?;
+        #[cfg(not(target_os = "linux"))]
         let metadata = path.metadata().ok()?;
         Some((metadata.dev(), metadata.ino()))
     }
@@ -163,10 +207,9 @@ pub fn list_location_with_preview(
 ) -> Result<(Vec<Entry>, ListingSource), FsError> {
     check_cancel(cancel)?;
     let Some((key, format)) = resolve(path) else {
-        return Ok((
-            crate::listing::list_with_preview(path, cancel, preview)?,
-            ListingSource(Source::Directory(path.to_path_buf())),
-        ));
+        let directory = Directory::open(path)?;
+        let entries = crate::listing::list_with_preview(&directory, cancel, preview)?;
+        return Ok((entries, ListingSource(Source::Directory(directory))));
     };
     let inner = path
         .strip_prefix(&key.path)
@@ -334,3 +377,23 @@ impl Cache {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn listing_and_enrichment_use_the_directory_that_produced_the_rows() {
+    use std::os::unix::fs::MetadataExt;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("at");
+    let original = temp.path().join("original");
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("item"), "one").unwrap();
+    let cancel = CancelFlag::default();
+    let (entries, source) = list_location(&path, &cancel).unwrap();
+    fs::rename(&path, &original).unwrap();
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("item"), "replacement").unwrap();
+    let meta = original.metadata().unwrap();
+    assert_eq!(source.directory_id(), Some((meta.dev(), meta.ino())));
+    let metadata = source.read_metadata(&entries, &cancel).unwrap();
+    assert_eq!(metadata[0].as_ref().unwrap().size, 3);
+}

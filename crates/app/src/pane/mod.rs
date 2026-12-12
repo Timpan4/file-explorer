@@ -72,6 +72,8 @@ pub struct Pane {
     restoring: bool,
     provisional: bool,
     details_warning: Option<String>,
+    size_warning: Option<String>,
+    reproject_scroll: bool,
     pending_reveal: Option<(OsString, u64)>,
     /// Visible rows: indices into `listing.entries` in display order.
     rows: Vec<u32>,
@@ -171,6 +173,8 @@ impl Pane {
             restoring: false,
             provisional: false,
             details_warning: None,
+            size_warning: None,
+            reproject_scroll: false,
             pending_reveal: None,
             listing: Listing {
                 dir,
@@ -322,7 +326,9 @@ impl Pane {
         if let LoadState::Failed(message) = &self.load {
             return Some(message);
         }
-        self.details_warning.as_deref()
+        self.size_warning
+            .as_deref()
+            .or(self.details_warning.as_deref())
     }
 
     /// The displayed rows are unavailable for file actions while navigating
@@ -419,8 +425,9 @@ impl Pane {
     // Navigation
 
     pub fn navigate(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        let previous = self.dir().to_owned();
         self.history.visit(dir);
-        self.after_navigation(cx);
+        self.after_navigation(&previous, cx);
     }
 
     pub fn go_back(&mut self, cx: &mut Context<Self>) {
@@ -433,15 +440,17 @@ impl Pane {
 
     /// Goes back `steps` folders in one navigation. Out-of-range steps do nothing.
     pub fn jump_history_back(&mut self, steps: usize, cx: &mut Context<Self>) {
+        let previous = self.dir().to_owned();
         if self.history.jump_back(steps).is_some() {
-            self.after_navigation(cx);
+            self.after_navigation(&previous, cx);
         }
     }
 
     /// Goes forward `steps` folders in one navigation. Out-of-range steps do nothing.
     pub fn jump_history_forward(&mut self, steps: usize, cx: &mut Context<Self>) {
+        let previous = self.dir().to_owned();
         if self.history.jump_forward(steps).is_some() {
-            self.after_navigation(cx);
+            self.after_navigation(&previous, cx);
         }
     }
 
@@ -452,11 +461,11 @@ impl Pane {
         };
         let child = current.file_name().map(OsStr::to_os_string);
         self.history.visit(parent.to_path_buf());
-        self.after_navigation(cx);
+        self.after_navigation(&current, cx);
         self.select_after_load = child;
     }
 
-    fn after_navigation(&mut self, cx: &mut Context<Self>) {
+    fn after_navigation(&mut self, previous: &Path, cx: &mut Context<Self>) {
         self.selection_revision += 1;
         // A disconnected mount can leave its worker blocked in the kernel.
         // The global read slots still bound it after we leave this folder.
@@ -466,7 +475,7 @@ impl Pane {
         if let Some(view) = crate::preferences::folder(self.dir(), cx) {
             self.view.sort = view.sort;
             self.view.show_hidden = view.hidden;
-        } else if crate::preferences::folder(&self.listing.dir, cx).is_some() {
+        } else if crate::preferences::folder(previous, cx).is_some() {
             self.view.sort = View::default().sort;
             self.view.show_hidden = View::default().show_hidden;
         }

@@ -221,6 +221,7 @@ impl FileOpsQueue {
         // Keep ownership until thread creation succeeds. A failed launch
         // must leave the previous Undo available for another attempt.
         let (start, receive) = blocking::channel::<Work>();
+        let drives = Drives::snapshot(cx);
         let launch = std::thread::Builder::new()
             .name("file-transfer".into())
             .spawn(move || {
@@ -230,7 +231,19 @@ impl FileOpsQueue {
                 let mut affected = HashSet::new();
                 let mut log = None;
                 let mut trash_changed = HashSet::new();
-                let status = work.execute(&cancel, &mut affected, &mut log, &mut trash_changed);
+                let checked = match &work {
+                    Work::Compress(paths) => drives.check_all(paths.iter().map(PathBuf::as_path)),
+                    Work::Extract(path) => drives.check(path),
+                    Work::Permissions(entry, _) => drives.check(&entry.path),
+                    Work::Restore(entry) => drives.check(entry.original()),
+                    Work::Undo(undo) => {
+                        drives.check_all(undo.affected().iter().map(PathBuf::as_path))
+                    }
+                    Work::Empty(_) => Ok(()),
+                };
+                let status = checked.map_err(FsError::from).and_then(|()| {
+                    work.execute(&cancel, &mut affected, &mut log, &mut trash_changed)
+                });
                 if let Err(FsError::PublishedElsewhere(path)) = &status {
                     affected.extend(path.parent().map(Path::to_owned));
                 }

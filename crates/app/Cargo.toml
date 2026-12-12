@@ -1,5 +1,6 @@
 [package]
 name = "file-explorer"
+publish = false
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -21,10 +22,10 @@ test = true
 file-explorer-core.workspace = true
 file-explorer-fs.workspace = true
 gpui-kit.workspace = true
-gio = "0.22.11"
-globset = "0.4.22"
+gio = { version = "0.22.11", features = ["v2_66"] }
+globset.workspace = true
 serde.workspace = true
-serde_json = "1.0.157"
+serde_json.workspace = true
 zbus = "6.6.0"
 async-channel = "2.5.0"
 futures = "0.3.34"
@@ -35,7 +36,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 [target.'cfg(target_os = "linux")'.dependencies]
 file-explorer-drag-icon = { path = "../drag-icon" }
 rustix = { workspace = true, features = ["event", "fs", "net", "pipe"] }
-wayland-client = "0.31.15"
+wayland-client.workspace = true
 wayland-backend = { version = "0.3.17", features = ["client_system"] }
 raw-window-handle = "0.6.2"
 wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
