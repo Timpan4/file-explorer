@@ -633,3 +633,31 @@ async fn a_foreign_archive_member_is_refused_before_dispatch(cx: &mut TestAppCon
     });
     assert_eq!(fs::read_dir(&folders.destination).unwrap().count(), 0);
 }
+
+#[gpui_kit::test]
+async fn foreign_archive_member_does_not_block_regular_files(cx: &mut TestAppContext) {
+    use file_explorer_core::clipboard_formats::file_uri;
+    let folders = Folders::new();
+    let member = folders.write("archive.zip").join("inside.txt");
+    let file = folders.write("regular.txt");
+    let (workspace, recorder, cx) = open_recorded(cx, &folders.destination);
+    let list = format!("{}\r\n{}\r\n", file_uri(&member), file_uri(&file));
+    recorder.set_foreign(None, Some(list.into_bytes()), None);
+    cx.simulate_keystrokes("ctrl-v");
+    wait_for_row(&workspace, "regular.txt", cx).await;
+    cx.update(|_, cx| {
+        assert_eq!(
+            workspace
+                .read(cx)
+                .file_operations()
+                .read(cx)
+                .transfers_started(),
+            1
+        )
+    });
+    assert_eq!(
+        fs::read(folders.destination.join("regular.txt")).unwrap(),
+        fs::read(file).unwrap()
+    );
+    assert!(!folders.destination.join("inside.txt").exists());
+}

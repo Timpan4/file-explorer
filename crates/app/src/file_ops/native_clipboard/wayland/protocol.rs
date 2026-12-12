@@ -4,7 +4,7 @@ use file_explorer_core::clipboard_formats::{
 };
 use std::io;
 use std::os::fd::BorrowedFd;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use wayland_client::globals::Global;
 use wayland_client::protocol::{wl_registry, wl_seat};
 use wayland_client::{
@@ -64,6 +64,7 @@ impl Device {
         &self,
         payloads: &ClipboardPayloads,
         generation: u64,
+        marker: &str,
         handle: &QueueHandle<State>,
     ) {
         let mimes = payloads.mime_types();
@@ -73,6 +74,7 @@ impl Device {
                 for mime in mimes {
                     source.offer(mime.into());
                 }
+                source.offer(marker.into());
                 device.set_selection(Some(&source));
             }
             Self::Wlr(manager, device) => {
@@ -80,6 +82,7 @@ impl Device {
                 for mime in mimes {
                     source.offer(mime.into());
                 }
+                source.offer(marker.into());
                 device.set_selection(Some(&source));
             }
         }
@@ -92,15 +95,26 @@ pub(super) enum Offer {
 }
 
 #[derive(Default)]
-struct OfferMimes(AtomicU8);
+struct OfferMimes(AtomicU8, AtomicU64);
 
 impl Offer {
-    pub(super) fn mimes(&self) -> MimeTypes {
-        let data = match self {
+    fn data(&self) -> Option<&OfferMimes> {
+        match self {
             Self::Ext(offer) => offer.data::<OfferMimes>(),
             Self::Wlr(offer) => offer.data::<OfferMimes>(),
-        };
-        MimeTypes(data.map_or(0, |mimes| mimes.0.load(Ordering::Relaxed)))
+        }
+    }
+
+    pub(super) fn generation(&self) -> Option<u64> {
+        let id = self.data()?.1.load(Ordering::Relaxed);
+        (id != 0).then_some(id)
+    }
+
+    pub(super) fn mimes(&self) -> MimeTypes {
+        MimeTypes(
+            self.data()
+                .map_or(0, |mimes| mimes.0.load(Ordering::Relaxed)),
+        )
     }
 
     pub(super) fn receive(&self, mime: Mime, fd: BorrowedFd<'_>) {
@@ -141,8 +155,12 @@ macro_rules! data_control_dispatch {
         }
 
         impl Dispatch<$offer::$offer_ty, OfferMimes> for State {
-            fn event(_: &mut Self, _: &$offer::$offer_ty, event: $offer::Event, mimes: &OfferMimes, _: &Connection, _: &QueueHandle<Self>) {
+            fn event(state: &mut Self, _: &$offer::$offer_ty, event: $offer::Event, mimes: &OfferMimes, _: &Connection, _: &QueueHandle<Self>) {
                 if let $offer::Event::Offer { mime_type } = event {
+                    if mime_type == state.marker && let Some(source) = &state.current_source {
+                        mimes.1.store(source.generation, Ordering::Relaxed);
+                        return;
+                    }
                     let mime = match mime_type.as_str() {
                         GNOME_FILES => Mime::Gnome,
                         URI_LIST => Mime::UriList,

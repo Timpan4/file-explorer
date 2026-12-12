@@ -582,6 +582,7 @@ async fn wayland_clipboard_interoperability(cx: &mut TestAppContext) {
     let peer = std::env::var_os("EXPLORER_TEST_PEER").unwrap();
     let mut server = Helper(
         Command::new(dir.join("seat"))
+            .current_dir(&dir)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
@@ -605,6 +606,12 @@ async fn wayland_clipboard_interoperability(cx: &mut TestAppContext) {
     ] {
         let _owner = Helper(Command::new(&peer).arg(format).spawn().unwrap());
         assert_eq!(signals.next().unwrap().unwrap(), "selected");
+        if format == "gnome" {
+            fs::write(dir.join("reject"), "").unwrap();
+            cx.simulate_keystrokes("home ctrl-x");
+            assert_eq!(signals.next().unwrap().unwrap(), "rejected");
+            fs::remove_file(dir.join("reject")).unwrap();
+        }
         cx.simulate_keystrokes("ctrl-v");
         wait_for_outcome(&workspace, cx).await;
         assert_eq!(fs::read_to_string(files.join(name)).unwrap(), content);

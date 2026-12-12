@@ -1,5 +1,5 @@
 /* Clipboard-only Wayland compositor for the native adapter integration test. */
-#include <assert.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <wayland-server-core.h>
 #include <wlr/types/wlr_data_device.h>
@@ -11,6 +11,11 @@ static struct wlr_seat *seat;
 
 static void select_source(struct wl_listener *listener, void *data) {
     struct wlr_seat_request_set_selection_event *event = data;
+    if (event->source && access("reject", F_OK) == 0) {
+        puts("rejected");
+        fflush(stdout);
+        return;
+    }
     wlr_seat_set_selection(seat, event->source, event->serial);
     if (event->source) {
         puts("selected");
@@ -20,10 +25,17 @@ static void select_source(struct wl_listener *listener, void *data) {
 
 int main(void) {
     struct wl_display *display = wl_display_create();
-    assert(display && wl_display_add_socket(display, "wayland-explorer-test") == 0);
+    if (!display) return 1;
+    if (wl_display_add_socket(display, "wayland-explorer-test") < 0) {
+        wl_display_destroy(display);
+        return 1;
+    }
     seat = wlr_seat_create(display, "test");
-    assert(seat && wlr_ext_data_control_manager_v1_create(display, 1));
-    assert(wlr_data_control_manager_v1_create(display));
+    if (!seat || !wlr_ext_data_control_manager_v1_create(display, 1) ||
+            !wlr_data_control_manager_v1_create(display)) {
+        wl_display_destroy(display);
+        return 1;
+    }
     struct wl_listener selection = {.notify = select_source};
     wl_signal_add(&seat->events.request_set_selection, &selection);
     puts("ready");

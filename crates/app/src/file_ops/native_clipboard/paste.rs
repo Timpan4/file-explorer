@@ -4,7 +4,7 @@ use crate::file_ops::{FileOpsQueue, Job, Pending};
 use crate::pane::{Pane, PaneEvent};
 use file_explorer_core::clipboard_formats::{ClipboardFiles, ClipboardMode, encode};
 use file_explorer_core::{ItemReport, TransferKind, TransferRequest};
-use futures::StreamExt as _;
+use futures::{FutureExt as _, StreamExt as _, channel::oneshot, future::Shared};
 use gpui_kit::{AppContext as _, Context, Task, WeakEntity};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,7 +13,7 @@ use std::sync::Arc;
 pub(in crate::file_ops) struct NativePaste {
     adapter: Arc<dyn Adapter>,
     ownership: Arc<Ownership>,
-    publishing: Option<Source>,
+    publishing: Option<(Source, Shared<oneshot::Receiver<()>>)>,
     offered: Option<Source>,
     next_paste: u64,
     _loss_listener: Option<Task<()>>,
@@ -50,7 +50,7 @@ impl NativePaste {
     fn source(&self, generation: u64) -> Option<&Source> {
         self.offered
             .as_ref()
-            .or(self.publishing.as_ref())
+            .or_else(|| self.publishing.as_ref().map(|(source, _)| source))
             .filter(|source| source.generation == generation)
     }
 }
@@ -77,10 +77,10 @@ impl FileOpsQueue {
             if native.adapter.available() {
                 let payloads = Arc::new(encode(mode, &paths));
                 let source = Source::new(generation, payloads.clone());
-                let confirmed = native.adapter.offer(source.clone(), payloads);
+                let confirmed = native.adapter.offer(source.clone(), payloads).shared();
                 // Immediate Cut + Paste must update the shared payload even
                 // before the compositor acknowledges the new selection.
-                native.publishing = Some(source);
+                native.publishing = Some((source, confirmed.clone()));
                 cx.spawn(async move |queue, cx| {
                     let published = confirmed.await.is_ok();
                     let _ = queue.update(cx, |queue, _| {
@@ -88,9 +88,9 @@ impl FileOpsQueue {
                             && native
                                 .publishing
                                 .as_ref()
-                                .is_some_and(|s| s.generation == generation)
+                                .is_some_and(|(s, _)| s.generation == generation)
                         {
-                            let source = native.publishing.take();
+                            let source = native.publishing.take().map(|(source, _)| source);
                             if published {
                                 native.offered = source;
                             }
@@ -109,6 +109,49 @@ impl FileOpsQueue {
         cx: &mut Context<Self>,
     ) {
         self.discard_lost_selection(cx);
+        // Reserve the queue position while waiting for an actual selection.
+        // A rejected Cut must never move files from the speculative local copy.
+        if let Some(native) = &mut self.native
+            && let Some((source, confirmation)) = &native.publishing
+        {
+            let generation = source.generation;
+            let confirmation = confirmation.clone();
+            let id = native.next_paste;
+            native.next_paste += 1;
+            self.pending.push_back(Pending::Paste(id));
+            cx.spawn(async move |queue, cx| {
+                let _ = confirmation.await;
+                queue
+                    .update(cx, |queue, cx| {
+                        queue.discard_lost_selection(cx);
+                        if queue.clipboard.read(cx).generation() != generation {
+                            queue.fill_paste(id, None, cx);
+                        } else {
+                            queue.dispatch_paste(id, destination, pane, cx);
+                        }
+                    })
+                    .ok();
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+        let id = self.native.as_mut().map_or(0, |native| {
+            let id = native.next_paste;
+            native.next_paste += 1;
+            id
+        });
+        self.pending.push_back(Pending::Paste(id));
+        self.dispatch_paste(id, destination, pane, cx);
+    }
+
+    fn dispatch_paste(
+        &mut self,
+        id: u64,
+        destination: PathBuf,
+        pane: WeakEntity<Pane>,
+        cx: &mut Context<Self>,
+    ) {
         if self.clipboard.read(cx).has_contents() {
             if let Some((kind, sources, cut)) = self
                 .clipboard
@@ -131,31 +174,26 @@ impl FileOpsQueue {
                 {
                     source.set_payloads(None);
                 }
-                self.push(job, cx);
+                self.fill_paste(id, Some(job), cx);
+            } else {
+                self.fill_paste(id, None, cx);
             }
             return;
         }
 
-        let Some(native) = &mut self.native else {
+        let Some(native) = self.native.as_ref().filter(|n| n.adapter.available()) else {
+            self.fill_paste(id, None, cx);
             return;
         };
-        if !native.adapter.available() {
-            return;
-        }
         let adapter = native.adapter.clone();
-        let id = native.next_paste;
-        native.next_paste += 1;
-        // Hold this paste's place now, so a transfer requested while the
-        // clipboard is read still runs after it.
-        self.pending.push_back(Pending::Paste(id));
         let read = cx.background_spawn(async move {
             let files = read_files(adapter.as_ref()).await?;
-            if let Some(files) = &files {
-                for path in &files.paths {
-                    file_explorer_fs::transfer::check_source(path).map_err(|error| {
-                        io::Error::other(format!("{}: {error}", path.display()))
-                    })?;
-                }
+            // The transfer runner reports invalid items individually for mixed selections.
+            if let Some(files) = &files
+                && let [path] = files.paths.as_slice()
+            {
+                file_explorer_fs::transfer::check_source(path)
+                    .map_err(|error| io::Error::other(format!("{}: {error}", path.display())))?;
             }
             Ok(files)
         });

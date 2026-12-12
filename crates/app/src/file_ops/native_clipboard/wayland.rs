@@ -223,7 +223,7 @@ fn run(state: &mut State, wake: &OwnedFd, commands: mpsc::Receiver<Command>) -> 
                         let generation = source.generation;
                         state.offer(source, &initial, &handle);
                         state.publishing = Some((generation, Instant::now() + READ_TIMEOUT, reply));
-                        display.sync(&handle, Sync::Published(generation));
+                        display.sync(&handle, Sync::OfferBarrier(generation));
                     }
                     Command::Read {
                         request,
@@ -306,6 +306,7 @@ struct State {
     selection: Option<Offer>,
     selection_version: u64,
     current_source: Option<Source>,
+    marker: String,
     publishing: Option<(u64, Instant, oneshot::Sender<()>)>,
     ownership: Arc<Ownership>,
     writers: pipe_io::TransferSlots,
@@ -322,6 +323,7 @@ impl State {
             selection: None,
             selection_version: 0,
             current_source: None,
+            marker: String::new(),
             publishing: None,
             ownership,
             writers: pipe_io::TransferSlots::default(),
@@ -333,12 +335,22 @@ impl State {
             previous.destroy();
         }
         self.selection_version += 1;
+        if self.publishing.is_none()
+            && let Some(source) = &self.current_source
+            && self.selection.as_ref().and_then(Offer::generation) != Some(source.generation)
+        {
+            self.cancelled(source.generation);
+        }
     }
 
     fn offer(&mut self, source: Source, initial: &ClipboardPayloads, handle: &QueueHandle<Self>) {
-        self.select(None);
+        use std::hash::{BuildHasher as _, RandomState};
         if let Some(device) = &self.device {
-            device.offer(initial, source.generation, handle);
+            // A sync alone cannot distinguish rejection from acceptance. Only
+            // the compositor's selection with our per-offer marker confirms it.
+            let nonce = RandomState::new().hash_one(source.generation);
+            self.marker = format!("application/x-file-explorer-selection-{nonce:016x}");
+            device.offer(initial, source.generation, &self.marker, handle);
             self.current_source = Some(source);
         }
     }
@@ -368,7 +380,7 @@ impl State {
         let Some(offer) = self
             .selection
             .as_ref()
-            .filter(|_| self.current_source.is_none())
+            .filter(|offer| offer.generation().is_none())
         else {
             return Ok(None);
         };
@@ -389,7 +401,7 @@ impl State {
 }
 
 enum Sync {
-    Published(u64),
+    OfferBarrier(u64),
     Registry,
     Device,
 }
@@ -433,14 +445,18 @@ impl Dispatch<wl_callback::WlCallback, Sync> for State {
         match sync {
             Sync::Registry => state.registry_ready = true,
             Sync::Device => state.ready = true,
-            Sync::Published(generation) => {
+            Sync::OfferBarrier(generation) => {
                 if state
                     .publishing
                     .as_ref()
                     .is_some_and(|(id, _, _)| id == generation)
                     && let Some((_, _, reply)) = state.publishing.take()
                 {
-                    let _ = reply.send(());
+                    if state.selection.as_ref().and_then(Offer::generation) == Some(*generation) {
+                        let _ = reply.send(());
+                    } else {
+                        state.cancelled(*generation);
+                    }
                 }
             }
         }
