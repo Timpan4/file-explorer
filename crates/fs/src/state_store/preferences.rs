@@ -8,7 +8,6 @@ use file_explorer_core::{
     state::{FolderView, Preferences},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::io;
 
 #[derive(Serialize, Deserialize)]
@@ -35,12 +34,28 @@ struct Stored {
     media: bool,
     #[serde(default = "enabled")]
     disk_thumbnails: bool,
-    #[serde(default)]
-    shortcuts: BTreeMap<String, String>,
-    #[serde(default)]
-    layouts: BTreeMap<String, serde_json::Value>,
+    #[serde(default = "empty_map")]
+    shortcuts: serde_json::Value,
+    #[serde(default = "empty_map")]
+    layouts: serde_json::Value,
     #[serde(default, deserialize_with = "super::optional_rows")]
     folders: Vec<serde_json::Value>,
+}
+
+fn empty_map() -> serde_json::Value {
+    serde_json::Value::Object(Default::default())
+}
+
+fn entries(
+    value: serde_json::Value,
+    skipped: &mut usize,
+) -> serde_json::Map<String, serde_json::Value> {
+    if let serde_json::Value::Object(entries) = value {
+        entries
+    } else {
+        *skipped += 1;
+        Default::default()
+    }
 }
 
 fn decode(data: Stored) -> io::Result<(Preferences, usize)> {
@@ -51,10 +66,16 @@ fn decode(data: Stored) -> io::Result<(Preferences, usize)> {
         git: data.git,
         media: data.media,
         disk_thumbnails: data.disk_thumbnails,
-        shortcuts: data.shortcuts,
         ..Preferences::default()
     };
-    for (name, layout) in data.layouts {
+    for (action, shortcut) in entries(data.shortcuts, &mut skipped) {
+        if let serde_json::Value::String(shortcut) = shortcut {
+            settings.shortcuts.insert(action, shortcut);
+        } else {
+            skipped += 1;
+        }
+    }
+    for (name, layout) in entries(data.layouts, &mut skipped) {
         match serde_json::from_value(layout)
             .map_err(io::Error::from)
             .and_then(decode_session)
@@ -118,9 +139,9 @@ pub fn save_preferences(locations: &Locations, preferences: &Preferences) -> Res
         git: preferences.git,
         media: preferences.media,
         disk_thumbnails: preferences.disk_thumbnails,
-        shortcuts: preferences.shortcuts.clone(),
+        shortcuts: serde_json::to_value(&preferences.shortcuts).map_err(io::Error::from)?,
         folders,
-        layouts,
+        layouts: serde_json::Value::Object(layouts),
     };
     save(&path, stored, decode).map_err(|error| save_error(&path, error))
 }
@@ -132,6 +153,31 @@ mod tests {
         PanelSnapshot, SessionSnapshot, TabSnapshot,
         layout::{PanelLayout, SplitAxis},
     };
+    #[test]
+    fn damaged_maps_never_reenable_session_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let loc = super::super::test_locations(dir.path());
+        std::fs::create_dir(&loc.config_dir).unwrap();
+        for shortcuts in [
+            serde_json::json!({"Keep":"ctrl-u","Drop":false}),
+            serde_json::json!(17),
+        ] {
+            let valid = shortcuts.is_object();
+            let data = serde_json::json!({"schema_version":1,"restore_session":false,"git":false,
+                "shortcuts":shortcuts,"layouts":[]});
+            std::fs::write(loc.config_dir.join("settings.json"), data.to_string()).unwrap();
+            let recovered = load_preferences(&loc);
+            assert!(recovered.warning.unwrap().contains("2 invalid"));
+            assert!(!recovered.value.restore_session);
+            assert!(!recovered.value.git);
+            assert_eq!(
+                recovered.value.shortcuts.get("Keep").map(String::as_str),
+                valid.then_some("ctrl-u")
+            );
+            assert!(!recovered.value.shortcuts.contains_key("Drop"));
+        }
+    }
+
     #[test]
     fn settings_round_trip_mixed_axes_locks_shortcuts_and_folder_choices() {
         let dir = tempfile::tempdir().unwrap();

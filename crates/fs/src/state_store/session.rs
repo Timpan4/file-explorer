@@ -229,7 +229,13 @@ pub(super) fn decode_session(
             let dir = tab.dir.and_then(StoredPath::decode)?;
             let mount = if let Some(mount) = tab.mount {
                 let root = mount.root.decode()?;
-                if !dir.starts_with(&root) || root.parent().is_none() {
+                if !dir.starts_with(&root)
+                    || root.parent().is_none()
+                    || dir
+                        .components()
+                        .chain(root.components())
+                        .any(|part| matches!(part, std::path::Component::ParentDir))
+                {
                     return None;
                 }
                 Some(MountHint {

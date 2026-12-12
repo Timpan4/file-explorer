@@ -109,6 +109,29 @@ mod tests {
     }
 
     #[test]
+    fn parent_components_do_not_escape_a_restored_mount() {
+        use file_explorer_core::state::MountHint;
+        let temp = tempfile::tempdir().unwrap();
+        let loc = test_locations(temp.path());
+        let mut primary = window("/safe");
+        for (root, path) in [
+            ("/drive", "/drive/../other"),
+            ("/drive/../alias", "/drive/../alias/leaf"),
+        ] {
+            let mut tab = window(path).panels[0].tabs[0].clone();
+            tab.mount = Some(MountHint {
+                root: root.into(),
+                uuid: Some("same-id".into()),
+            });
+            primary.panels[0].tabs.push(tab);
+        }
+        save_windows(&loc, &[primary]).unwrap();
+        let loaded = load_windows(&loc);
+        assert!(loaded.warning.unwrap().contains("2 invalid"));
+        assert_eq!(loaded.value, [window("/safe")]);
+    }
+
+    #[test]
     fn malformed_mount_and_viewport_are_confined_to_the_affected_tabs() {
         let root = tempfile::tempdir().unwrap();
         let loc = test_locations(root.path());

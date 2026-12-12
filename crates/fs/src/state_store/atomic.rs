@@ -1,6 +1,5 @@
 use super::LoadOutcome;
 use crate::FsError;
-use crate::transfer::publish::rename_noreplace;
 use serde::{Deserialize, Serialize, de, de::DeserializeOwned};
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, RandomState};
@@ -79,7 +78,7 @@ pub(super) fn load<D: DeserializeOwned, T: Default>(
             value,
             warning: (dropped > 0).then(|| {
                 format!(
-                    "Some paths in {} could not be restored ({dropped} invalid entries)",
+                    "Some data in {} could not be restored ({dropped} invalid entries)",
                     path.display(),
                 )
             }),
@@ -182,7 +181,9 @@ fn preserve_corrupt(path: &Path) -> io::Result<()> {
     let mut name = path.as_os_str().to_os_string();
     name.push(format!(".corrupt-{seconds}"));
     let backup = PathBuf::from(name);
-    rename_noreplace(path, &backup).map_err(|error| {
+    // Do not move the primary away during the gap before publishing. Revoking
+    // permission or losing power must leave it available to other readers.
+    fs::hard_link(path, &backup).map_err(|error| {
         io::Error::new(
             error.kind(),
             format!("could not preserve it as {}: {error}", backup.display()),
@@ -202,6 +203,27 @@ pub(super) fn save_error(path: &Path, error: io::Error) -> FsError {
 mod tests {
     use super::*;
     use crate::WritePermit;
+
+    #[test]
+    fn revoking_after_preservation_leaves_the_primary_and_backup() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("session.json");
+        let previous = br#"{"windows":["recoverable"],"panels":null}"#;
+        fs::write(&path, previous).unwrap();
+        let permit = WritePermit::default();
+        assert!(permit.publish(|| preserve_corrupt(&path)).unwrap());
+        permit.revoke();
+        assert!(!permit.publish(|| fs::write(&path, b"new")).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), previous);
+        let files = fs::read_dir(root.path())
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(files.len(), 2);
+        for file in files {
+            assert_eq!(fs::read(file.path()).unwrap(), previous);
+        }
+    }
 
     #[test]
     fn revocation_after_serialization_starts_prevents_publication() {
