@@ -69,7 +69,7 @@ impl Workspace {
                         .pl(px(SIDEBAR_INDENT))
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child("No bookmarks (Ctrl+B)"),
+                        .child("No bookmarks"),
                 )
             })
             .when(open, |el| {

@@ -43,6 +43,7 @@ enum Walk {
 pub struct Search {
     indexed: Option<indexed::Session>,
     root: PathBuf,
+    pub(crate) can_index_here: bool,
     home: PathBuf,
     input: Entity<InputState>,
     include_ignored: bool,
@@ -117,6 +118,7 @@ impl Search {
         ];
         let mut search = Self {
             indexed: manager.map(|m| indexed::Session::new(m, cx)),
+            can_index_here: true,
             root,
             home,
             input,
@@ -586,17 +588,24 @@ impl Render for Search {
             let manager = session.manager.read(cx);
             (manager.running() || manager.failed).then(|| (manager.status.clone(), manager.failed))
         });
-        let rebuild = self.indexed.as_ref().map(|session| {
-            let running = session.manager.read(cx).running();
-            self.render_toggle(
-                "search-rebuild",
-                if running { "Stop" } else { "Index here" },
-                "Update the current folder index or stop indexing   Alt+R",
-                running,
-                cx,
-                Self::refresh_index,
-            )
-        });
+        let rebuild = self
+            .indexed
+            .as_ref()
+            .filter(|session| {
+                let state = session.manager.read(cx);
+                state.running_token().is_some() || (!state.running() && self.can_index_here)
+            })
+            .map(|session| {
+                let running = session.manager.read(cx).running();
+                self.render_toggle(
+                    "search-rebuild",
+                    if running { "Stop" } else { "Index here" },
+                    "Update the current folder index or stop indexing   Alt+R",
+                    running,
+                    cx,
+                    Self::refresh_index,
+                )
+            });
         let theme = cx.theme();
         let glass = Glass::of(cx);
         overlay::frame(
@@ -653,6 +662,8 @@ impl Render for Search {
                                 )
                                 .child(if let Some((message, _)) = progress {
                                     message
+                                } else if self.indexed.is_some() && !self.can_index_here {
+                                    "All indexes".to_owned()
                                 } else if self.indexed.is_some() {
                                     format!("All indexes    ·    Here  {root}")
                                 } else {

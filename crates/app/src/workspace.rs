@@ -107,6 +107,7 @@ pub struct Workspace {
     recent: RecentFolders,
     overlay: Option<overlays::Overlay>,
     index_lookup: Option<Task<()>>,
+    permission_read: Option<Task<()>>,
     batch_rename: batch_rename::BatchRename,
     /// The right-hand dock, following the active pane. `None` while hidden.
     inspector: Option<Entity<Inspector>>,
@@ -221,6 +222,7 @@ impl Workspace {
             recent: RecentFolders::default(),
             overlay: None,
             index_lookup: None,
+            permission_read: None,
             batch_rename: batch_rename::BatchRename::default(),
             inspector: None,
             clipboard,

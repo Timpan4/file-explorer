@@ -56,6 +56,29 @@ fn concurrent_snapshots_keep_the_previous_generation_until_commit() {
         Err(FsError::Cancelled)
     ));
     let old = reader(&index.path(&dir)).unwrap();
+    // A freshly opened reader must see only the last committed generation.
+    for i in 0..5000 {
+        File::create(dir.join(i.to_string())).unwrap();
+    }
+    let cancel = Arc::<CancelFlag>::default();
+    let result = index.rebuild(&dir, cancel.clone(), |_| {
+        let live = index
+            .query("original", Default::default(), Arc::default())
+            .unwrap();
+        assert_eq!(live.hits.len(), 1);
+        assert_eq!(live.roots[0].count, 1);
+        cancel.store(true, Ordering::Release);
+    });
+    assert!(matches!(result, Err(FsError::Cancelled)));
+    assert!(cancel.load(Ordering::Acquire));
+    assert_eq!(
+        index
+            .query("original", Default::default(), Arc::default())
+            .unwrap()
+            .hits
+            .len(),
+        1
+    );
     index.rebuild(&dir, Arc::default(), |_| {}).unwrap();
     assert_eq!(
         lookup(
@@ -213,7 +236,11 @@ fn a_replaced_cache_does_not_receive_a_locked_build() {
     for i in 0..5000 {
         File::create(dir.join(i.to_string())).unwrap();
     }
+    let mut replaced = false;
     let result = index.rebuild(&dir, Arc::default(), |_| {
+        if std::mem::replace(&mut replaced, true) {
+            return;
+        }
         fs::rename(&index.directory, temp.path().join("old")).unwrap();
         fs::create_dir(&index.directory).unwrap();
     });
@@ -223,6 +250,7 @@ fn a_replaced_cache_does_not_receive_a_locked_build() {
             .to_string()
             .contains("index directory changed")
     );
+    assert!(replaced);
     assert!(fs::read_dir(index.directory).unwrap().next().is_none());
 }
 
@@ -234,12 +262,35 @@ fn temporarily_unreadable_snapshot_is_retryable() {
     }
     let temp = tempfile::tempdir().unwrap();
     let index = Index::new(temp.path());
-    fs::create_dir(&index.directory).unwrap();
-    let path = index.path(Path::new("/offline"));
-    fs::write(&path, b"unreadable").unwrap();
+    let dir = temp.path().join("tree");
+    fs::create_dir(&dir).unwrap();
+    index.rebuild(&dir, Arc::default(), |_| {}).unwrap();
+    let path = index.path(&dir);
     fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
     let result = index.query("", Default::default(), Arc::default()).unwrap();
     assert_eq!(result.failed, 1);
     assert!(result.errors[0].contains("Retry later"));
     assert!(result.unavailable.is_empty());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        index
+            .query("", Default::default(), Arc::default())
+            .unwrap()
+            .roots
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn readable_non_index_is_reported_as_an_invalid_snapshot() {
+    let temp = tempfile::tempdir().unwrap();
+    let index = Index::new(temp.path());
+    fs::create_dir(&index.directory).unwrap();
+    let db = Connection::open(index.path(Path::new("/offline"))).unwrap();
+    for sql in ["CREATE TABLE something(x)", "CREATE TABLE info(root BLOB)"] {
+        db.execute_batch(sql).unwrap();
+        let report = index.query("", Default::default(), Arc::default()).unwrap();
+        assert_eq!(report.unavailable.len(), 1);
+    }
 }

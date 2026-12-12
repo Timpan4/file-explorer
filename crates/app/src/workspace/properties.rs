@@ -13,6 +13,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.permission_read.is_some() || self.file_ops.read(cx).is_busy() {
+            return;
+        }
         let pane = self.active_pane(cx);
         let state = pane.read(cx);
         if state.selection().len() > 1 || state.active_archive_entry().is_some() {
@@ -27,9 +30,10 @@ impl Workspace {
         let source = path.clone();
         let expected = displayed.map(|entry| entry.identity);
         let read = cx.background_spawn(async move { Permissions::read_expected(source, expected) });
-        cx.spawn_in(window, async move |this, cx| {
+        self.permission_read = Some(cx.spawn_in(window, async move |this, cx| {
             let result = read.await;
             this.update_in(cx, |this, window, cx| {
+                this.permission_read = None;
                 if this.overlay.is_some()
                     || this.active_pane(cx) != pane
                     || pane.read(cx).selection().len() > 1
@@ -69,8 +73,7 @@ impl Workspace {
                 }
             })
             .ok();
-        })
-        .detach();
+        }));
     }
 
     fn mode_sheet(

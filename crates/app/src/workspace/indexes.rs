@@ -4,6 +4,13 @@ use super::{
 };
 use crate::search::{IndexAction, IndexManager};
 
+struct CatalogRead(Arc<file_explorer_fs::CancelFlag>);
+impl Drop for CatalogRead {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 fn presets(current: PathBuf, home: PathBuf) -> Vec<PathBuf> {
     let mut actions = Vec::new();
     for dir in [current, home, PathBuf::from("/")] {
@@ -48,17 +55,36 @@ impl Workspace {
             );
             return;
         }
+        if state.running() {
+            self.sheet(
+                state.status.clone(),
+                Content::Choices(vec!["Dismiss".into()]),
+                window,
+                cx,
+                |_, _, _, _| {},
+            );
+            return;
+        }
         let index = state.index.clone();
         let folder = self.active_pane(cx).read(cx).dir().to_path_buf();
+        let cancel = Arc::<file_explorer_fs::CancelFlag>::default();
+        let guard = CatalogRead(cancel.clone());
         let listing =
-            cx.background_spawn(async move { index.query("", Default::default(), Arc::default()) });
+            cx.background_spawn(async move { index.query("", Default::default(), cancel) });
         self.index_lookup = Some(cx.spawn_in(window, async move |this, cx| {
+            let _guard = guard;
             let catalog = listing.await;
             this.update_in(cx, |this, window, cx| {
                 if this.overlay.is_some() || this.active_pane(cx).read(cx).dir() != folder {
                     return;
                 }
-                let roots = presets(folder, file_explorer_fs::home_dir());
+                let home = file_explorer_fs::home_dir();
+                let root = if this.active_pane(cx).read(cx).is_inside_archive() {
+                    home.clone()
+                } else {
+                    folder
+                };
+                let roots = presets(root, home);
                 let mut labels = roots
                     .iter()
                     .map(|root| {

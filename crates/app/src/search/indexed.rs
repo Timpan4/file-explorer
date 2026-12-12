@@ -23,6 +23,7 @@ pub fn install_index(cache: &Path, cx: &mut App) {
 }
 
 struct Job {
+    stoppable: bool,
     cancel: Arc<CancelFlag>,
     _task: Task<()>,
 }
@@ -49,7 +50,10 @@ impl IndexManager {
         self.job.is_some()
     }
     pub fn running_token(&self) -> Option<Arc<CancelFlag>> {
-        self.job.as_ref().map(|job| job.cancel.clone())
+        self.job
+            .as_ref()
+            .filter(|j| j.stoppable)
+            .map(|job| job.cancel.clone())
     }
     pub fn stop_if_current(&mut self, token: &Arc<CancelFlag>, cx: &mut Context<Self>) {
         if self
@@ -61,7 +65,9 @@ impl IndexManager {
         }
     }
     pub fn stop(&mut self, cx: &mut Context<Self>) {
-        if let Some(job) = &self.job {
+        if let Some(job) = &self.job
+            && job.stoppable
+        {
             job.cancel.store(true, Ordering::Relaxed);
             self.status = "Stopping index update…".into();
             cx.notify();
@@ -76,7 +82,8 @@ impl IndexManager {
         let cancel = Arc::<CancelFlag>::default();
         let stop = cancel.clone();
         self.failed = false;
-        self.status = if !matches!(action, IndexAction::Refresh(_)) {
+        let stoppable = matches!(action, IndexAction::Refresh(_));
+        self.status = if !stoppable {
             "Removing index…"
         } else {
             "Indexing… "
@@ -102,13 +109,17 @@ impl IndexManager {
             drop(sender);
             result
         });
-        let cancelled = cancel.clone();
         let task = cx.spawn(async move |this, cx| {
             use futures::StreamExt as _;
             while let Some(count) = receiver.next().await {
                 if this
                     .update(cx, |this, cx| {
-                        this.status = format!("Indexing… {count}");
+                        if this
+                            .running_token()
+                            .is_some_and(|stop| !stop.load(Ordering::Relaxed))
+                        {
+                            this.status = format!("Indexing… {count}");
+                        }
                         cx.notify();
                     })
                     .is_err()
@@ -118,13 +129,13 @@ impl IndexManager {
             }
             let result = worker.await;
             this.update(cx, |this, cx| {
-                this.failed = result.is_err() && !cancelled.load(Ordering::Relaxed);
+                this.failed = result.is_err() && !matches!(&result, Err(FsError::Cancelled));
                 this.status = match result {
                     Ok(Some(summary)) => {
                         format!("{} indexed · {} skipped", summary.count, summary.skipped)
                     }
                     Ok(None) => "Index removed".into(),
-                    Err(_) if cancelled.load(Ordering::Relaxed) => "Index update stopped".into(),
+                    Err(FsError::Cancelled) => "Index update stopped".into(),
                     Err(error) => format!("Cannot update {label}. {error}"),
                 };
                 this.job = None;
@@ -134,6 +145,7 @@ impl IndexManager {
             .ok();
         });
         self.job = Some(Job {
+            stoppable,
             cancel,
             _task: task,
         });
@@ -181,7 +193,7 @@ impl Search {
         session.manager.update(cx, |manager, cx| {
             if manager.running() {
                 manager.stop(cx);
-            } else {
+            } else if self.can_index_here {
                 manager.start(IndexAction::Refresh(self.root.clone()), cx);
             }
         });

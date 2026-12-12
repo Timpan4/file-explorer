@@ -62,6 +62,9 @@ pub struct Results {
 }
 
 fn sql(error: rusqlite::Error) -> FsError {
+    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) {
+        return FsError::Cancelled;
+    }
     io::Error::other(error).into()
 }
 
@@ -100,6 +103,14 @@ fn path_from_row(bytes: Vec<u8>) -> PathBuf {
 }
 
 fn summary(db: &Connection) -> Result<Summary, FsError> {
+    let columns:i64=db.query_row("SELECT count(*) FROM pragma_table_info('info') WHERE name IN ('version','root','count','skipped','updated')",[],|row|row.get(0)).map_err(sql)?;
+    if columns != 5 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing or incompatible index metadata",
+        )
+        .into());
+    }
     db.query_row(
         "SELECT root, count, skipped, updated FROM info WHERE version=1",
         [],

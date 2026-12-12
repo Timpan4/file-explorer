@@ -45,6 +45,8 @@ struct Trash {
     scroll: UniformListScrollHandle,
     confirming: bool,
     _queue: Subscription,
+    _finished: Subscription,
+    read: Option<Task<()>>,
 }
 impl EventEmitter<OverlayEvent> for Trash {}
 
@@ -53,7 +55,33 @@ impl Trash {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let subscription = cx.observe(&queue, |_, _, cx| cx.notify());
-        cx.spawn(async move |this, cx| {
+        let finished = cx.subscribe(&queue, |this, _, _: &crate::file_ops::Finished, cx| {
+            this.reload(cx)
+        });
+        let mut browser = Self {
+            focus,
+            queue,
+            items: Vec::new(),
+            purgeable: 0,
+            message: Some("Reading Trash…".into()),
+            selected: None,
+            scroll: UniformListScrollHandle::new(),
+            confirming: false,
+            _queue: subscription,
+            _finished: finished,
+            read: None,
+        };
+        browser.reload(cx);
+        browser
+    }
+
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        self.items.clear();
+        self.purgeable = 0;
+        self.selected = None;
+        self.confirming = false;
+        self.message = Some("Reading Trash…".into());
+        self.read = Some(cx.spawn(async move |this, cx| {
             let result = cx.background_spawn(async { trash_entries() }).await;
             this.update(cx, |this, cx| {
                 match result {
@@ -76,19 +104,9 @@ impl Trash {
                 cx.notify();
             })
             .ok();
-        })
-        .detach();
-        Self {
-            focus,
-            queue,
-            items: Vec::new(),
-            purgeable: 0,
-            message: Some("Reading Trash…".into()),
-            selected: None,
-            scroll: UniformListScrollHandle::new(),
-            confirming: false,
-            _queue: subscription,
-        }
+        }));
+
+        cx.notify();
     }
 
     fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -224,6 +242,7 @@ impl Render for Trash {
                                 .child(
                                     Button::new("confirm-empty")
                                         .small()
+                                        .disabled(busy)
                                         .label("Delete permanently   Ctrl+Enter")
                                         .on_click(cx.listener(|this, _, _, cx| this.empty(cx))),
                                 ),

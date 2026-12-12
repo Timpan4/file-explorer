@@ -90,6 +90,7 @@ impl Workspace {
             return;
         }
         let root = pane.dir().to_path_buf();
+        let can_index_here = pane.has_complete_listing() && !pane.is_inside_archive();
         let query = self
             .overlay
             .as_ref()
@@ -99,14 +100,16 @@ impl Workspace {
             self.overlay = None;
         }
         let opened = self.toggle_overlay(window, cx, move |window, cx| {
-            Search::build(
+            let mut search = Search::build(
                 root,
                 file_explorer_fs::home_dir(),
                 manager,
                 query.unwrap_or_default(),
                 window,
                 cx,
-            )
+            );
+            search.can_index_here = can_index_here;
+            search
         });
         if let Some(search) = opened {
             let subscription = cx.subscribe_in(&search, window, Self::on_search_event);

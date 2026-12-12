@@ -60,38 +60,55 @@ impl Workspace {
         }
         let bookmarks = self.bookmarks.clone();
         let isolate = cx.has_global::<crate::devices::Enabled>();
-        let task = cx.background_spawn(crate::pane::read_location(isolate, move || {
-            Ok(persistence::unavailable_bookmarks(&bookmarks))
-        }));
+        let executor = cx.background_executor().clone();
+        self.bookmark_refresh_error = None;
+        let present: HashSet<_> = bookmarks.iter().map(|b| b.path.as_os_str()).collect();
+        self.unavailable_bookmarks
+            .retain(|p| present.contains(p.as_os_str()));
         self.bookmark_probe = Some(cx.spawn(async move |this, cx| {
-            let result = task.await;
-            this.update(cx, |this, cx| {
-                match result {
-                    Ok(unavailable) => {
-                        this.merge_bookmark_status(unavailable);
-                        this.bookmark_refresh_error = None;
-                    }
-                    Err(error) => {
-                        this.bookmark_refresh_error =
-                            Some(format!("Cannot check bookmarks. {error}"))
-                    }
+            use futures::StreamExt as _;
+            let mut probes = futures::stream::iter(bookmarks)
+                .map(|bookmark| {
+                    let name = bookmark.path.as_os_str().to_owned();
+                    let check = executor.spawn(crate::pane::read_location(isolate, move || {
+                        Ok(persistence::bookmark_available(&bookmark.path))
+                    }));
+                    async move { (name, check.await) }
+                })
+                .buffer_unordered(4);
+            while let Some((path, result)) = probes.next().await {
+                if this
+                    .update(cx, |ws, cx| {
+                        if ws.bookmark_overrides.contains(&path) {
+                            return;
+                        }
+                        match result {
+                            Ok(available) => ws.apply_bookmark_probe(path, available),
+                            Err(error) => {
+                                ws.bookmark_refresh_error =
+                                    Some(format!("Cannot check bookmarks. {error}"))
+                            }
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
                 }
-                cx.notify();
-            })
-            .ok();
+            }
         }));
     }
 
     // An explicit open may finish while another bookmark stalls the bulk scan.
-    pub(super) fn merge_bookmark_status(&mut self, mut unavailable: HashSet<OsString>) {
-        for path in self.bookmark_overrides.drain() {
-            if self.unavailable_bookmarks.contains(&path) {
-                unavailable.insert(path);
-            } else {
-                unavailable.remove(&path);
-            }
+    pub(super) fn apply_bookmark_probe(&mut self, path: OsString, available: bool) {
+        if self.bookmark_overrides.contains(&path) {
+            return;
         }
-        self.unavailable_bookmarks = unavailable;
+        if available {
+            self.unavailable_bookmarks.remove(&path);
+        } else {
+            self.unavailable_bookmarks.insert(path);
+        }
     }
 
     pub(super) fn open_bookmark(
