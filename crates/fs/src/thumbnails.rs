@@ -1,5 +1,7 @@
 //! Bounded image thumbnails for the grid view.
 
+#[cfg(target_os = "linux")]
+mod disk;
 use crate::{CancelFlag, FsError};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use std::collections::VecDeque;
@@ -51,6 +53,16 @@ pub fn generate_thumbnail(
     limits: &ThumbnailLimits,
     cancel: &CancelFlag,
 ) -> Result<Option<ThumbnailImage>, FsError> {
+    generate_cached_thumbnail(None, path, max_edge, limits, cancel)
+}
+
+pub fn generate_cached_thumbnail(
+    cache: Option<&Path>,
+    path: &Path,
+    max_edge: u32,
+    limits: &ThumbnailLimits,
+    cancel: &CancelFlag,
+) -> Result<Option<ThumbnailImage>, FsError> {
     check(cancel)?;
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_file()
@@ -70,13 +82,31 @@ pub fn generate_thumbnail(
     if !opened.is_file() || opened.len() > limits.max_file_bytes {
         return Ok(None);
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cache;
+    #[cfg(target_os = "linux")]
+    let slot = cache.map(|cache| disk::Slot::new(cache, &opened, max_edge, limits));
+    #[cfg(target_os = "linux")]
+    if let Some(slot) = &slot
+        && let Ok(image) = slot.load()
+    {
+        check(cancel)?;
+        return Ok(Some(image));
+    }
     let Some(bytes) = read_bounded(file, limits.max_file_bytes, cancel)? else {
         return Ok(None);
     };
     let Some(format) = image::guess_format(&bytes).ok().filter(supported_format) else {
         return Ok(None);
     };
-    decode(bytes, format, max_edge, limits.max_source_pixels, cancel)
+    let image = decode(bytes, format, max_edge, limits.max_source_pixels, cancel)?;
+    #[cfg(target_os = "linux")]
+    if let (Some(slot), Some(image)) = (slot, &image) {
+        check(cancel)?;
+        // Cache failures must never hide a successfully decoded thumbnail.
+        let _ = slot.store(image);
+    }
+    Ok(image)
 }
 
 fn supported_format(format: &ImageFormat) -> bool {

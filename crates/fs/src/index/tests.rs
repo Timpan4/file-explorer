@@ -1,0 +1,74 @@
+use super::*;
+use std::os::unix::fs::symlink;
+
+#[test]
+fn raw_names_hidden_ignored_and_links_are_respected() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("tree");
+    fs::create_dir_all(dir.join(".private")).unwrap();
+    fs::create_dir_all(dir.join("target")).unwrap();
+    let raw = dir.join(path_from_row(b"alpha-\xff.txt".to_vec()));
+    fs::write(&raw, "contents").unwrap();
+    fs::write(dir.join(".private/ALPHA"), "").unwrap();
+    fs::write(dir.join("target/alpha"), "").unwrap();
+    fs::write(dir.join("the alpha \"test\""), "").unwrap();
+    symlink(&dir, dir.join("loop")).unwrap();
+    let db = Index::new(&temp.path().join("cache"));
+    let info = db.rebuild(&dir, Arc::default(), |_| {}).unwrap();
+    assert_eq!(info.count, 7);
+    let query = |text| {
+        db.query(text, Default::default(), Arc::default())
+            .unwrap()
+            .hits
+    };
+    assert_eq!(query("al")[0].candidate.raw_path, raw);
+    assert_eq!(query("ALPHA").len(), 2);
+    assert_eq!(query("\"test\"").len(), 1);
+    let result = db
+        .query(
+            "alpha",
+            SearchOptions {
+                include_hidden: true,
+                include_ignored: true,
+                max_results: None,
+            },
+            Arc::default(),
+        )
+        .unwrap();
+    assert_eq!(result.hits.len(), 4);
+    assert_eq!(result.hits[0].candidate.file_name.to_lowercase(), "alpha");
+    db.forget(&dir).unwrap();
+    assert!(query("alpha").is_empty());
+}
+
+#[test]
+fn concurrent_snapshots_keep_the_previous_generation_until_commit() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("root");
+    fs::create_dir(&dir).unwrap();
+    let index = Index::new(&temp.path().join("cache"));
+    fs::write(dir.join("original"), "").unwrap();
+    index.rebuild(&dir, Arc::default(), |_| {}).unwrap();
+    fs::remove_file(dir.join("original")).unwrap();
+    fs::write(dir.join("replacement"), "").unwrap();
+    assert!(matches!(
+        index.rebuild(&dir, Arc::new(CancelFlag::new(true)), |_| {}),
+        Err(FsError::Cancelled)
+    ));
+    let old = reader(&index.path(&dir)).unwrap();
+    index.rebuild(&dir, Arc::default(), |_| {}).unwrap();
+    assert_eq!(
+        lookup(&old, &dir, "original", Default::default(), 20)
+            .unwrap()
+            .len(),
+        1
+    );
+    let query = |text| {
+        index
+            .query(text, Default::default(), Arc::default())
+            .unwrap()
+            .hits
+    };
+    assert!(query("original").is_empty());
+    assert_eq!(query("place").len(), 1);
+}

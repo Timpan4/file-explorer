@@ -461,3 +461,25 @@ fn follows_the_active_panel_and_tab(cx: &mut TestAppContext) {
         Some(dir.path().join("notes.txt"))
     );
 }
+
+#[gpui_kit::test]
+async fn checksum_follows_one_entry_and_drops_on_navigation(cx: &mut TestAppContext) {
+    let dir = sample_folder();
+    fs::write(dir.path().join("notes.txt"), "abc").unwrap();
+    let (workspace, cx) = open(cx, dir.path());
+    cx.simulate_keystrokes("down down ctrl-alt-h");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let inspector = workspace.read(cx).inspector().unwrap().read(cx);
+        assert_eq!(
+            inspector.checksum(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+    });
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let inspector = workspace.read(cx).inspector().unwrap().read(cx);
+        assert_eq!(inspector.checksum(), None);
+    });
+}

@@ -602,3 +602,34 @@ async fn copy_and_paste_remain_available_without_a_global(cx: &mut TestAppContex
         "local.txt"
     );
 }
+
+#[gpui_kit::test]
+async fn a_foreign_archive_member_is_refused_before_dispatch(cx: &mut TestAppContext) {
+    let folders = Folders::new();
+    let archive = folders.write("archive.zip");
+    let member = archive.join("inside.txt");
+    let (workspace, recorder, cx) = open_recorded(cx, &folders.destination);
+    let errors = errors(&workspace, cx);
+    let uri = file_explorer_core::clipboard_formats::file_uri(&member);
+    recorder.set_foreign(None, Some(uri.into_bytes()), None);
+    cx.simulate_keystrokes("ctrl-v");
+    cx.run_until_parked();
+    assert!(
+        errors
+            .borrow()
+            .iter()
+            .any(|message| message.contains("archive members are read-only")
+                && message.contains("inside.txt"))
+    );
+    cx.update(|_, cx| {
+        assert_eq!(
+            workspace
+                .read(cx)
+                .file_operations()
+                .read(cx)
+                .transfers_started(),
+            0
+        )
+    });
+    assert_eq!(fs::read_dir(&folders.destination).unwrap().count(), 0);
+}

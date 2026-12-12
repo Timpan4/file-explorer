@@ -27,7 +27,7 @@ use wayland_client::protocol::{wl_callback, wl_registry, wl_seat};
 use wayland_client::{Connection, Dispatch, QueueHandle, delegate_noop};
 
 enum Command {
-    Offer(Source, Arc<ClipboardPayloads>),
+    Offer(Source, Arc<ClipboardPayloads>, oneshot::Sender<()>),
     Read {
         request: ReadRequest,
         deadline: Instant,
@@ -65,7 +65,9 @@ impl WaylandClipboard {
             .spawn(move || {
                 let mut state = State::new(ownership);
                 let result = run(&mut state, &worker_wake, commands);
-                if let Some(source) = state.current_source {
+                if let Some(source) = state.current_source
+                    && state.publishing.is_none()
+                {
                     state.ownership.report_lost(source.generation);
                 }
                 worker_available.store(false, Ordering::Release);
@@ -108,8 +110,12 @@ impl Adapter for WaylandClipboard {
         self.available.load(Ordering::Acquire)
     }
 
-    fn offer(&self, source: Source, initial: Arc<ClipboardPayloads>) -> bool {
-        self.available() && self.send(Command::Offer(source, initial))
+    fn offer(&self, source: Source, initial: Arc<ClipboardPayloads>) -> oneshot::Receiver<()> {
+        let (reply, confirmation) = oneshot::channel();
+        if self.available() {
+            self.send(Command::Offer(source, initial, reply));
+        }
+        confirmation
     }
 
     fn receive(
@@ -213,8 +219,11 @@ fn run(state: &mut State, wake: &OwnedFd, commands: mpsc::Receiver<Command>) -> 
         if state.ready {
             for command in commands.try_iter() {
                 match command {
-                    Command::Offer(source, initial) => {
+                    Command::Offer(source, initial, reply) => {
+                        let generation = source.generation;
                         state.offer(source, &initial, &handle);
+                        state.publishing = Some((generation, Instant::now() + READ_TIMEOUT, reply));
+                        display.sync(&handle, Sync::Published(generation));
                     }
                     Command::Read {
                         request,
@@ -237,7 +246,9 @@ fn run(state: &mut State, wake: &OwnedFd, commands: mpsc::Receiver<Command>) -> 
         let Some(guard) = queue.prepare_read() else {
             continue;
         };
-        let timeout = if state.ready {
+        let timeout = if let Some((_, deadline, _)) = &state.publishing {
+            Some(pipe_io::remaining(*deadline)?)
+        } else if state.ready {
             None
         } else {
             Some(pipe_io::remaining(startup_deadline)?)
@@ -250,7 +261,7 @@ fn run(state: &mut State, wake: &OwnedFd, commands: mpsc::Receiver<Command>) -> 
             Ok(0) => {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "Wayland clipboard setup timed out",
+                    "Wayland clipboard acknowledgment timed out",
                 ));
             }
             Ok(_) => {}
@@ -295,6 +306,7 @@ struct State {
     selection: Option<Offer>,
     selection_version: u64,
     current_source: Option<Source>,
+    publishing: Option<(u64, Instant, oneshot::Sender<()>)>,
     ownership: Arc<Ownership>,
     writers: pipe_io::TransferSlots,
 }
@@ -310,6 +322,7 @@ impl State {
             selection: None,
             selection_version: 0,
             current_source: None,
+            publishing: None,
             ownership,
             writers: pipe_io::TransferSlots::default(),
         }
@@ -337,6 +350,7 @@ impl State {
             .is_some_and(|source| source.generation == generation)
         {
             self.current_source = None;
+            self.publishing = None;
             self.ownership.report_lost(generation);
         }
     }
@@ -375,6 +389,7 @@ impl State {
 }
 
 enum Sync {
+    Published(u64),
     Registry,
     Device,
 }
@@ -418,6 +433,16 @@ impl Dispatch<wl_callback::WlCallback, Sync> for State {
         match sync {
             Sync::Registry => state.registry_ready = true,
             Sync::Device => state.ready = true,
+            Sync::Published(generation) => {
+                if state
+                    .publishing
+                    .as_ref()
+                    .is_some_and(|(id, _, _)| id == generation)
+                    && let Some((_, _, reply)) = state.publishing.take()
+                {
+                    let _ = reply.send(());
+                }
+            }
         }
     }
 }
@@ -474,6 +499,32 @@ mod tests {
             matches!(futures::poll!(&mut read), std::task::Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::TimedOut)
         );
         assert!(reply.is_canceled());
+    }
+
+    #[gpui_kit::test]
+    async fn a_queued_offer_is_not_published_and_a_stopped_worker_releases_waiters(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (sender, commands) = mpsc::channel();
+        let adapter = WaylandClipboard {
+            sender,
+            wake: Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).unwrap()),
+            available: Arc::new(AtomicBool::new(true)),
+            readers: pipe_io::TransferSlots::default(),
+            executor: cx.executor().clone(),
+        };
+        let payloads = Arc::new(encode(ClipboardMode::Copy, &["/sample".into()]));
+        let mut confirmation = adapter.offer(Source::new(1, payloads.clone()), payloads.clone());
+        assert!(futures::poll!(&mut confirmation).is_pending());
+        let Command::Offer(_, _, reply) = commands.try_recv().unwrap() else {
+            panic!("missing offer")
+        };
+        assert!(futures::poll!(&mut confirmation).is_pending());
+        reply.send(()).unwrap();
+        assert_eq!(confirmation.await, Ok(()));
+        let stopped = adapter.offer(Source::new(2, payloads.clone()), payloads);
+        drop(commands);
+        assert!(stopped.await.is_err());
     }
 
     fn receive_gnome(state: &State, generation: u64) -> Vec<u8> {

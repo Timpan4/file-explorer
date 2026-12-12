@@ -307,3 +307,68 @@ fn reveal_selects_the_exact_non_utf8_name_not_its_look_alike(cx: &mut TestAppCon
         assert_eq!(pane.active_target_path(), Some(target.clone()));
     });
 }
+
+#[gpui_kit::test]
+fn search_switches_scope_and_opens_index_management_from_empty_results(cx: &mut TestAppContext) {
+    let (_temp, root) = tree(&["one/needle.txt", "one/other.txt"]);
+    cx.update(|cx| file_explorer::search::install_index(&root.join("cache"), cx));
+    let (workspace, cx) = open(cx, &root.join("one"));
+    cx.simulate_keystrokes("ctrl-alt-f ctrl-alt-i");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("choice-sheet").is_some());
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.simulate_input("needle");
+    cx.run_until_parked();
+    let expected = root.join("one/needle.txt");
+    for key in ["ctrl-shift-f", "ctrl-alt-f"] {
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+        assert_eq!(results(&workspace, cx), std::slice::from_ref(&expected));
+    }
+    cx.simulate_keystrokes("ctrl-alt-f");
+    cx.run_until_parked();
+    assert!(list_focused(&workspace, cx));
+}
+
+#[gpui_kit::test]
+fn indexed_search_refreshes_explicitly_and_reveals_across_roots(cx: &mut TestAppContext) {
+    let (_temp, root) = tree(&["one/needle.txt", "two/other.txt", "one/.secret-needle"]);
+    let cache = root.join("cache");
+    cx.update(|cx| file_explorer::search::install_index(&cache, cx));
+    let (workspace, cx) = open(cx, &root.join("one"));
+    cx.simulate_keystrokes("ctrl-alt-f alt-r");
+    cx.run_until_parked();
+    cx.simulate_input("needle");
+    cx.run_until_parked();
+    assert_eq!(results(&workspace, cx), [root.join("one/needle.txt")]);
+    cx.simulate_keystrokes("alt-h");
+    cx.run_until_parked();
+    assert_eq!(results(&workspace, cx).len(), 2);
+    cx.simulate_keystrokes("escape");
+    let other = root.join("two");
+    cx.update(|window, cx| {
+        let panel = workspace.read(cx).active_panel().clone();
+        panel.update(cx, |p, cx| p.navigate(other, window, cx));
+    });
+    cx.run_until_parked();
+    fs::write(root.join("two/needle.md"), "new").unwrap();
+    cx.simulate_keystrokes("ctrl-alt-f");
+    cx.simulate_input("needle");
+    cx.run_until_parked();
+    assert_eq!(results(&workspace, cx), [root.join("one/needle.txt")]);
+    cx.simulate_keystrokes("alt-r");
+    cx.run_until_parked();
+    assert_eq!(results(&workspace, cx).len(), 2);
+    cx.simulate_input(".txt");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let pane = pane(&workspace, cx);
+    cx.update(|_, cx| {
+        assert_eq!(
+            pane.read(cx).active_target_path(),
+            Some(root.join("one/needle.txt"))
+        )
+    });
+}

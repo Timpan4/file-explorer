@@ -138,6 +138,7 @@ fn refuses_member_actions_before_dispatch(cx: &mut TestAppContext) {
                 Some(expected.as_str())
             );
             assert!(!workspace.file_operations().read(cx).is_busy());
+            assert_eq!(workspace.file_operations().read(cx).transfers_started(), 0);
             assert!(!workspace.overlay_open());
         });
     }
@@ -155,20 +156,13 @@ fn refuses_member_actions_before_dispatch(cx: &mut TestAppContext) {
     });
     keys(cx, "escape end");
     keys(cx, "enter");
-    assert!(
-        recorder.take().is_empty(),
-        "Enter launched an archive member"
-    );
-    workspace.read_with(cx, |workspace, cx| {
-        let expected = format!(
-            "Opening files inside an archive is not supported yet: {}",
-            member.display()
-        );
-        assert_eq!(
-            workspace.active_panel().read(cx).action_error(),
-            Some(expected.as_str())
-        );
-    });
+    let launches = recorder.take();
+    let [file_explorer::DesktopLaunch::Default(copy)] = launches.as_slice() else {
+        panic!("expected a temporary copy")
+    };
+    assert_ne!(copy, &member);
+    assert_eq!(std::fs::read(copy).unwrap(), b"Test fixture.\n");
+    assert!(std::fs::metadata(copy).unwrap().permissions().readonly());
     assert!(cx.debug_bounds("file-row-license.txt").is_some());
     assert_eq!(std::fs::read(&archive).unwrap(), bytes);
     assert_eq!(
@@ -240,6 +234,7 @@ fn external_drop_into_an_archive_folder_is_refused(cx: &mut TestAppContext) {
             Some(expected.as_str())
         );
         assert!(!workspace.file_operations().read(cx).is_busy());
+        assert_eq!(workspace.file_operations().read(cx).transfers_started(), 0);
     });
     assert_eq!(std::fs::read(&archive).unwrap(), bytes);
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), "outside");
@@ -405,4 +400,84 @@ fn a_folder_replaced_by_an_archive_drops_its_folder_sizes(cx: &mut TestAppContex
         );
     });
     assert_eq!(docs_size(&workspace, cx), None);
+}
+
+#[gpui_kit::test]
+async fn zip_and_extract_from_the_list(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().unwrap();
+    let note = temp.path().join("note.txt");
+    std::fs::write(&note, "a note").unwrap();
+    let (workspace, cx, _) = open(cx, temp.path());
+    keys(cx, "home ctrl-alt-z");
+    let queue = cx.update(|_, cx| workspace.read(cx).file_operations().clone());
+    cx.condition(&queue, |q, _| !q.is_busy()).await;
+    cx.run_until_parked();
+    assert!(temp.path().join("note.txt.zip").is_file());
+    keys(cx, "end ctrl-alt-e");
+    cx.condition(&queue, |q, _| !q.is_busy()).await;
+    cx.run_until_parked();
+    assert_eq!(
+        std::fs::read(temp.path().join("note.txt (2)/note.txt")).unwrap(),
+        b"a note"
+    );
+}
+
+#[test]
+fn export_preserves_bodies_for_all_streaming_fixtures() {
+    for format in [Format::Zip, Format::Gzip, Format::Zstd] {
+        let temp = tempfile::tempdir().unwrap();
+        format.write(temp.path());
+        let archive = temp.path().join(format.name());
+        let out = file_explorer_fs::archive::extract(&archive, &Default::default()).unwrap();
+        assert_eq!(
+            std::fs::read(out.join("docs/readme.txt")).unwrap(),
+            b"Archive browsing example.\n"
+        );
+        assert_eq!(
+            std::fs::read(out.join("license.txt")).unwrap(),
+            b"Test fixture.\n"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn dragging_a_virtual_member_onto_a_real_folder_never_dispatches(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, point};
+    let temp = tempfile::tempdir().unwrap();
+    let archive = temp.path().join(Format::Zip.name());
+    let original = Format::Zip.write(temp.path());
+    let destination = temp.path().join("outside");
+    std::fs::create_dir(&destination).unwrap();
+    let (ws, cx, _) = open(cx, &archive);
+    keys(cx, "ctrl-\\");
+    let other = cx.update(|window, cx| {
+        let panel = ws.read(cx).active_panel().clone();
+        panel.update(cx, |p, cx| p.navigate(temp.path().to_owned(), window, cx));
+        panel
+    });
+    cx.run_until_parked();
+    let from = cx.debug_bounds("file-row-license.txt").unwrap().center();
+    let to = cx.debug_bounds("file-row-outside").unwrap().center();
+    let mods = Modifiers::none();
+    cx.simulate_mouse_down(from, MouseButton::Left, mods);
+    cx.simulate_mouse_move(point(from.x + px(20.), from.y), MouseButton::Left, mods);
+    cx.simulate_mouse_move(to, MouseButton::Left, mods);
+    cx.simulate_mouse_up(to, MouseButton::Left, mods);
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let error = other
+            .read(cx)
+            .action_error()
+            .expect("drag reached the destination");
+        assert!(
+            error.contains("license.txt") && error.contains("archive"),
+            "{error}"
+        );
+        assert_eq!(
+            ws.read(cx).file_operations().read(cx).transfers_started(),
+            0
+        );
+    });
+    assert_eq!(std::fs::read(archive).unwrap(), original);
+    assert_eq!(std::fs::read_dir(destination).unwrap().count(), 0);
 }

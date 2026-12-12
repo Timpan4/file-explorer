@@ -4,13 +4,25 @@
 pub mod archive;
 #[cfg(unix)]
 pub mod batch_rename;
+#[cfg(target_os = "linux")]
+pub mod cache;
+pub mod chooser;
 pub mod create_file;
 mod dir_size;
+#[cfg(target_os = "linux")]
+pub mod git;
 pub mod icons;
+#[cfg(target_os = "linux")]
+pub mod index;
 pub mod inspector;
+pub mod launch;
 mod listing;
 mod ops;
 mod places;
+#[cfg(target_os = "linux")]
+pub mod properties;
+#[cfg(target_os = "linux")]
+pub mod recovery;
 pub mod search;
 #[cfg(unix)]
 pub mod state_store;
@@ -21,7 +33,7 @@ mod watch;
 pub use create_file::create_file;
 pub use dir_size::{DirSize, dir_size};
 pub use inspector::{FileInspection, InspectKind, InspectLimits, PreviewContent, inspect};
-pub use listing::{list_directory, read_metadata};
+pub use listing::{carry_verified_sizes, list_directory, read_metadata};
 pub use ops::{create_folder, rename, trash};
 pub use places::{Place, PlaceKind, Usage, home_dir, places, usage};
 pub use search::{SearchOptions, SearchStats, walk_search};
@@ -45,7 +57,7 @@ pub enum FsError {
     Io(std::io::Error),
     Archive {
         path: std::path::PathBuf,
-        reason: String,
+        reason: Box<dyn std::error::Error + Send + Sync>,
     },
     /// The user supplied a name the filesystem would reject or misinterpret.
     InvalidName(&'static str),
@@ -76,6 +88,7 @@ impl std::error::Error for FsError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(error) => Some(error),
+            Self::Archive { reason, .. } => Some(reason.as_ref()),
             _ => None,
         }
     }

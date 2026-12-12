@@ -1,0 +1,228 @@
+//! Explicit filesystem snapshots. Each root has one atomically published SQLite
+//! database. Readers keep using the previous snapshot throughout a rebuild.
+mod build;
+#[cfg(test)]
+mod tests;
+
+use crate::{CancelFlag, FsError, SearchOptions, cache, properties::hex};
+use file_explorer_core::{SearchCandidate, SearchHit, rank_hits};
+use rusqlite::{Connection, OpenFlags, params};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, atomic::Ordering};
+
+#[derive(Clone, Debug)]
+pub struct Index {
+    directory: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Summary {
+    pub root: PathBuf,
+    pub count: usize,
+    pub skipped: usize,
+    pub updated: i64,
+}
+
+#[derive(Default, Debug)]
+pub struct Results {
+    pub hits: Vec<SearchHit>,
+    pub roots: Vec<Summary>,
+    pub failed: usize,
+    pub limited: bool,
+}
+
+fn sql(error: rusqlite::Error) -> FsError {
+    io::Error::other(error).into()
+}
+
+fn check(cancel: &CancelFlag) -> Result<(), FsError> {
+    if cancel.load(Ordering::Relaxed) {
+        Err(FsError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+fn path_from_row(bytes: Vec<u8>) -> PathBuf {
+    std::ffi::OsString::from_vec(bytes).into()
+}
+
+fn summary(db: &Connection) -> Result<Summary, FsError> {
+    db.query_row(
+        "SELECT root, count, skipped, updated FROM info WHERE version=1",
+        [],
+        |row| {
+            Ok(Summary {
+                root: path_from_row(row.get(0)?),
+                count: row.get::<_, u32>(1)? as usize,
+                skipped: row.get::<_, u32>(2)? as usize,
+                updated: row.get(3)?,
+            })
+        },
+    )
+    .map_err(sql)
+}
+
+fn reader(path: &Path) -> Result<Connection, FsError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let db = Connection::open_with_flags(path, flags).map_err(sql)?;
+    db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")
+        .map_err(sql)?;
+    Ok(db)
+}
+
+impl Index {
+    pub fn new(cache: &Path) -> Self {
+        Self {
+            directory: cache.join("indexes"),
+        }
+    }
+
+    fn path(&self, root: &Path) -> PathBuf {
+        let hash = hex(&Sha256::digest(root.as_os_str().as_bytes()));
+        self.directory.join(format!("{hash}.sqlite"))
+    }
+
+    fn exclusive(&self) -> Result<File, FsError> {
+        cache::prepare(&self.directory)?;
+        let dir = File::open(&self.directory)?;
+        dir.try_lock()
+            .map_err(|_| io::Error::other("an index update is already running"))?;
+        Ok(dir)
+    }
+
+    fn databases(&self) -> Result<Vec<PathBuf>, FsError> {
+        let dir = match fs::read_dir(&self.directory) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut files = Vec::new();
+        for entry in dir {
+            let item = entry?;
+            let path = item.path();
+            if path.extension().is_some_and(|ext| ext == "sqlite") && item.file_type()?.is_file() {
+                files.push(path);
+            }
+        }
+        files.sort();
+        Ok(files)
+    }
+
+    pub fn forget(&self, root: &Path) -> Result<(), FsError> {
+        let _lock = self.exclusive()?;
+        fs::remove_file(self.path(root))?;
+        Ok(())
+    }
+
+    /// Prefix search for one or two characters, then substring search over
+    /// normalized paths. The original Unix bytes remain the identity.
+    pub fn query(
+        &self,
+        text: &str,
+        options: SearchOptions,
+        cancel: Arc<CancelFlag>,
+    ) -> Result<Results, FsError> {
+        let mut results = Results::default();
+        let needle = text.trim().to_lowercase();
+        let limit = options.max_results.unwrap_or(500).clamp(1, 5000);
+        let mut candidates = Vec::new();
+        let mut seen = HashSet::new();
+        for path in self.databases()? {
+            check(&cancel)?;
+            let result = (|| {
+                let mut db = reader(&path)?;
+                let info = summary(&db)?;
+                if !info.root.is_absolute() || self.path(&info.root) != path {
+                    return Err(io::Error::other("invalid index root").into());
+                }
+                let stop = cancel.clone();
+                db.progress_handler(2000, Some(move || stop.load(Ordering::Relaxed)))
+                    .map_err(sql)?;
+                let rows = lookup(&db, &info.root, &needle, options, limit + 1)?;
+                Ok::<_, FsError>((info, rows))
+            })();
+            check(&cancel)?;
+            let Ok((info, rows)) = result else {
+                results.failed += 1;
+                continue;
+            };
+            results.roots.push(info);
+            results.limited |= rows.len() > limit;
+            for candidate in rows {
+                if seen.insert(candidate.raw_path.clone()) {
+                    candidates.push(candidate);
+                }
+            }
+        }
+        results.roots.sort_by(|a, b| a.root.cmp(&b.root));
+        check(&cancel)?;
+        results.hits = rank_hits(&needle, &candidates);
+        results.limited |= results.hits.len() > limit;
+        results.hits.truncate(limit);
+        Ok(results)
+    }
+}
+
+fn lookup(
+    db: &Connection,
+    root: &Path,
+    needle: &str,
+    options: SearchOptions,
+    limit: usize,
+) -> Result<Vec<SearchCandidate>, FsError> {
+    let mut found = Vec::new();
+    if needle.is_empty() {
+        return Ok(found);
+    }
+    let prefix = "SELECT raw, directory FROM entries WHERE name>=?1 AND name<?2
+        AND (?3 OR NOT hidden) AND (?4 OR NOT ignored) ORDER BY name LIMIT ?5";
+    let substring="SELECT raw, directory FROM paths JOIN entries ON entries.id=paths.rowid
+        WHERE paths MATCH ?1 AND instr(name,?2)!=1 AND (?3 OR NOT hidden) AND (?4 OR NOT ignored) LIMIT ?5";
+    let upper = format!("{needle}\u{10ffff}");
+    let phrase = format!("\"{}\"", needle.replace('"', "\"\""));
+    for (statement, a, b) in [
+        (prefix, needle, upper.as_str()),
+        (substring, phrase.as_str(), needle),
+    ] {
+        if found.len() >= limit || (statement == substring && needle.chars().count() < 3) {
+            break;
+        }
+        let mut stmt = db.prepare(statement).map_err(sql)?;
+        let mut rows = stmt
+            .query(params![
+                a,
+                b,
+                options.include_hidden,
+                options.include_ignored,
+                (limit - found.len()) as i64
+            ])
+            .map_err(sql)?;
+        while let Some(row) = rows.next().map_err(sql)? {
+            let relative = path_from_row(row.get(0).map_err(sql)?);
+            if relative
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_)))
+            {
+                continue;
+            }
+            let Some(name) = relative.file_name() else {
+                continue;
+            };
+            let raw_path = root.join(&relative);
+            found.push(SearchCandidate {
+                file_name: name.to_string_lossy().into_owned(),
+                rel_path: relative.to_string_lossy().into_owned(),
+                parent_rel: raw_path.parent().unwrap_or(root).display().to_string(),
+                raw_path,
+                is_dir: row.get(1).map_err(sql)?,
+            });
+        }
+    }
+    Ok(found)
+}

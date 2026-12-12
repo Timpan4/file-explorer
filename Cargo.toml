@@ -1,9 +1,13 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/fs", "crates/app"]
+members = ["crates/core", "crates/fs", "crates/app", "crates/drag-icon"]
 # crates/platform-windows is the Tauri-era Windows shell integration. It stays out of the
 # workspace until the Windows port (ADR 0002).
-exclude = ["crates/platform-windows"]
+exclude = ["crates/platform-windows", "vendor/gpui-pre-linux"]
+
+[patch.crates-io]
+# Release 0.3.16 always gives Wayland a null drag icon. See ADR 0012.
+gpui-pre-linux = { path = "vendor/gpui-pre-linux" }
 
 [workspace.package]
 edition = "2024"
@@ -13,7 +17,7 @@ license = "MIT"
 [workspace.dependencies]
 file-explorer-core = { path = "crates/core" }
 file-explorer-fs = { path = "crates/fs" }
-gpui-kit = "=0.12.0"
+gpui-kit = "=0.13.0"
 rustix = "1.1.6"
 
 [profile.release]

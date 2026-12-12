@@ -13,6 +13,7 @@ use std::sync::Arc;
 pub(in crate::file_ops) struct NativePaste {
     adapter: Arc<dyn Adapter>,
     ownership: Arc<Ownership>,
+    publishing: Option<Source>,
     offered: Option<Source>,
     next_paste: u64,
     _loss_listener: Option<Task<()>>,
@@ -39,6 +40,7 @@ impl NativePaste {
         Some(Self {
             adapter,
             ownership,
+            publishing: None,
             offered: None,
             next_paste: 0,
             _loss_listener: loss_listener,
@@ -48,6 +50,7 @@ impl NativePaste {
     fn source(&self, generation: u64) -> Option<&Source> {
         self.offered
             .as_ref()
+            .or(self.publishing.as_ref())
             .filter(|source| source.generation == generation)
     }
 }
@@ -70,12 +73,31 @@ impl FileOpsQueue {
         });
         if let Some(native) = &mut self.native {
             native.offered = None;
+            native.publishing = None;
             if native.adapter.available() {
                 let payloads = Arc::new(encode(mode, &paths));
                 let source = Source::new(generation, payloads.clone());
-                if native.adapter.offer(source.clone(), payloads) {
-                    native.offered = Some(source);
-                }
+                let confirmed = native.adapter.offer(source.clone(), payloads);
+                // Immediate Cut + Paste must update the shared payload even
+                // before the compositor acknowledges the new selection.
+                native.publishing = Some(source);
+                cx.spawn(async move |queue, cx| {
+                    let published = confirmed.await.is_ok();
+                    let _ = queue.update(cx, |queue, _| {
+                        if let Some(native) = &mut queue.native
+                            && native
+                                .publishing
+                                .as_ref()
+                                .is_some_and(|s| s.generation == generation)
+                        {
+                            let source = native.publishing.take();
+                            if published {
+                                native.offered = source;
+                            }
+                        }
+                    });
+                })
+                .detach();
             }
         }
     }
@@ -126,7 +148,17 @@ impl FileOpsQueue {
         // Hold this paste's place now, so a transfer requested while the
         // clipboard is read still runs after it.
         self.pending.push_back(Pending::Paste(id));
-        let read = cx.background_spawn(async move { read_files(adapter.as_ref()).await });
+        let read = cx.background_spawn(async move {
+            let files = read_files(adapter.as_ref()).await?;
+            if let Some(files) = &files {
+                for path in &files.paths {
+                    file_explorer_fs::transfer::check_source(path).map_err(|error| {
+                        io::Error::other(format!("{}: {error}", path.display()))
+                    })?;
+                }
+            }
+            Ok(files)
+        });
         cx.spawn(async move |queue, cx| {
             let result = read.await;
             queue
@@ -202,6 +234,7 @@ impl FileOpsQueue {
             && native.source(generation).is_some()
         {
             native.offered = None;
+            native.publishing = None;
         }
         self.clipboard.update(cx, |clipboard, cx| {
             if clipboard.lose_selection(generation) {

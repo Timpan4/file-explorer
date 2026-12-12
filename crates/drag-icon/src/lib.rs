@@ -1,0 +1,141 @@
+//! A single drag image connecting the Explorer view to GPUI's Wayland handoff.
+#![cfg(target_os = "linux")]
+
+mod paint;
+
+use rustix::fs::{MemfdFlags, memfd_create};
+use std::cell::Cell;
+use std::fs::File;
+use std::io::Write;
+use std::os::fd::AsFd;
+use std::rc::{Rc, Weak};
+use wayland_client::{
+    Dispatch, QueueHandle,
+    protocol::{wl_buffer, wl_compositor, wl_shm, wl_shm_pool, wl_surface},
+};
+
+/// Resolved theme tokens in logical pixels and sRGB.
+pub struct Style {
+    pub scale: f32,
+    pub font_family: String,
+    pub font_size: f32,
+    pub surface: [f32; 4],
+    pub text: [f32; 4],
+    pub border: [f32; 4],
+}
+
+thread_local! {
+    // GPUI has one active drag per UI thread. A drag completed locally
+    // drops its view before the next gesture, so it leaves no live payload.
+    static PENDING: Cell<Weak<Label>> = const { Cell::new(Weak::new()) };
+}
+
+/// Held by the ordinary GPUI drag view. No native resources until handoff.
+pub struct Label {
+    text: String,
+    style: Style,
+    native: Cell<bool>,
+}
+
+impl Label {
+    pub fn prepare(text: String, style: Style) -> Rc<Self> {
+        let label = Rc::new(Self {
+            text,
+            style,
+            native: Cell::new(false),
+        });
+        PENDING.set(Rc::downgrade(&label));
+        label
+    }
+
+    /// The compositor keeps drawing the surface when returning to the
+    /// source window, where GPUI restores its internal drag view.
+    pub fn is_native(&self) -> bool {
+        self.native.get()
+    }
+}
+
+/// Owned by the same data source as the URI list, through finish or cancel.
+pub struct DragIcon {
+    surface: wl_surface::WlSurface,
+    buffer: wl_buffer::WlBuffer,
+    label: Rc<Label>,
+}
+
+impl DragIcon {
+    /// Prepare a buffer before starting a drag. A missing label, unavailable
+    /// font or allocation failure must never prevent dragging the files.
+    pub fn take<State>(
+        compositor: &wl_compositor::WlCompositor,
+        shm: &wl_shm::WlShm,
+        queue: &QueueHandle<State>,
+    ) -> Option<Self>
+    where
+        State: Dispatch<wl_surface::WlSurface, ()>
+            + Dispatch<wl_shm_pool::WlShmPool, ()>
+            + Dispatch<wl_buffer::WlBuffer, ()>
+            + 'static,
+    {
+        let label = PENDING.take().upgrade()?;
+        let (mut image, scale) = paint::render(&label.text, &label.style)?;
+        let mut file = File::from(memfd_create(c"explorer-drag-icon", MemfdFlags::CLOEXEC).ok()?);
+        file.write_all(&image.data().ok()?).ok()?;
+        let length = image.stride().checked_mul(image.height())?;
+        let pool = shm.create_pool(file.as_fd(), length, queue, ());
+        let buffer = pool.create_buffer(
+            0,
+            image.width(),
+            image.height(),
+            image.stride(),
+            wl_shm::Format::Argb8888,
+            queue,
+            (),
+        );
+        pool.destroy();
+        let surface = compositor.create_surface(queue, ());
+        // GPUI requires wl_compositor v3 or newer.
+        surface.set_buffer_scale(scale);
+        Some(Self {
+            surface,
+            buffer,
+            label,
+        })
+    }
+
+    pub fn surface(&self) -> &wl_surface::WlSurface {
+        &self.surface
+    }
+
+    /// Assign the drag role in start_drag before committing the first buffer.
+    pub fn show(&self) {
+        self.surface.attach(Some(&self.buffer), 0, 0);
+        self.surface.damage(0, 0, i32::MAX, i32::MAX);
+        self.surface.commit();
+        self.label.native.set(true);
+    }
+}
+
+impl Drop for DragIcon {
+    fn drop(&mut self) {
+        self.label.native.set(false);
+        self.surface.destroy();
+        self.buffer.destroy();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_local_drag_does_not_leak_its_label() {
+        let a = Label::prepare("first".into(), paint::tests::style(1.));
+        let b = Label::prepare("second".into(), paint::tests::style(1.));
+        let latest = PENDING.take().upgrade().unwrap();
+        assert!(Rc::ptr_eq(&latest, &b));
+        assert!(PENDING.take().upgrade().is_none());
+        assert!(!a.is_native());
+        drop(Label::prepare("local only".into(), paint::tests::style(1.)));
+        assert!(PENDING.take().upgrade().is_none());
+    }
+}

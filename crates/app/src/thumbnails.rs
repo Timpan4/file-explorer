@@ -7,13 +7,16 @@
 //! image must be released from the atlas, which needs to know what was evicted.
 
 use crate::inspector;
-use file_explorer_fs::thumbnails::{ThumbnailKey, ThumbnailLimits, generate_thumbnail};
+use file_explorer_fs::thumbnails::{ThumbnailKey, ThumbnailLimits, generate_cached_thumbnail};
 use file_explorer_fs::{CancelFlag, FsError};
 use gpui_kit::{App, AppContext as _, Context, RenderImage, Subscription, Task};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+
+pub struct DiskCache(pub PathBuf);
+impl gpui_kit::Global for DiskCache {}
 
 /// The inspector's image bounds (16 MiB files, 25 million source pixels), so a file
 /// that previews there also gets a tile thumbnail.
@@ -128,8 +131,13 @@ impl Thumbnails {
         let cancel = self.cancel.clone();
         let path = key.path.clone();
         let max_edge = key.max_edge;
+        let cache = cx
+            .try_global::<DiskCache>()
+            .filter(|_| crate::preferences::current(cx).is_some_and(|p| p.disk_thumbnails))
+            .map(|d| d.0.clone());
         let work = cx.background_spawn(async move {
-            let thumbnail = generate_thumbnail(&path, max_edge, &LIMITS, &cancel)?;
+            let thumbnail =
+                generate_cached_thumbnail(cache.as_deref(), &path, max_edge, &LIMITS, &cancel)?;
             Ok::<_, FsError>(thumbnail.and_then(|thumbnail| {
                 inspector::image::render_image(
                     thumbnail.width,

@@ -8,7 +8,7 @@ pub struct Bookmark {
     pub label: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SavedViewMode {
     Details,
     Grid { tile_px: u16 },
@@ -36,7 +36,17 @@ impl From<SavedViewMode> for ViewMode {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MountHint {
+    pub root: PathBuf,
+    pub uuid: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TabSnapshot {
+    pub mount: Option<MountHint>,
+    /// Top projected entry, independent of list or grid density.
+    pub first_visible: usize,
+    pub locked: bool,
     pub dir: PathBuf,
 }
 
@@ -122,6 +132,7 @@ impl ColumnWidths {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionSnapshot {
+    pub layout: crate::layout::PanelLayout,
     pub panels: Vec<PanelSnapshot>,
     pub active_panel: usize,
     pub sidebar_collapsed: bool,
@@ -129,6 +140,59 @@ pub struct SessionSnapshot {
     pub column_widths: ColumnWidths,
     pub folder_sizes: bool,
     pub pinned_menu_actions: PinnedActions,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderView {
+    pub path: PathBuf,
+    pub mode: SavedViewMode,
+    pub sort: crate::SortSpec,
+    pub hidden: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preferences {
+    pub restore_session: bool,
+    pub remember_views: bool,
+    pub git: bool,
+    pub media: bool,
+    pub disk_thumbnails: bool,
+    pub shortcuts: std::collections::BTreeMap<String, String>,
+    pub layouts: std::collections::BTreeMap<String, SessionSnapshot>,
+    pub folders: Vec<FolderView>,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            restore_session: true,
+            remember_views: true,
+            git: true,
+            media: true,
+            disk_thumbnails: true,
+            shortcuts: Default::default(),
+            layouts: Default::default(),
+            folders: Vec::new(),
+        }
+    }
+}
+
+impl Preferences {
+    pub fn folder(&self, path: &Path) -> Option<&FolderView> {
+        if !self.remember_views {
+            return None;
+        }
+        self.folders.iter().rev().find(|f| f.path == path)
+    }
+
+    pub fn remember(&mut self, view: FolderView) {
+        if !self.remember_views {
+            return;
+        }
+        self.folders.retain(|prev| prev.path != view.path);
+        self.folders.push(view);
+        self.folders.drain(..self.folders.len().saturating_sub(256));
+    }
 }
 
 /// Appends a bookmark unless its exact path is already present.

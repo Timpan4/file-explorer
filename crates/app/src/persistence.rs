@@ -1,11 +1,10 @@
 //! App startup and the background writers for ADR 0005.
 
-use file_explorer_core::state::{Bookmark, SessionSnapshot};
+use file_explorer_core::state::{Bookmark, Preferences, SessionSnapshot};
 use file_explorer_fs::FsError;
-use file_explorer_fs::archive::containing_archive;
 use file_explorer_fs::state_store::{
-    Locations, load_bookmarks, load_session, resolve_existing_ancestor, save_bookmarks,
-    save_session,
+    Locations, load_bookmarks, load_preferences, load_windows, save_bookmarks, save_preferences,
+    save_windows,
 };
 use futures::FutureExt as _;
 use futures::future::Shared;
@@ -14,9 +13,9 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-// Match the input debounce in GPUI Kit's gpui-component 0.12.0 highlighter.
+// Match the input debounce in GPUI Kit's gpui-component 0.13.0 highlighter.
 /// The quiet period before publishing a changed session.
 pub const SESSION_SAVE_DELAY: Duration = Duration::from_millis(150);
 
@@ -31,25 +30,36 @@ pub struct StartupState {
     pub(crate) home: PathBuf,
     pub(crate) cli_dir: Option<PathBuf>,
     pub(crate) session: Option<SessionSnapshot>,
+    pub(crate) additional: Vec<SessionSnapshot>,
+    pub(crate) preferences: Preferences,
     pub(crate) bookmarks: Vec<Bookmark>,
     pub(crate) unavailable: HashSet<OsString>,
     pub(crate) warnings: Vec<String>,
 }
 
 impl StartupState {
+    /// Seed the first pane only when there is no layout to preserve.
+    pub fn start_in(&mut self, dir: Option<PathBuf>) {
+        if self.session.is_none() {
+            self.cli_dir = dir;
+        }
+    }
+
     pub(crate) fn at(home: PathBuf) -> Self {
         Self {
             locations: None,
             home,
             cli_dir: None,
             session: None,
+            additional: Vec::new(),
+            preferences: Preferences::default(),
             bookmarks: Vec::new(),
             unavailable: HashSet::new(),
             warnings: Vec::new(),
         }
     }
 
-    /// Reads the two stores and resolves saved tab paths before opening the window.
+    /// Read only the stores here. Even one unavailable tab or bookmark could stall startup.
     pub fn load(home: PathBuf, cli_dir: Option<PathBuf>, cx: &App) -> Task<Self> {
         let mut startup = Self::at(home);
         startup.cli_dir = cli_dir;
@@ -60,20 +70,22 @@ impl StartupState {
             return Task::ready(startup);
         };
         cx.background_spawn(async move {
+            let preferences = load_preferences(&locations);
+            startup.preferences = preferences.value;
+            startup.warnings.extend(preferences.warning);
             let bookmarks = load_bookmarks(&locations);
-            let mut session = load_session(&locations);
-            if let Some(session) = &mut session.value {
-                for tab in session.panels.iter_mut().flat_map(|panel| &mut panel.tabs) {
-                    if containing_archive(&tab.dir).is_none() {
-                        tab.dir = resolve_existing_ancestor(&tab.dir, &startup.home);
-                    }
-                }
-            }
-            startup.unavailable = unavailable_bookmarks(&bookmarks.value);
+            let saved = if startup.preferences.restore_session {
+                let windows = load_windows(&locations);
+                startup.warnings.extend(windows.warning);
+                windows.value
+            } else {
+                Vec::new()
+            };
             startup.bookmarks = bookmarks.value;
-            startup.session = session.value;
+            let mut windows = saved.into_iter();
+            startup.session = windows.next();
+            startup.additional = windows.collect();
             startup.warnings.extend(bookmarks.warning);
-            startup.warnings.extend(session.warning);
             startup.locations = Some(locations);
             startup
         })
@@ -96,11 +108,17 @@ struct AppWriters(Entity<Persistence>);
 
 impl Global for AppWriters {}
 
+struct PendingSession {
+    windows: Vec<Arc<SessionSnapshot>>,
+    due: Instant,
+}
+
 pub(crate) struct Persistence {
     locations: Locations,
+    preferences: Writer<Preferences>,
     bookmarks: Writer<Vec<Bookmark>>,
-    session: Writer<SessionSnapshot>,
-    pending_session: Option<SessionSnapshot>,
+    session: Writer<Vec<SessionSnapshot>>,
+    pending_session: Option<PendingSession>,
     debounce: Option<Task<()>>,
 }
 
@@ -111,6 +129,7 @@ impl Persistence {
         }
         let writers = cx.new(|_| Self {
             locations,
+            preferences: Writer::default(),
             bookmarks: Writer::default(),
             session: Writer::default(),
             pending_session: None,
@@ -120,15 +139,16 @@ impl Persistence {
         cx.on_app_quit({
             let writers = writers.clone();
             move |cx| {
-                let (bookmarks, session) = writers.update(cx, |this, cx| {
+                let (bookmarks, session, preferences) = writers.update(cx, |this, cx| {
                     this.flush_session(cx);
                     (
                         finish_and_report(&this.bookmarks),
                         finish_and_report(&this.session),
+                        finish_and_report(&this.preferences),
                     )
                 });
                 async move {
-                    futures::join!(bookmarks, session);
+                    futures::join!(bookmarks, session, preferences);
                 }
             }
         })
@@ -137,32 +157,81 @@ impl Persistence {
     }
 
     pub(crate) fn warnings(&self) -> impl Iterator<Item = String> + '_ {
-        [self.bookmarks.warning(), self.session.warning()]
-            .into_iter()
-            .flatten()
+        [
+            self.bookmarks.warning(),
+            self.session.warning(),
+            self.preferences.warning(),
+        ]
+        .into_iter()
+        .flatten()
     }
 
-    pub(crate) fn schedule_session(&mut self, snapshot: SessionSnapshot, cx: &mut Context<Self>) {
+    pub(crate) fn pause_session(&mut self) {
+        self.debounce = None;
+        self.pending_session = None;
         self.session.discard_pending();
-        self.pending_session = Some(snapshot);
-        let timer = cx.background_executor().timer(SESSION_SAVE_DELAY);
+    }
+
+    pub(crate) fn schedule_session(
+        &mut self,
+        snapshot: Vec<Arc<SessionSnapshot>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_session = Some(PendingSession {
+            windows: snapshot,
+            due: cx.background_executor().now() + SESSION_SAVE_DELAY,
+        });
+        // Scrolling can update this hundreds of times per second. Advance
+        // the deadline and reuse the outstanding timer until it wakes.
+        if self.debounce.is_none() {
+            self.session.discard_pending();
+            self.wait_for_quiet(cx);
+        }
+    }
+
+    fn wait_for_quiet(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = &self.pending_session else {
+            return;
+        };
+        let executor = cx.background_executor();
+        let remaining = pending.due.saturating_duration_since(executor.now());
+        if remaining.is_zero() {
+            self.flush_session(cx);
+            return;
+        }
+        let timer = executor.timer(remaining);
         self.debounce = Some(cx.spawn(async move |this, cx| {
             timer.await;
-            this.update(cx, Self::flush_session).ok();
+            this.update(cx, Self::wait_for_quiet).ok();
         }));
     }
 
     fn flush_session(&mut self, cx: &mut Context<Self>) {
         self.debounce = None;
-        if let Some(snapshot) = self.pending_session.take() {
+        if let Some(pending) = self.pending_session.take() {
+            let snapshot = pending
+                .windows
+                .into_iter()
+                .map(Arc::unwrap_or_clone)
+                .collect();
             let locations = self.locations.clone();
             if let Some(task) = self.session.enqueue(
                 snapshot,
-                move |session| save_session(&locations, session),
+                move |session| save_windows(&locations, session),
                 cx,
             ) {
                 Self::observe_write(task, cx);
             }
+        }
+    }
+
+    pub(crate) fn write_preferences(&mut self, value: Preferences, cx: &mut Context<Self>) {
+        let locations = self.locations.clone();
+        if let Some(task) =
+            self.preferences
+                .enqueue(value, move |value| save_preferences(&locations, value), cx)
+        {
+            Self::observe_write(task, cx);
         }
     }
 

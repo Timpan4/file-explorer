@@ -33,11 +33,23 @@ fn escape_on_an_empty_selection_discards_a_pending_batch_restore(cx: &mut TestAp
     }])
     .unwrap();
     let (refresh, pane) = cx.update(|_, cx| {
-        let workspace = workspace.read(cx);
-        let pane = workspace.active_pane(cx);
-        assert_eq!(pane.read(cx).selected_paths(), std::slice::from_ref(&old));
-        (workspace.batch_refresh(folder.path(), &plan, cx), pane)
+        workspace.update(cx, |workspace, cx| {
+            let pane = workspace.active_pane(cx);
+            assert_eq!(pane.read(cx).selected_paths(), std::slice::from_ref(&old));
+            (workspace.batch_refresh(folder.path(), &plan, cx), pane)
+        })
     });
+    // This tab was never captured with the selection. It still needs the completed listing.
+    cx.simulate_keystrokes("ctrl-t");
+    cx.run_until_parked();
+    let late = cx.update(|_, cx| workspace.read(cx).active_pane(cx));
+    assert_ne!(pane, late);
+    assert_eq!(
+        cx.update(|_, cx| late.read(cx).entries()[0].name.clone()),
+        "old"
+    );
+    cx.simulate_keystrokes("ctrl-shift-tab");
+    cx.run_until_parked();
 
     // Let a pane refresh see the renamed file before the worker delivers its restore.
     fs::rename(old, new).unwrap();
@@ -45,8 +57,12 @@ fn escape_on_an_empty_selection_discards_a_pending_batch_restore(cx: &mut TestAp
     cx.run_until_parked();
     assert!(cx.update(|_, cx| pane.read(cx).selected_paths().is_empty()));
     cx.simulate_keystrokes("escape");
-    cx.update(|_, cx| refresh.applied(cx));
+    cx.update(|_, cx| workspace.update(cx, |ws, cx| refresh.finish(ws, true, cx)));
     cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, cx| late.read(cx).entries()[0].name.clone()),
+        "new"
+    );
     assert!(cx.update(|_, cx| pane.read(cx).selected_paths().is_empty()));
 }
 

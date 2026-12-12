@@ -43,6 +43,7 @@ struct FollowTarget {
     pane: EntityId,
     dir: PathBuf,
     cursor: Option<usize>,
+    ready: bool,
     cols: usize,
 }
 
@@ -78,18 +79,26 @@ impl GridState {
         let now = FollowTarget {
             pane: pane.entity_id(),
             dir: state.dir().to_path_buf(),
+            ready: state.has_complete_listing(),
             cursor: state.selection().cursor_position(state.rows()),
             cols: layout.cols,
         };
         let last = followed.take().map(|last| last.target);
         if last.as_ref() != Some(&now) {
-            let elsewhere = last
-                .as_ref()
-                .is_none_or(|last| last.pane != now.pane || last.dir != now.dir);
+            let elsewhere = last.as_ref().is_none_or(|last| {
+                last.pane != now.pane
+                    || last.dir != now.dir
+                    || last.cols != now.cols
+                    || (!last.ready && now.ready)
+            });
             match now.cursor {
                 Some(position) => self
                     .scroll
                     .scroll_to_item(position / layout.cols, ScrollStrategy::Nearest),
+                None if elsewhere && now.ready => self.scroll.scroll_to_item_strict(
+                    state.first_visible() / layout.cols,
+                    ScrollStrategy::Top,
+                ),
                 None if elsewhere => self.scroll.scroll_to_item(0, ScrollStrategy::Top),
                 None => {}
             }
@@ -303,6 +312,7 @@ impl Panel {
                             })
                             .ok();
                     });
+                let body = super::marquee::bind(body, &pane, &panel, cx);
                 let list = div().flex().flex_col().size_full();
                 match view_mode {
                     ViewMode::Details => {

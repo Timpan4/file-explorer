@@ -6,6 +6,7 @@
 //! and FIXTURE_FOLDERS subfolders, and removes it when the run ends. With `--dir`, the
 //! folder is only read.
 //!
+//! --create-fixture NEW_DIRECTORY leaves a generated fixture for bench_workspace.
 //! Each operation runs R times. The first run is shown alone because it is the run right
 //! after the fixture was created. Min and median cover the other R - 1 runs.
 
@@ -50,11 +51,16 @@ const EXTENSIONS: [&str; 13] = [
 struct Options {
     files: Option<usize>,
     dir: Option<PathBuf>,
+    create: Option<PathBuf>,
     runs: usize,
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
     let options = parse_args(std::env::args().skip(1))?;
+    if let Some(root) = &options.create {
+        fs::create_dir(root)?;
+        return populate(root, options.files.unwrap_or(DEFAULT_FILES));
+    }
     match &options.dir {
         Some(dir) => benchmark(dir, &options),
         None => {
@@ -70,17 +76,21 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options, Box<dyn Err
     let mut options = Options {
         files: None,
         dir: None,
+        create: None,
         runs: DEFAULT_RUNS,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--files" => options.files = Some(next_value(&mut args, &arg)?.parse()?),
+            "--create-fixture" => {
+                options.create = Some(PathBuf::from(next_value(&mut args, &arg)?))
+            }
             "--dir" => options.dir = Some(PathBuf::from(next_value(&mut args, &arg)?)),
             "--runs" => options.runs = next_value(&mut args, &arg)?.parse()?,
             _ => return Err(format!("unknown argument: {arg}").into()),
         }
     }
-    if options.files.is_some() && options.dir.is_some() {
+    if (options.files.is_some() || options.create.is_some()) && options.dir.is_some() {
         return Err("--files builds a fixture and cannot be combined with --dir".into());
     }
     if options.runs < 2 {
@@ -109,22 +119,27 @@ impl Fixture {
         fs::create_dir(&root)?;
         let fixture = Self { root };
 
-        let started = Instant::now();
-        let mut rng = Rng(SEED);
-        for index in 0..files {
-            let file = File::create(fixture.root.join(file_name(index, &mut rng)))?;
-            file.set_modified(modified_time(&mut rng))?;
-        }
-        for index in 0..FIXTURE_FOLDERS {
-            fs::create_dir(fixture.root.join(format!("Folder {index:03}")))?;
-        }
-        println!(
-            "created fixture {} with {files} files and {FIXTURE_FOLDERS} folders in {:.2} s",
-            fixture.root.display(),
-            started.elapsed().as_secs_f64()
-        );
+        populate(&fixture.root, files)?;
         Ok(fixture)
     }
+}
+
+fn populate(root: &Path, files: usize) -> Result<(), Box<dyn Error>> {
+    let started = Instant::now();
+    let mut rng = Rng(SEED);
+    for index in 0..files {
+        let file = File::create(root.join(file_name(index, &mut rng)))?;
+        file.set_modified(modified_time(&mut rng))?;
+    }
+    for index in 0..FIXTURE_FOLDERS {
+        fs::create_dir(root.join(format!("Folder {index:03}")))?;
+    }
+    println!(
+        "created fixture {} with {files} files and {FIXTURE_FOLDERS} folders in {:.2} s",
+        root.display(),
+        started.elapsed().as_secs_f64()
+    );
+    Ok(())
 }
 
 impl Drop for Fixture {
@@ -221,6 +236,20 @@ fn benchmark(dir: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
     let filter_matches = project(&entries, FILTER, false, name_sort).len();
     rows.push((format!("project: filter \"{FILTER}\""), filter_times));
 
+    if options.dir.is_none() {
+        let walk = sample(options.runs, || {
+            let stats = file_explorer_fs::walk_search(dir, &Default::default(), &cancel, |batch| {
+                black_box(batch);
+            })
+            .map_err(std::io::Error::other)?;
+            if stats.unreadable_dirs > 0 || stats.scanned != entries.len() || stats.emitted == 0 {
+                return Err(std::io::Error::other("incomplete search walk"));
+            }
+            Ok(stats)
+        })?;
+        rows.push(("recursive search walk".into(), walk));
+        rows.push(("copy and sync 4 MiB".into(), measure_copy(options.runs)?));
+    }
     println!("folder: {}", dir.display());
     println!(
         "entries: {} (visible after filter \"{FILTER}\": {filter_matches})",
@@ -236,10 +265,8 @@ fn benchmark(dir: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
         "{:<28} {:>10} {:>10} {:>10}",
         "operation", "first ms", "min ms", "median ms"
     );
-    let mut medians = Vec::with_capacity(rows.len());
     for (label, times) in &rows {
         let summary = summarize(times);
-        medians.push((label.as_str(), summary.median));
         println!(
             "{:<28} {:>10.2} {:>10.2} {:>10.2}",
             label,
@@ -248,20 +275,45 @@ fn benchmark(dir: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
             ms(summary.median)
         );
     }
-    let median_of = |wanted: &str| {
-        medians
-            .iter()
-            .find(|(label, _)| *label == wanted)
-            .map(|(_, median)| *median)
-            .unwrap_or_default()
-    };
-    let first_rows = median_of("list_directory") + median_of("project: name sort");
-    println!();
-    println!(
-        "first rows, median list_directory + name-sort project: {:.2} ms",
-        ms(first_rows)
-    );
     Ok(())
+}
+
+/// End the measurement at worker completion, before checking the bytes or
+/// destroying the fixture. The input folder of --dir is always read-only.
+fn measure_copy(runs: usize) -> Result<Vec<Duration>, Box<dyn Error>> {
+    use file_explorer_core::{ConflictChoice, ItemOutcome, TransferKind, TransferRequest};
+    let root = std::env::temp_dir().join(format!("explorer-copy-{}", std::process::id()));
+    fs::create_dir(&root)?;
+    let dir = Fixture { root };
+    let from = dir.root.join("4MiB");
+    let payload = vec![0x42; 4 * 1024 * 1024];
+    fs::write(&from, &payload)?;
+    let mut times = Vec::new();
+    for run in 0..runs {
+        let dest = dir.root.join(run.to_string());
+        fs::create_dir(&dest)?;
+        let request = TransferRequest {
+            id: 1,
+            kind: TransferKind::Copy,
+            sources: vec![from.clone()],
+            destination: Some(dest.clone()),
+        };
+        let start = Instant::now();
+        let reports = file_explorer_fs::execute_transfer(
+            &request,
+            &CancelFlag::default(),
+            |_| {},
+            |_, _| ConflictChoice::Skip,
+        );
+        times.push(start.elapsed());
+        if reports.len() != 1
+            || !matches!(reports[0].outcome, ItemOutcome::Completed { .. })
+            || fs::read(dest.join("4MiB"))? != payload
+        {
+            return Err("copy failed the readback check".into());
+        }
+    }
+    Ok(times)
 }
 
 /// Runs `op` `runs` times and returns each run's wall time. The result is passed through

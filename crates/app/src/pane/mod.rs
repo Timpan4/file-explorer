@@ -6,8 +6,8 @@ use file_explorer_core::{Entry, EntryKind, History, Selection, SortField, SortSp
 use file_explorer_fs::archive::{could_be_archive, is_archive_name};
 use futures::lock::Mutex;
 use gpui_kit::{
-    AnyWindowHandle, Context, EventEmitter, FocusHandle, ScrollStrategy, Task, TaskExt as _,
-    UniformListScrollHandle,
+    AnyWindowHandle, AppContext as _, Context, EventEmitter, FocusHandle, ScrollStrategy, Task,
+    TaskExt as _, UniformListScrollHandle,
 };
 use load::Watch;
 use rename::Rename;
@@ -20,6 +20,9 @@ use std::time::{Duration, Instant};
 pub enum PaneEvent {
     /// The pane's folder changed; the address bar follows it.
     Navigated,
+    ViewChanged,
+    Scrolled,
+    Edited(Option<file_explorer_fs::recovery::EntryEdit>),
     /// A filesystem action failed; the workspace shows the message.
     Failed(String),
 }
@@ -45,13 +48,27 @@ mod create_file;
 mod file_ops;
 mod folder_sizes;
 mod load;
+mod mount;
+pub(crate) use mount::read_location;
+mod projection;
 mod rename;
 pub(crate) use rename::BatchSelection;
 mod reveal;
+mod viewport;
 
 pub struct Pane {
+    git_status: file_explorer_fs::git::Changes,
+    _git: Option<Task<()>>,
     history: History,
     listing: Listing,
+    /// Retained for reference only until a successful retry.
+    stale: bool,
+    mount: Option<file_explorer_core::state::MountHint>,
+    offline: bool,
+    restoring: bool,
+    provisional: bool,
+    details_warning: Option<String>,
+    pending_reveal: Option<(OsString, u64)>,
     /// Visible rows: indices into `listing.entries` in display order.
     rows: Vec<u32>,
     /// Filter, sort, and hidden-file setting that decide `rows`.
@@ -71,6 +88,7 @@ pub struct Pane {
     size_pass: Option<folder_sizes::SizePass>,
     /// Name to select once the next listing arrives (the folder we came up from, a
     /// newly created entry).
+    reveal_after_load: Vec<OsString>,
     select_after_load: Option<OsString>,
     batch_selection: Option<rename::BatchSelection>,
     selection_revision: u64,
@@ -90,6 +108,9 @@ pub struct Pane {
     /// A locked tab ignores every close request until it is unlocked.
     locked: bool,
     _load_task: Option<Task<()>>,
+    open_copies: Vec<Arc<file_explorer_fs::archive::OpenCopy>>,
+    member_task: Option<Task<()>>,
+    first_visible: usize,
     pub scroll: UniformListScrollHandle,
     pub focus: FocusHandle,
 }
@@ -110,12 +131,6 @@ pub struct LiveRefresh(pub bool);
 
 impl gpui_kit::Global for LiveRefresh {}
 
-/// Overrides the number of entries at which projection moves off the UI thread.
-/// Tests can exercise the background path with small folders.
-pub struct ReprojectThreshold(pub usize);
-
-impl gpui_kit::Global for ReprojectThreshold {}
-
 impl EventEmitter<PaneEvent> for Pane {}
 
 impl Drop for Pane {
@@ -133,8 +148,24 @@ impl Pane {
     }
 
     pub(crate) fn new_deferred(dir: PathBuf, cx: &mut Context<Self>) -> Self {
+        let view = crate::preferences::folder(&dir, cx)
+            .map(|f| View {
+                sort: f.sort,
+                show_hidden: f.hidden,
+                ..Default::default()
+            })
+            .unwrap_or_default();
         Self {
+            git_status: Default::default(),
+            _git: None,
             history: History::new(dir.clone()),
+            stale: false,
+            mount: None,
+            offline: false,
+            restoring: false,
+            provisional: false,
+            details_warning: None,
+            pending_reveal: None,
             listing: Listing {
                 dir,
                 entries: Arc::default(),
@@ -142,7 +173,7 @@ impl Pane {
                 resolved: false,
             },
             rows: Vec::new(),
-            view: View::default(),
+            view,
             selection: Selection::default(),
             load: LoadState::Loading {
                 since: Instant::now(),
@@ -155,6 +186,7 @@ impl Pane {
             revision: 0,
             cancel: Arc::default(),
             size_pass: None,
+            reveal_after_load: Vec::new(),
             select_after_load: None,
             batch_selection: None,
             selection_revision: 0,
@@ -167,6 +199,9 @@ impl Pane {
             rename: None,
             locked: false,
             _load_task: None,
+            open_copies: Vec::new(),
+            member_task: None,
+            first_visible: 0,
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
         }
@@ -181,6 +216,10 @@ impl Pane {
         dir.file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| dir.display().to_string())
+    }
+
+    pub fn git_change(&self, name: &std::ffi::OsStr) -> Option<file_explorer_fs::git::Change> {
+        self.git_status.get(name).copied()
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -254,10 +293,29 @@ impl Pane {
         self.changed(cx);
     }
 
-    /// True when the visible list belongs to a folder other than the current one,
-    /// which happens while the first load of a newly visited folder runs.
+    pub fn projection_pending(&self) -> bool {
+        self.reproject_task.is_some()
+    }
+
+    pub(crate) fn has_complete_listing(&self) -> bool {
+        self.listing.resolved && !self.provisional && !self.is_showing_previous_folder()
+    }
+
+    pub fn is_provisional(&self) -> bool {
+        self.provisional
+    }
+
+    pub fn warning(&self) -> Option<&str> {
+        if let LoadState::Failed(message) = &self.load {
+            return Some(message);
+        }
+        self.details_warning.as_deref()
+    }
+
+    /// The displayed rows are unavailable for file actions while navigating
+    /// or after a failed refresh, even during a retry of the same path.
     pub fn is_showing_previous_folder(&self) -> bool {
-        self.listing.dir != self.dir()
+        self.stale || self.listing.dir != self.dir()
     }
 
     pub(crate) fn is_inside_archive(&self) -> bool {
@@ -281,6 +339,12 @@ impl Pane {
     }
 
     pub(crate) fn archive_action_error(&self, action: &str, path: &Path) -> Option<String> {
+        if self.stale {
+            return Some(format!(
+                "{action} unavailable. Retry {} with F5",
+                self.dir().display()
+            ));
+        }
         self.archive_contains(path)
             .then(|| archive_action_error(action, path))
     }
@@ -306,6 +370,9 @@ impl Pane {
 
     /// The single entry an inspector shows: the cursor row while it is visible.
     pub fn active_target_path(&self) -> Option<PathBuf> {
+        if self.is_showing_previous_folder() {
+            return None;
+        }
         let position = self.selection.cursor_position(&self.rows)?;
         Some(self.entry_path(self.rows[position]))
     }
@@ -375,7 +442,23 @@ impl Pane {
         self.cancel_folder_sizes();
         self.leave_rename(cx);
         self.view.filter.clear();
+        if let Some(view) = crate::preferences::folder(self.dir(), cx) {
+            self.view.sort = view.sort;
+            self.view.show_hidden = view.hidden;
+        }
         self.select_after_load = None;
+        self.reveal_after_load.clear();
+        self.pending_reveal = None;
+        self.first_visible = 0;
+        self.restoring = false;
+        if self
+            .mount
+            .as_ref()
+            .is_some_and(|mount| !self.dir().starts_with(&mount.root))
+        {
+            self.mount = None;
+            self.offline = false;
+        }
         self.batch_selection = None;
         self.rename_after_load = None;
         self.load(cx);
@@ -403,13 +486,57 @@ impl Pane {
         if entry.kind.is_navigable() || archive_file {
             self.navigate(path, cx);
         } else if self.listing.archive.is_some() {
-            cx.emit(PaneEvent::Failed(format!(
-                "Opening files inside an archive is not supported yet: {}",
-                path.display()
-            )));
+            self.open_member(path, cx);
         } else {
             desktop_actions::launch(DesktopLaunch::Default(path), cx).detach_and_log_err(cx);
         }
+    }
+
+    fn open_member(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let prior = self
+            .open_copies
+            .iter()
+            .rev()
+            .find(|c| c.source == path)
+            .cloned();
+        let full = self.open_copies.len() >= 16;
+        let cancel = self.cancel.clone();
+        let generation = self.generation;
+        let task = cx.background_spawn(async move {
+            if let Some(prior) = prior
+                && prior.current()
+            {
+                return Ok((prior, false));
+            }
+            if full {
+                return Err(file_explorer_fs::FsError::InvalidName(
+                    "Close this tab to release the 16 open archive copies",
+                ));
+            }
+            file_explorer_fs::archive::open_member(&path, &cancel)
+                .map(|copy| (Arc::new(copy), true))
+        });
+        self.member_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |pane, cx| {
+                if generation != pane.generation {
+                    return;
+                }
+                match result {
+                    Ok((copy, new)) => {
+                        desktop_actions::launch(DesktopLaunch::Default(copy.path.clone()), cx)
+                            .detach_and_log_err(cx);
+                        if new {
+                            pane.open_copies.push(copy);
+                        }
+                    }
+                    Err(error) => cx.emit(PaneEvent::Failed(format!(
+                        "Cannot open archive member. {error}"
+                    ))),
+                }
+            })
+            .ok();
+        }));
     }
 
     /// The second press of a double click on the row rendered for `path`. Opens it
@@ -462,12 +589,14 @@ impl Pane {
 
     pub fn sort_by(&mut self, field: SortField, cx: &mut Context<Self>) {
         self.view.sort = self.view.sort.clicked(field);
+        cx.emit(PaneEvent::ViewChanged);
         self.request_reprojection(true, cx);
         self.changed(cx);
     }
 
     pub fn toggle_hidden(&mut self, cx: &mut Context<Self>) {
         self.view.show_hidden = !self.view.show_hidden;
+        cx.emit(PaneEvent::ViewChanged);
         self.selection_revision += 1;
         self.request_reprojection(false, cx);
         self.changed(cx);
@@ -533,6 +662,18 @@ impl Pane {
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
         self.update_selection(|pane| pane.selection.select_all(&pane.rows));
         self.changed(cx);
+    }
+
+    pub(crate) fn selection_scope(&self) -> (u64, u64) {
+        (self.generation, self.reproject_generation)
+    }
+
+    pub(crate) fn set_rectangle(&mut self, next: Selection, cx: &mut Context<Self>) {
+        if self.selection != next {
+            self.selection = next;
+            self.selection_revision += 1;
+            self.changed(cx);
+        }
     }
 
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {

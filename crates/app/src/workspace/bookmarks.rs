@@ -1,0 +1,112 @@
+use super::*;
+
+impl Workspace {
+    pub(super) fn toggle_bookmark(
+        &mut self,
+        _: &ToggleBookmark,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = self.active_pane(cx).read(cx).dir().to_path_buf();
+        self.toggle_bookmark_path(path, cx);
+    }
+
+    pub(super) fn toggle_bookmark_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if !remove_bookmark(&mut self.bookmarks, &path) {
+            let label = path.file_name().map_or_else(
+                || path.display().to_string(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            add_bookmark(&mut self.bookmarks, Bookmark { path, label });
+            self.bookmarks_open = true;
+        }
+        self.save_bookmarks(cx);
+        cx.notify();
+    }
+
+    pub(super) fn save_bookmarks(&mut self, cx: &mut Context<Self>) {
+        self.sync_window_bookmarks(cx);
+        if let Some(persistence) = &self.persistence {
+            persistence.update(cx, |persistence, cx| {
+                persistence.write_bookmarks(self.bookmarks.clone(), cx)
+            });
+        }
+        self.refresh_bookmarks(cx);
+        cx.notify();
+    }
+
+    pub(super) fn reorder_bookmark(&mut self, path: &Path, offset: isize, cx: &mut Context<Self>) {
+        let Some(index) = self
+            .bookmarks
+            .iter()
+            .position(|bookmark| bookmark.path.as_os_str() == path.as_os_str())
+        else {
+            return;
+        };
+        if let Some(to) = index.checked_add_signed(offset)
+            && move_bookmark(&mut self.bookmarks, index, to)
+        {
+            self.save_bookmarks(cx);
+        }
+    }
+
+    pub(super) fn refresh_bookmarks(&mut self, cx: &mut Context<Self>) {
+        if self.bookmarks.is_empty() {
+            self.bookmark_probe = None;
+            self.unavailable_bookmarks.clear();
+            return;
+        }
+        let bookmarks = self.bookmarks.clone();
+        let isolate = cx.has_global::<crate::devices::Enabled>();
+        let task = cx.background_spawn(crate::pane::read_location(isolate, move || {
+            Ok(persistence::unavailable_bookmarks(&bookmarks))
+        }));
+        self.bookmark_probe = Some(cx.spawn(async move |this, cx| {
+            let Ok(unavailable) = task.await else { return };
+            this.update(cx, |this, cx| {
+                this.unavailable_bookmarks = unavailable;
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    pub(super) fn open_bookmark(&mut self, path: PathBuf, window: &Window, cx: &mut Context<Self>) {
+        let pane = self.active_pane(cx);
+        let dir = pane.read(cx).dir().to_path_buf();
+        let isolate = cx.has_global::<crate::devices::Enabled>();
+        let task = cx.background_spawn(crate::pane::read_location(isolate, {
+            let path = path.clone();
+            move || Ok(persistence::bookmark_available(&path))
+        }));
+        self.bookmark_navigation = Some(cx.spawn_in(window, async move |this, cx| {
+            let available = task.await.unwrap_or(false);
+            this.update_in(cx, |this, window, cx| {
+                let active = this.active_pane(cx);
+                if active != pane
+                    || active.read(cx).dir() != dir
+                    || !this
+                        .bookmarks
+                        .iter()
+                        .any(|bookmark| bookmark.path.as_os_str() == path.as_os_str())
+                {
+                    return;
+                }
+                if available {
+                    this.unavailable_bookmarks.remove(path.as_os_str());
+                    this.active_panel()
+                        .update(cx, |panel, cx| panel.navigate(path, window, cx));
+                } else {
+                    this.unavailable_bookmarks
+                        .insert(path.as_os_str().to_os_string());
+                    this.bookmark_error = Some(format!(
+                        "Could not open bookmark {}: folder unavailable",
+                        path.display()
+                    ));
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+}

@@ -16,7 +16,7 @@ fn open(cx: &mut TestAppContext, dir: &Path) -> (AnyWindowHandle, Entity<Workspa
         cx.set_global(LiveRefresh(false));
     });
     let dir = dir.to_path_buf();
-    let opened = cx.update(|cx| {
+    let open_task = cx.update(|cx| {
         gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(
@@ -28,8 +28,11 @@ fn open(cx: &mut TestAppContext, dir: &Path) -> (AnyWindowHandle, Entity<Workspa
             cx,
             |window, cx| cx.new(|cx| Workspace::new(dir, window, cx)),
         )
-        .expect("open test window")
     });
+    let opened = cx
+        .foreground_executor()
+        .block_test(open_task)
+        .expect("open test window");
     cx.run_until_parked();
     opened
 }

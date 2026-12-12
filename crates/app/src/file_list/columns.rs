@@ -137,6 +137,7 @@ impl HeaderResize {
                         .max_drag_width(press.list_width, column);
                     press.press.set(limit.map(|limit| Press {
                         x: event.position.x,
+                        panel_width: press.list_width,
                         width: widths.width(column),
                         limit,
                     }));
@@ -160,7 +161,11 @@ impl HeaderResize {
         };
         // Name absorbs the change, so the fixed column's right edge stays put.
         let width = f32::from(press.width) + f32::from(press.x - x);
-        self.set_width(column, (width.round() as i64).min(press.limit), cx);
+        // Preserve the starting set of visible columns while accounting for a panel resize.
+        let shrink = f32::from(press.panel_width - self.list_width)
+            .max(0.)
+            .ceil() as i64;
+        self.set_width(column, (width.round() as i64).min(press.limit - shrink), cx);
     }
 
     fn set_width(&self, column: DetailColumn, width: i64, cx: &mut App) {
@@ -180,6 +185,7 @@ pub(crate) fn update_widths(current: &Entity<ColumnWidths>, widths: ColumnWidths
 
 #[derive(Clone, Copy)]
 struct Press {
+    panel_width: Pixels,
     x: Pixels,
     width: u16,
     limit: i64,

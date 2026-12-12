@@ -166,10 +166,14 @@ fn command_row(
     cx: &gpui_kit::App,
 ) -> gpui_kit::AnyElement {
     let highlight = overlay::active_row(cx);
-    let keys = spec
-        .keys
-        .iter()
-        .filter_map(|(_, key)| Keystroke::parse(key).ok())
+    let keys = if let Some(custom) = crate::actions::shortcut(spec, cx) {
+        vec![custom]
+    } else {
+        spec.keys.iter().map(|(_, key)| *key).collect()
+    };
+    let keys = keys
+        .into_iter()
+        .filter_map(|key| Keystroke::parse_with_os(key, cx.platform_info().os).ok())
         .map(|keystroke| overlay::keycap_for(keystroke, cx));
     h_flex()
         .relative()

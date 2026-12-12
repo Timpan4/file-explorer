@@ -378,3 +378,43 @@ fn batch_rename_ignores_a_stale_menu_selection(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("context-menu").is_none());
     assert!(cx.debug_bounds("batch-rename-panel").is_none());
 }
+
+#[gpui_kit::test]
+fn the_menu_search_owns_shortcuts_until_it_closes(cx: &mut TestAppContext) {
+    let (dir, _, _) = files();
+    let (workspace, cx, _) = open(cx, dir.path(), &[]);
+    keys(cx, "down shift-f10");
+    assert!(cx.debug_bounds("context-menu-search").is_some());
+    std::fs::write(dir.path().join("fresh"), "").unwrap();
+    keys(cx, "f5 ctrl-shift-p");
+    assert!(cx.debug_bounds("context-menu-search").is_some());
+    workspace.read_with(cx, |ws, cx| {
+        assert!(!ws.overlay_open());
+        assert_eq!(ws.active_pane(cx).read(cx).entries().len(), 2);
+    });
+    keys(cx, "escape");
+    keys(cx, "f5");
+    workspace.read_with(cx, |ws, cx| {
+        assert_eq!(ws.active_pane(cx).read(cx).entries().len(), 3)
+    });
+}
+
+#[gpui_kit::test]
+fn right_after_scrolling_to_the_trigger_opens_it_in_the_same_key_sequence(cx: &mut TestAppContext) {
+    let (dir, _, _) = files();
+    let (_, cx, _) = open(cx, dir.path(), &[("editor.desktop", "Text Editor")]);
+    cx.simulate_resize(size(px(960.), px(230.)));
+    keys(cx, "down shift-f10");
+    let trigger = bounds(cx, "context-menu-item-open-with");
+    let search = bounds(cx, "context-menu-search");
+    cx.simulate_event(ScrollEvent {
+        position: trigger.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-400.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert!(bounds(cx, "context-menu-item-open-with").bottom() <= search.bottom());
+    keys(cx, "down right");
+    assert!(cx.debug_bounds("context-menu-submenu").is_some());
+    highlight(cx, "context-menu-item-open-with:editor.desktop");
+}

@@ -327,6 +327,16 @@ impl Panel {
                     );
                 }
             }
+            MenuAction::Compress | MenuAction::Extract => {
+                if selection.is_some() {
+                    self.focus_list(window, cx);
+                    if matches!(action, MenuAction::Compress) {
+                        window.dispatch_action(Box::new(CompressZip), cx);
+                    } else {
+                        window.dispatch_action(Box::new(ExtractArchive), cx);
+                    }
+                }
+            }
             MenuAction::CopyPath => {
                 if target.row.is_some() {
                     if let Some(paths) = selection {

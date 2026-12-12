@@ -1,10 +1,16 @@
 //! Virtual, read-only directory listings backed by an archive's member headers.
 
+#[cfg(target_os = "linux")]
+mod export;
 mod index;
+#[cfg(target_os = "linux")]
+pub use export::{OpenCopy, compress, extract, open_member};
 mod readers;
+mod restore;
+pub use restore::{mount_path, restored_folder};
 
 use self::index::Index;
-use crate::{CancelFlag, FsError, list_directory, read_metadata};
+use crate::{CancelFlag, FsError, read_metadata};
 use file_explorer_core::{Entry, Metadata};
 use std::collections::VecDeque;
 use std::ffi::OsStr;
@@ -95,6 +101,18 @@ impl ListingSource {
         }
     }
 
+    /// Keeps readable entries available when individual metadata reads fail.
+    pub fn populate_with_report(
+        &self,
+        entries: &mut [Entry],
+        cancel: &CancelFlag,
+    ) -> Result<Option<String>, FsError> {
+        match &self.0 {
+            Source::Directory(path) => crate::listing::populate_with_report(path, entries, cancel),
+            Source::Archive { .. } => self.populate_metadata(entries, cancel).map(|()| None),
+        }
+    }
+
     /// Fills display metadata and identities for the entries of this listing.
     pub fn populate_metadata(
         &self,
@@ -120,10 +138,20 @@ pub fn list_location(
     path: &Path,
     cancel: &CancelFlag,
 ) -> Result<(Vec<Entry>, ListingSource), FsError> {
+    list_location_with_preview(path, cancel, |_| {})
+}
+
+/// A directory may offer a provisional first batch. Archive rows require the
+/// complete index to distinguish implicit folders and ambiguous member names.
+pub fn list_location_with_preview(
+    path: &Path,
+    cancel: &CancelFlag,
+    preview: impl FnOnce(&[Entry]),
+) -> Result<(Vec<Entry>, ListingSource), FsError> {
     check_cancel(cancel)?;
     let Some((key, format)) = resolve(path) else {
         return Ok((
-            list_directory(path, cancel)?,
+            crate::listing::list_with_preview(path, cancel, preview)?,
             ListingSource(Source::Directory(path.to_path_buf())),
         ));
     };
@@ -206,10 +234,10 @@ impl Stamp {
 }
 
 impl Key {
-    fn error(&self, reason: impl std::fmt::Display) -> FsError {
+    fn error(&self, reason: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> FsError {
         FsError::Archive {
             path: self.path.clone(),
-            reason: reason.to_string(),
+            reason: reason.into(),
         }
     }
 }
@@ -231,6 +259,9 @@ fn open_archive(path: &Path) -> std::io::Result<fs::File> {
 static CACHE: Cache = Cache(Mutex::new(VecDeque::new()));
 
 struct Cache(Mutex<VecDeque<(Key, Arc<Index>)>>);
+
+#[cfg(test)]
+thread_local! { static DISPATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 impl Cache {
     fn index(&self, key: &Key, format: Format, cancel: &CancelFlag) -> Result<Arc<Index>, FsError> {
@@ -255,6 +286,8 @@ impl Cache {
         // A second handle on the same open file sees an in-place rewrite made while
         // parsing, which could otherwise publish an index mixing old and new headers.
         let reopened = file.try_clone().map_err(|error| key.error(error))?;
+        #[cfg(test)]
+        DISPATCHES.with(|n| n.set(n.get() + 1));
         let result = readers::read(file, &key.path, format, cancel);
         check_cancel(cancel)?;
         let index = Arc::new(result.map_err(|error| key.error(error))?);

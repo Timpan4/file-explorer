@@ -22,7 +22,7 @@ use gpui_kit::{
     ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
     StyledImage as _, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px, uniform_list,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const ROW_HEIGHT: f32 = 26.0;
@@ -144,10 +144,14 @@ pub(crate) fn body(
     cx: &App,
 ) -> AnyElement {
     let state = pane.read(cx);
-    if let LoadState::Failed(message) = state.load_state() {
+    if let LoadState::Failed(message) = state.load_state()
+        && state.rows().is_empty()
+    {
         return empty_message(message.clone(), cx);
     }
     let target = DropTarget {
+        owner: pane.entity_id(),
+        generation: state.selection_scope(),
         panel: interactions.panel.clone(),
         directory: state.dir().to_path_buf(),
         list_pane: Some(pane.entity_id()),
@@ -164,8 +168,10 @@ pub(crate) fn body(
         } else {
             let row_count = state.rows().len();
             let scroll = state.scroll.clone();
+            let viewport = scroll.clone();
             let pane = pane.clone();
-            uniform_list("file-rows", row_count, move |range, _window, cx| {
+            uniform_list("file-rows", row_count, move |range, window, cx| {
+                Pane::track_viewport(&pane, &viewport, &range, 1, window, cx);
                 let rows = pane.read(cx).rows();
                 let glass = Glass::of(cx);
                 range
@@ -256,7 +262,7 @@ fn row(
         .when(selected, |el| el.bg(glass.selected))
         .when(!selected, |el| el.hover(|style| style.bg(glass.hover)))
         .when(entry.hidden, |el| el.opacity(0.6));
-    bind_entry(row, pane, position, entry_index, interactions, cx)
+    bind_entry(row, pane, position, entry_index, path, interactions, cx)
         .when(cursor, |el| {
             el.child(
                 div()
@@ -292,14 +298,16 @@ fn row(
                 .map(format::modified)
                 .unwrap_or_default();
             el.child(
-                cell(modified, width, theme.muted_foreground)
+                cell(width, theme.muted_foreground)
+                    .child(modified)
                     .debug_selector(|| format!("modified-cell-{}", entry.name)),
             )
         })
         .when_some(columns.kind, |el, width| {
             let kind = format::entry_type(entry.kind, &entry.name);
             el.child(
-                cell(kind, width, theme.muted_foreground)
+                cell(width, theme.muted_foreground)
+                    .child(kind)
                     .debug_selector(|| format!("type-cell-{}", entry.name)),
             )
         })
@@ -311,7 +319,7 @@ fn row(
                 theme.muted_foreground
             };
             el.child(
-                cell("", width, color)
+                cell(width, color)
                     .justify_end()
                     .debug_selector(|| format!("size-cell-{}", entry.name))
                     .child(
@@ -332,6 +340,7 @@ pub(crate) fn bind_entry(
     pane: &Entity<Pane>,
     position: usize,
     entry_index: u32,
+    path: PathBuf,
     interactions: &Interactions<
         impl Fn(usize, &MouseDownEvent, &mut Window, &mut App) + Clone + 'static,
     >,
@@ -341,7 +350,6 @@ pub(crate) fn bind_entry(
     let entry = &state.entries()[entry_index as usize];
     let selected = state.selection().is_selected(entry_index);
     let preserve_on_drag = selected && state.selection().len() > 1;
-    let path = state.entry_path(entry_index);
     let open_context_menu = interactions.open_context_menu.clone();
     let pane_for_click = pane.clone();
     element
@@ -391,6 +399,8 @@ pub(crate) fn bind_entry(
         .when(!state.is_showing_previous_folder(), |el| {
             el.when(entry.kind.is_navigable(), |el| {
                 DropTarget {
+                    owner: pane.entity_id(),
+                    generation: state.selection_scope(),
                     panel: interactions.panel.clone(),
                     directory: path.clone(),
                     list_pane: None,
@@ -503,6 +513,26 @@ fn file_glyph(name: &str, cx: &App) -> (AssetIcon, Hsla) {
     }
 }
 
+pub(crate) fn git_marker(pane: &Entity<Pane>, entry: &Entry, cx: &App) -> Option<Div> {
+    use file_explorer_fs::git::Change;
+    let theme = cx.theme();
+    let (mark, color) = match pane.read(cx).git_change(&entry.raw_name)? {
+        Change::Untracked => ("?", theme.muted_foreground),
+        Change::Added => ("A", theme.success),
+        Change::Modified => ("M", theme.warning),
+        Change::Deleted => ("D", theme.danger),
+        Change::Conflict => ("!", theme.danger),
+    };
+    Some(
+        div()
+            .flex_none()
+            .text_xs()
+            .text_color(color)
+            .debug_selector(|| format!("git-{mark}-{}", entry.name))
+            .child(mark),
+    )
+}
+
 /// The entry name, or the inline rename editor while that entry is being renamed.
 /// Symlinks carry a small link mark after the name, inside the name column, so the
 /// other columns keep their alignment.
@@ -512,13 +542,19 @@ pub(crate) fn name_cell(pane: &Entity<Pane>, entry: &Entry, cx: &App) -> AnyElem
             entry.kind,
             EntryKind::Symlink | EntryKind::SymlinkToDirectory
         );
+        let marker = git_marker(pane, entry, cx);
+        let text = div().min_w_0().truncate().child(entry.name.clone());
+        if !link && marker.is_none() {
+            return text.flex_1().into_any_element();
+        }
         return div()
             .flex()
             .flex_1()
             .min_w_0()
             .items_center()
             .gap_1()
-            .child(div().min_w_0().truncate().child(entry.name.clone()))
+            .child(text)
+            .children(marker)
             .when(link, |el| {
                 el.child(
                     Icon::new(IconName::ExternalLink)
@@ -542,7 +578,7 @@ pub(crate) fn name_cell(pane: &Entity<Pane>, entry: &Entry, cx: &App) -> AnyElem
         .into_any_element()
 }
 
-fn cell(text: impl Into<SharedString>, width: f32, color: Hsla) -> Div {
+fn cell(width: f32, color: Hsla) -> Div {
     div()
         .flex()
         .flex_none()
@@ -551,7 +587,6 @@ fn cell(text: impl Into<SharedString>, width: f32, color: Hsla) -> Div {
         .text_xs()
         .text_color(color)
         .truncate()
-        .child(text.into())
 }
 
 #[cfg(test)]

@@ -1,0 +1,381 @@
+use super::*;
+use crate::panel::TabDrag;
+use file_explorer_fs::{launch::Targets, state_store::Locations};
+use gpui_kit::base::Root;
+use gpui_kit::{
+    AnyWindowHandle, App, Bounds, Global, Result as GpuiResult, TitlebarOptions, WeakEntity,
+    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowHandle, WindowOptions, size,
+    transparent_black,
+};
+
+#[derive(Clone)]
+struct Member {
+    handle: AnyWindowHandle,
+    view: WeakEntity<Workspace>,
+    snapshot: Option<Arc<SessionSnapshot>>,
+}
+struct Windows {
+    exiting: bool,
+    members: Vec<Member>,
+    clipboard: Entity<FileClipboard>,
+    queue: Entity<FileOpsQueue>,
+    persistence: Option<Entity<Persistence>>,
+}
+impl Global for Windows {}
+
+struct Restoring(bool);
+impl Global for Restoring {}
+
+impl Workspace {
+    pub fn open_main(
+        mut startup: StartupState,
+        initial: Targets,
+        cx: &mut App,
+    ) -> Task<GpuiResult<WindowHandle<Root>>> {
+        let rest = std::mem::take(&mut startup.additional);
+        if rest.is_empty() {
+            return open_window(startup, initial, None, cx);
+        }
+        let setups = rest
+            .into_iter()
+            .map(|session| {
+                let mut other = StartupState::at(startup.home.clone());
+                other.bookmarks = startup.bookmarks.clone();
+                other.unavailable = startup.unavailable.clone();
+                other.session = Some(session);
+                other
+            })
+            .collect::<Vec<_>>();
+        cx.set_global(Restoring(true));
+        let first = open_window(startup, Targets::default(), None, cx);
+        cx.spawn(async move |cx| {
+            let first = first.await?;
+            for setup in setups {
+                cx.update(|cx| open_window(setup, Targets::default(), None, cx))
+                    .await?;
+            }
+            cx.update(|cx| {
+                cx.global_mut::<Restoring>().0 = false;
+                if !initial.folders.is_empty() || !initial.errors.is_empty() {
+                    Self::route_targets(initial, cx);
+                } else {
+                    let _ = first.update(cx, |_, window, _| window.activate_window());
+                }
+            });
+            Ok(first)
+        })
+    }
+
+    /// All windows share one writer, operation queue and file clipboard.
+    pub(super) fn register_window(
+        locations: Option<Locations>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> (
+        Entity<FileClipboard>,
+        Entity<FileOpsQueue>,
+        Option<Entity<Persistence>>,
+    ) {
+        if !cx.has_global::<Windows>() {
+            let clipboard = cx.new(|_| FileClipboard::default());
+            let queue = cx.new(|cx| FileOpsQueue::new(clipboard.clone(), cx));
+            let persistence = locations.map(|l| Persistence::attach(l, cx));
+            cx.set_global(Windows {
+                exiting: false,
+                clipboard,
+                queue,
+                persistence,
+                members: Vec::new(),
+            });
+            App::on_app_quit(cx, |cx| {
+                cx.global_mut::<Windows>().exiting = true;
+                async {}
+            })
+            .detach();
+        }
+        let view = cx.weak_entity();
+        let id = view.entity_id();
+        cx.on_release(move |_, cx| {
+            if !cx.has_global::<Windows>() {
+                return;
+            }
+            let windows = cx.global_mut::<Windows>();
+            windows.members.retain(|m| m.view.entity_id() != id);
+            Self::publish_windows(cx);
+        })
+        .detach();
+        let windows = cx.global_mut::<Windows>();
+        windows.members.push(Member {
+            snapshot: None,
+            view,
+            handle: window.window_handle(),
+        });
+        (
+            windows.clipboard.clone(),
+            windows.queue.clone(),
+            windows.persistence.clone(),
+        )
+    }
+
+    pub(super) fn record_window(&self, changed: bool, cx: &mut Context<Self>) {
+        if self.persistence.is_none() {
+            return;
+        }
+        let snapshot = self.session_snapshot(cx);
+        let id = cx.entity_id();
+        let windows = cx.global_mut::<Windows>();
+        let additional = windows.members.len() > 1;
+        let Some(member) = windows
+            .members
+            .iter_mut()
+            .find(|m| m.view.entity_id() == id)
+        else {
+            return;
+        };
+        if member.snapshot.as_deref() == Some(&snapshot) {
+            return;
+        }
+        member.snapshot = Some(Arc::new(snapshot));
+        if changed || additional {
+            Self::publish_windows(cx);
+        }
+    }
+
+    // Snapshot each member at its own change boundary. Reading other windows
+    // directly here would re-enter a borrowed workspace during a tab move.
+    pub(super) fn publish_windows(cx: &mut App) {
+        if cx.try_global::<Restoring>().is_some_and(|r| r.0)
+            || !crate::preferences::current(cx).is_some_and(|p| p.restore_session)
+        {
+            return;
+        }
+        let windows = cx.global::<Windows>();
+        if windows.exiting || windows.members.is_empty() {
+            return;
+        }
+        let Some(writer) = windows.persistence.clone() else {
+            return;
+        };
+        let Some(snapshots) = windows
+            .members
+            .iter()
+            .map(|m| m.snapshot.clone())
+            .collect::<Option<Vec<_>>>()
+        else {
+            return;
+        };
+        writer.update(cx, |p, cx| p.schedule_session(snapshots, cx));
+    }
+
+    pub(super) fn quit_all(&mut self, _: &QuitExplorer, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.file_ops.update(cx, |q, cx| q.can_close(cx)) {
+            return;
+        }
+        self.remember_session(cx);
+        Self::publish_windows(cx);
+        cx.quit();
+    }
+
+    // Batch completion can race an ordinary navigation or a cross-window tab move.
+    pub(super) fn live_panes_in(&self, dir: &Path, cx: &Context<Self>) -> Vec<Entity<Pane>> {
+        let mut panes = Vec::new();
+        let mut collect = |ws: &Self| {
+            panes.extend(
+                ws.panels
+                    .iter()
+                    .flat_map(|slot| slot.panel.read(cx).panes())
+                    .filter(|pane| {
+                        let pane = pane.read(cx);
+                        !pane.is_deferred() && pane.dir() == dir
+                    })
+                    .cloned(),
+            );
+        };
+        collect(self);
+        for member in &cx.global::<Windows>().members {
+            if member.view.entity_id() != cx.entity_id()
+                && let Some(view) = member.view.upgrade()
+            {
+                collect(view.read(cx));
+            }
+        }
+        panes
+    }
+
+    pub(super) fn sync_window_bookmarks(&self, cx: &mut Context<Self>) {
+        let members = cx.global::<Windows>().members.clone();
+        for other in members {
+            if other.view.entity_id() != cx.entity_id() {
+                other
+                    .view
+                    .update(cx, |workspace, cx| {
+                        workspace.bookmarks.clone_from(&self.bookmarks);
+                        workspace.refresh_bookmarks(cx);
+                        cx.notify();
+                    })
+                    .ok();
+            }
+        }
+    }
+
+    pub fn route_targets(targets: Targets, cx: &mut App) {
+        let Some(windows) = cx.try_global::<Windows>() else {
+            return;
+        };
+        let active = cx.active_window();
+        let mut members = windows.members.clone();
+        members.sort_by_key(|member| Some(member.handle) != active);
+        let matching = members.iter().find(|m| {
+            let Some(ws) = m.view.upgrade() else {
+                return false;
+            };
+            targets.folders.first().is_some_and(|(path, _)| {
+                ws.read(cx).panels.iter().any(|slot| {
+                    slot.panel
+                        .read(cx)
+                        .panes()
+                        .any(|p| p.read(cx).dir() == path)
+                })
+            })
+        });
+        if let Some(member) = matching.or_else(|| members.first()) {
+            member
+                .handle
+                .update(cx, |_, window, cx| {
+                    member
+                        .view
+                        .update(cx, |ws, cx| ws.show_targets(targets, window, cx))
+                        .ok();
+                })
+                .ok();
+        }
+    }
+
+    pub(super) fn new_window(&mut self, detach: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.active_pane(cx);
+        let mut startup = StartupState::at(file_explorer_fs::home_dir());
+        startup.cli_dir = Some(pane.read(cx).dir().to_owned());
+        startup.bookmarks = self.bookmarks.clone();
+        startup.unavailable = self.unavailable_bookmarks.clone();
+        let drag = detach.then(|| TabDrag::active(self.active_panel(), window, cx));
+        let opened = open_window(startup, Targets::default(), drag, cx);
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = opened.await {
+                this.update(cx, |this, cx| {
+                    this.active_panel().update(cx, |panel, cx| {
+                        panel.show_action_error(format!("Cannot open window. {error}"), cx);
+                    })
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn send_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ticket = TabDrag::active(self.active_panel(), window, cx);
+        let split = self.panels.len() == 1;
+        if split {
+            let dir = self.active_pane(cx).read(cx).dir().to_owned();
+            self.add_panel(dir, window, cx);
+        } else {
+            self.active = (self.active + 1) % self.panels.len();
+        }
+        self.active_panel().update(cx, |target, cx| {
+            target.receive_tab(&ticket, None, split, window, cx)
+        });
+        self.focus_active(window, cx);
+    }
+}
+
+fn open_window(
+    startup: StartupState,
+    initial: Targets,
+    detached: Option<TabDrag>,
+    cx: &mut App,
+) -> Task<GpuiResult<WindowHandle<Root>>> {
+    let bounds = Bounds::centered(None, size(px(1200.0), px(760.0)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some(APP_TITLE.into()),
+            appears_transparent: true,
+            ..Default::default()
+        }),
+        // The workspace's top row is the title bar; see `workspace::titlebar`.
+        // `Root` draws the frame, its corners and the resize edges.
+        window_decorations: Some(WindowDecorations::Client),
+        app_id: Some("dev.file-explorer".into()),
+        window_background: WindowBackgroundAppearance::Blurred,
+        ..crate::window_options()
+    };
+    cx.open_window(options, move |window, cx| {
+        // Wayland reads the title from here, not from `TitlebarOptions`.
+        window.set_window_title(APP_TITLE);
+        // Wayland reports appearance per window, so sync from the window and
+        // keep following it when the system switches light/dark.
+        Theme::sync_system_appearance(Some(window), cx);
+        window
+            .observe_window_appearance(|window, cx| Theme::sync_system_appearance(Some(window), cx))
+            .detach();
+        let workspace = cx.new(|cx| Workspace::with_startup(startup, window, cx));
+        workspace.update(cx, |workspace, cx| {
+            workspace.show_targets(initial, window, cx);
+            if let Some(drag) = detached {
+                let target = workspace.active_panel().clone();
+                target.update(cx, |target, cx| {
+                    target.receive_tab(&drag, None, true, window, cx)
+                });
+            }
+        });
+        // The component layer fills the root with the theme's opaque background,
+        // which would cover the backdrop the sheet and the content well let
+        // through. `gpui_kit::open_window` offers no way to clear that fill.
+        cx.new(|cx| Root::new(workspace, window, cx).bg(transparent_black()))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::TestAppContext;
+
+    #[gpui_kit::test]
+    async fn detaching_moves_the_live_pane_and_keeps_shared_operations(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("entry"), "sample").unwrap();
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.set_global(crate::pane::LiveRefresh(false));
+        });
+        let mut ws = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Workspace::new(dir.path().to_owned(), window, cx));
+            ws = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let ws = ws.unwrap();
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-t ctrl-shift-l");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down");
+        let before = cx.update(|_, cx| ws.read(cx).active_pane(cx));
+        cx.simulate_keystrokes("ctrl-alt-w");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let group = cx.global::<Windows>();
+            assert_eq!(group.members.len(), 2);
+            let detached = group.members[1].view.upgrade().unwrap();
+            let moved = detached.read(cx).active_pane(cx);
+            assert_eq!(before, moved);
+            assert!(moved.read(cx).is_locked());
+            assert_eq!(moved.read(cx).selection().len(), 1);
+            assert_eq!(ws.read(cx).active_panel().read(cx).tab_count(), 1);
+            assert_eq!(
+                ws.read(cx).file_operations(),
+                detached.read(cx).file_operations()
+            );
+        });
+    }
+}

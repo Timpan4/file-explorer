@@ -88,6 +88,32 @@ impl GridLayout {
         left + self.tile - GAP
     }
 
+    pub(crate) fn intersect(self, rect: gpui_kit::Bounds<Pixels>, len: usize) -> Vec<usize> {
+        let left = f32::from(rect.left()) - PADDING - self.inset;
+        let right = f32::from(rect.right()) - PADDING - self.inset;
+        let top = f32::from(rect.top()) - PADDING;
+        let bottom = f32::from(rect.bottom()) - PADDING;
+        let height = self.row_height();
+        let stride = self.tile + GAP;
+        let first = (top / height).floor() as usize;
+        let end = (bottom / height).floor() as usize;
+        let mut hits = Vec::new();
+        for row in first..=end.min(len.div_ceil(self.cols)) {
+            let y = row as f32 * height;
+            if top > y + height - GAP || bottom < y {
+                continue;
+            }
+            for col in 0..self.cols {
+                let x = col as f32 * stride;
+                let index = row * self.cols + col;
+                if index < len && left <= x + self.tile && right >= x {
+                    hits.push(index);
+                }
+            }
+        }
+        hits
+    }
+
     /// Edge of the square picture area inside a tile.
     fn picture_edge(&self) -> f32 {
         self.tile - 2.0 * (BORDER_WIDTH + TILE_PADDING)
@@ -110,10 +136,14 @@ pub(crate) fn body(
     cx: &App,
 ) -> AnyElement {
     let state = pane.read(cx);
-    if let LoadState::Failed(message) = state.load_state() {
+    if let LoadState::Failed(message) = state.load_state()
+        && state.rows().is_empty()
+    {
         return empty_message(message.clone(), cx);
     }
     let target = DropTarget {
+        owner: pane.entity_id(),
+        generation: state.selection_scope(),
         panel: interactions.panel.clone(),
         directory: state.dir().to_path_buf(),
         list_pane: Some(pane.entity_id()),
@@ -132,7 +162,9 @@ pub(crate) fn body(
         let row_count = state.rows().len().div_ceil(layout.cols);
         let pane = pane.clone();
         let thumbnails = thumbnails.clone();
+        let viewport = scroll.clone();
         uniform_list("file-grid-rows", row_count, move |range, window, cx| {
+            Pane::track_viewport(&pane, &viewport, &range, layout.cols, window, cx);
             let max_edge = layout.max_edge(window);
             let chrome = TileChrome {
                 layout,
@@ -248,10 +280,8 @@ fn tile(
     let entry = &state.entries()[entry_index as usize];
     let selected = state.selection().is_selected(entry_index);
     let cursor = state.selection().cursor() == Some(entry_index);
-    let cut = interactions
-        .clipboard
-        .read(cx)
-        .is_cut(&state.entry_path(entry_index));
+    let path = state.entry_path(entry_index);
+    let cut = interactions.clipboard.read(cx).is_cut(&path);
     let theme = cx.theme();
     let (layout, glass) = (chrome.layout, chrome.glass);
     let edge = layout.picture_edge();
@@ -286,6 +316,7 @@ fn tile(
                     .gap_1()
                     .h(px(NAME_HEIGHT))
                     .child(div().min_w_0().truncate().child(entry.name.clone()))
+                    .children(crate::file_list::git_marker(pane, entry, cx))
                     .when(link, |el| {
                         el.child(
                             Icon::new(IconName::ExternalLink)
@@ -346,7 +377,7 @@ fn tile(
             }
         })
         .when(entry.hidden, |el| el.opacity(0.6));
-    bind_entry(element, pane, position, entry_index, interactions, cx)
+    bind_entry(element, pane, position, entry_index, path, interactions, cx)
         .child(
             div()
                 .flex()

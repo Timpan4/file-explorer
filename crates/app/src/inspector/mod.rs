@@ -3,6 +3,7 @@
 //! panel or tab changes.
 
 pub(crate) mod image;
+mod properties;
 mod text_preview;
 
 use crate::actions::ToggleInspector;
@@ -14,7 +15,8 @@ use crate::pane::Pane;
 use crate::panel::{BAR_HEIGHT, CHROME_TEXT};
 use file_explorer_core::{Entry, EntryKind};
 use file_explorer_fs::{
-    CancelFlag, FileInspection, FsError, InspectKind, InspectLimits, PreviewContent, inspect,
+    CancelFlag, FileInspection, FsError, InspectKind, InspectLimits, PreviewContent,
+    inspector::inspect_with_media,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
@@ -82,6 +84,7 @@ struct Details {
     kind_label: SharedString,
     size: Option<u64>,
     mode: Option<u32>,
+    identity: Option<file_explorer_fs::properties::Identity>,
     uid: Option<u32>,
     gid: Option<u32>,
     modified: Option<SystemTime>,
@@ -119,6 +122,7 @@ impl Snapshot {
                 kind_label: kind_label(kind, &path),
                 size: entry.metadata.map(|metadata| metadata.size),
                 mode: None,
+                identity: None,
                 uid: None,
                 gid: None,
                 modified: entry.metadata.and_then(|metadata| metadata.modified),
@@ -178,6 +182,7 @@ impl Snapshot {
                 kind_label: kind_label(inspection.kind, &inspection.path),
                 size: Some(inspection.size),
                 mode: inspection.mode,
+                identity: Some(inspection.identity),
                 uid: inspection.uid,
                 gid: inspection.gid,
                 modified: inspection.modified,
@@ -220,6 +225,7 @@ pub struct Inspector {
     /// Set when the running inspection is superseded or the dock closes.
     cancel: Arc<CancelFlag>,
     _load: Option<Task<()>>,
+    checksum: properties::ChecksumState,
     _observe_pane: Subscription,
     _release: Subscription,
 }
@@ -240,6 +246,7 @@ impl Inspector {
             image_zoom: image::Zoom::Fit,
             cancel: Arc::default(),
             _load: None,
+            checksum: properties::ChecksumState::default(),
             _observe_pane: cx.observe(pane, Self::sync),
             _release: release,
         };
@@ -302,6 +309,7 @@ impl Inspector {
             _ => None,
         };
         self.cancel_load();
+        self.checksum = properties::ChecksumState::default();
         // A reload of the same path keeps its snapshot visible until the new one lands.
         let keep = matches!(
             (&target, &self.snapshot),
@@ -331,8 +339,9 @@ impl Inspector {
         self.cancel = cancel.clone();
         self.loading = true;
         let path = request.path.clone();
+        let media = crate::preferences::current(cx).is_none_or(|p| p.media);
         let work = cx.background_spawn(async move {
-            inspect(&path, &LIMITS, &cancel).map(Snapshot::from_inspection)
+            inspect_with_media(&path, &LIMITS, &cancel, media).map(Snapshot::from_inspection)
         });
         self._load = Some(cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -359,6 +368,9 @@ impl Inspector {
         self.loading = false;
         self._load = None;
         self.replace_snapshot(Some(snapshot), cx);
+        if self.checksum.requested {
+            self.request_hash(cx);
+        }
         cx.notify();
     }
 
@@ -546,7 +558,12 @@ impl Inspector {
                                 .truncate()
                                 .text_color(theme.foreground),
                         )
-                })),
+                }))
+                .when(
+                    details.identity.is_some()
+                        && matches!(details.kind, InspectKind::Directory | InspectKind::File),
+                    |div| div.child(self.property_actions(details, cx)),
+                ),
         )
     }
 }

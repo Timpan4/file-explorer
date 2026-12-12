@@ -1,6 +1,6 @@
 //! One panel: its tab strip, toolbar (navigation, breadcrumb/address, and filter), the
 //! active tab's file list, and a bottom bar with the view controls and counts. The
-//! window shows one panel or two side by side.
+//! workspace can lay out any combination of rows and columns.
 
 use crate::actions::*;
 use crate::file_list::HeaderResize;
@@ -30,16 +30,22 @@ mod breadcrumb;
 mod context_menu;
 pub(crate) mod drag_drop;
 mod list;
+mod marquee;
+mod tab_drag;
 mod tabs;
+pub(crate) use tab_drag::TabDrag;
 mod toolbar;
 
 pub(crate) enum PanelEvent {
+    Vacated,
+    Edited(Option<file_explorer_fs::recovery::EntryEdit>),
     /// The panel's last tab was closed.
     Closed,
     /// The title bar's close control was pressed.
     CloseWindow,
     /// One of the panel's tabs arrived at a folder.
     Visited(PathBuf),
+    Scrolled,
     FileOperation(FileCommand),
     DropTransfer(TransferRequest),
     /// Show a folder in the other panel, splitting the window first. The other panel
@@ -47,6 +53,7 @@ pub(crate) enum PanelEvent {
     OpenInOtherPanel(PathBuf),
     /// Add the folder to the bookmarks, or remove it if it is already there.
     ToggleBookmarkPath(PathBuf),
+    Connect(String),
 }
 
 struct Tab {
@@ -87,6 +94,7 @@ pub struct Panel {
     /// The grid's tile size, kept while the details view shows.
     density: GridDensity,
     grid: GridState,
+    marquee: Option<marquee::Marquee>,
     thumbnails: Entity<Thumbnails>,
     frame: FrameEdge,
     /// The tab strip's horizontal scroll, so an activated tab can be brought into view.
@@ -151,12 +159,17 @@ impl Panel {
             view_mode: ViewMode::default(),
             density: GridDensity::default(),
             grid: GridState::default(),
+            marquee: None,
             thumbnails,
             frame: FrameEdge::default(),
             tab_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         }
+    }
+
+    pub(crate) fn frame_corners(&self) -> Corners<Pixels> {
+        self.frame.corners
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {
@@ -193,6 +206,28 @@ impl Panel {
 
     /// Switches between details and grid. A grid mode also sets the remembered density.
     pub fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        self.apply_mode(mode, cx);
+        self.save_view(cx);
+    }
+
+    fn save_view(&self, cx: &mut Context<Self>) {
+        let pane = self.active_pane().read(cx);
+        let view = file_explorer_core::state::FolderView {
+            path: pane.dir().to_owned(),
+            mode: self.view_mode.into(),
+            sort: pane.sort(),
+            hidden: pane.show_hidden(),
+        };
+        crate::preferences::remember(view, cx);
+    }
+
+    fn use_folder_view(&mut self, cx: &mut Context<Self>) {
+        if let Some(view) = crate::preferences::folder(self.active_pane().read(cx).dir(), cx) {
+            self.apply_mode(view.mode.into(), cx);
+        }
+    }
+
+    pub(crate) fn apply_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
         if let ViewMode::Grid(density) = mode {
             self.density = density;
         }
@@ -209,6 +244,9 @@ impl Panel {
                 if let Some(position) = pane.selection().cursor_position(pane.rows()) {
                     pane.scroll
                         .scroll_to_item(position, gpui_kit::ScrollStrategy::Nearest);
+                } else if pane.has_complete_listing() {
+                    pane.scroll
+                        .scroll_to_item_strict(pane.first_visible(), gpui_kit::ScrollStrategy::Top);
                 }
             }
             ViewMode::Grid(_) => self.grid.reset(),
@@ -319,7 +357,16 @@ impl Panel {
                 cx.emit(PanelEvent::Visited(pane.read(cx).dir().to_path_buf()));
                 if pane == self.active_pane() {
                     self.editing_address = false;
+                    self.use_folder_view(cx);
                     self.sync_filter(window, cx);
+                }
+            }
+            PaneEvent::Edited(edit) => cx.emit(PanelEvent::Edited(edit.clone())),
+            // Prepaint already showed the new viewport. Saving it needs no redraw.
+            PaneEvent::Scrolled => return cx.emit(PanelEvent::Scrolled),
+            PaneEvent::ViewChanged => {
+                if pane == self.active_pane() {
+                    self.save_view(cx);
                 }
             }
             PaneEvent::Failed(message) => self.error = Some(message.clone()),
@@ -356,6 +403,20 @@ impl Render for Panel {
             .id("panel")
             .key_context(PANEL)
             .track_focus(&self.focus)
+            .on_mouse_down(
+                gpui_kit::MouseButton::Navigate(gpui_kit::NavigationDirection::Back),
+                cx.listener(|this, _, w, cx| {
+                    this.focus_list(w, cx);
+                    this.with_pane(cx, |p, cx| p.go_back(cx));
+                }),
+            )
+            .on_mouse_down(
+                gpui_kit::MouseButton::Navigate(gpui_kit::NavigationDirection::Forward),
+                cx.listener(|this, _, w, cx| {
+                    this.focus_list(w, cx);
+                    this.with_pane(cx, |p, cx| p.go_forward(cx));
+                }),
+            )
             .flex()
             .flex_col()
             .flex_1()
@@ -381,6 +442,8 @@ impl Render for Panel {
                 let dir = this.active_pane().read(cx).dir().to_path_buf();
                 this.open_tab(dir, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &TabLeft, w, cx| this.reorder(-1, w, cx)))
+            .on_action(cx.listener(|this, _: &TabRight, w, cx| this.reorder(1, w, cx)))
             .on_action(cx.listener(Self::close_tab))
             .on_action(cx.listener(Self::toggle_tab_lock))
             .on_action(cx.listener(Self::duplicate_tab))

@@ -133,7 +133,15 @@ fn parse_uris<'a>(mode: ClipboardMode, lines: impl Iterator<Item = &'a [u8]>) ->
     }
 }
 
-fn decode_uri(uri: &[u8]) -> Option<PathBuf> {
+/// Encodes an absolute local path, including non-UTF-8 names, for desktop protocols.
+pub fn file_uri(path: &Path) -> String {
+    let mut bytes = Vec::new();
+    encode_uri(path, &mut bytes);
+    String::from_utf8(bytes).expect("percent-encoding produces ASCII")
+}
+
+/// Accept only local file URIs.
+pub fn decode_uri(uri: &[u8]) -> Option<PathBuf> {
     let scheme = b"file://";
     if !uri.get(..scheme.len())?.eq_ignore_ascii_case(scheme) {
         return None;

@@ -304,7 +304,10 @@ fn main() -> anyhow::Result<()> {
         if let Some(filter) = &options.filter {
             panel.update(cx, |panel, cx| panel.set_filter(filter, window, cx));
         }
-        let pane = panel.read(cx).active_pane().clone();
+    })?;
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let pane = workspace.read(cx).active_pane(cx);
         pane.update(cx, |pane, cx| {
             // Batch rename needs two rows, so its selection starts at the first row.
             if options.batch_rename.is_some() {
@@ -316,7 +319,7 @@ fn main() -> anyhow::Result<()> {
                 pane.move_cursor_to(options.select, true, cx);
             }
         });
-    })?;
+    });
     cx.run_until_parked();
 
     if options.inspector {

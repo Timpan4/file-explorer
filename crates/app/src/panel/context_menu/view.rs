@@ -43,6 +43,8 @@ pub(super) struct SearchMenu {
     /// The flyout can be open with nothing in it highlighted, for example while
     /// the pointer rests on its trigger.
     submenu_open: bool,
+    /// A keyboard move has requested a scroll that GPUI applies during prepaint.
+    pending_scroll: bool,
     submenu_active: Option<usize>,
     /// The window size of the last render, to recheck the flyout after a resize.
     rendered_size: Option<Size<Pixels>>,
@@ -98,6 +100,7 @@ impl SearchMenu {
             rows: Rows::default(),
             active: None,
             submenu_open: false,
+            pending_scroll: false,
             submenu_active: None,
             rendered_size: None,
             scroll: ScrollHandle::new(),
@@ -144,7 +147,7 @@ impl SearchMenu {
     /// The open submenu's highlight, closing the submenu first if its trigger has
     /// left the visible list, for example after the window shrank without a scroll.
     fn live_submenu(&mut self, cx: &mut Context<Self>) -> Option<usize> {
-        if self.submenu_open && self.visible_active_bounds().is_none() {
+        if self.submenu_open && !self.pending_scroll && self.visible_active_bounds().is_none() {
             self.close_submenu();
             cx.notify();
         }
@@ -191,6 +194,7 @@ impl SearchMenu {
         scroll.scroll_to_item(position);
         // The flyout belongs to the trigger the highlight just left.
         if !in_submenu {
+            self.pending_scroll = self.visible_active_bounds().is_none();
             self.close_submenu();
         }
         cx.notify();
@@ -217,7 +221,7 @@ impl SearchMenu {
     fn can_open_submenu(&self) -> bool {
         self.active.is_some_and(|index| {
             matches!(self.items[index].group, Group::SubmenuTrigger(_))
-                && self.visible_active_bounds().is_some()
+                && (self.pending_scroll || self.visible_active_bounds().is_some())
         })
     }
 
@@ -229,6 +233,7 @@ impl SearchMenu {
             }
             return;
         }
+        self.pending_scroll = false;
         if self.active != Some(index) {
             self.active = Some(index);
             self.close_submenu();
@@ -319,8 +324,13 @@ impl Render for SearchMenu {
             .flatten();
         // A flyout whose trigger left the list stays closed, even when a later
         // resize brings the trigger back.
+        let scrolling = std::mem::take(&mut self.pending_scroll);
         if self.submenu_open && anchor.is_none() {
-            self.close_submenu();
+            if scrolling {
+                cx.on_next_frame(window, |_, _, cx| cx.notify());
+            } else {
+                self.close_submenu();
+            }
         }
         let submenu = anchor.map(|target| {
             anchored()

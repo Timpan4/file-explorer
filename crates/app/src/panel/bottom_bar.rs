@@ -70,9 +70,12 @@ impl Panel {
             .min_w_0()
             .truncate()
             .text_color(theme.danger)
-            .when_some(self.error.clone(), |el, error| {
-                el.child(Label::new(error).text_color(theme.danger).truncate())
-            });
+            .when_some(
+                self.error
+                    .clone()
+                    .or_else(|| pane.warning().map(str::to_owned)),
+                |el, error| el.child(Label::new(error).text_color(theme.danger).truncate()),
+            );
 
         div()
             .flex_none()

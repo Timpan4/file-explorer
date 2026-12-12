@@ -1,4 +1,7 @@
 mod clipboard;
+mod work;
+use file_explorer_fs::recovery::Undo;
+pub(crate) use work::Work;
 pub(crate) mod native_clipboard;
 
 use clipboard::CutGeneration;
@@ -7,12 +10,16 @@ use native_clipboard::NativePaste;
 
 use crate::glass::{Glass, GlassStyled as _};
 use crate::motion::{self, Enter, Speed};
-use crate::{actions::FocusList, format, panel::BAR_HEIGHT};
+use crate::{
+    actions::{self, FocusList},
+    format,
+    panel::BAR_HEIGHT,
+};
 use file_explorer_core::{
     ConflictChoice, ConflictResolution, ItemOutcome, ItemReport, TransferKind, TransferProgress,
     TransferRequest, TransferSummary,
 };
-use file_explorer_fs::{CancelFlag, transfer::execute_transfer};
+use file_explorer_fs::{CancelFlag, transfer::execute_recoverable};
 use futures::{StreamExt as _, channel::mpsc};
 use gpui_kit::base::Disableable as _;
 use gpui_kit::component::{
@@ -58,6 +65,7 @@ struct ActiveJob {
     reply: Option<blocking::Sender<ConflictResolution>>,
     progress: TransferProgress,
     conflict: Option<PathBuf>,
+    extra: Option<ConflictChoice>,
     apply_to_remaining: bool,
 }
 
@@ -78,14 +86,17 @@ impl Drop for ActiveJob {
 
 enum WorkerEvent {
     Progress,
-    Conflict(PathBuf),
+    Conflict(PathBuf, Option<ConflictChoice>),
 }
 
 pub struct FileOpsQueue {
+    transfers_started: u64,
     clipboard: Entity<FileClipboard>,
     native: Option<NativePaste>,
     pending: VecDeque<Pending>,
     active: Option<ActiveJob>,
+    auxiliary: Option<work::Running>,
+    undo: Option<Undo>,
     task: Option<Task<()>>,
     summary: TransferSummary,
     issues: Vec<String>,
@@ -100,9 +111,12 @@ impl FileOpsQueue {
     pub(crate) fn new(clipboard: Entity<FileClipboard>, cx: &mut Context<Self>) -> Self {
         Self {
             native: NativePaste::attach(cx),
+            transfers_started: 0,
             clipboard,
             pending: VecDeque::new(),
             active: None,
+            auxiliary: None,
+            undo: None,
             task: None,
             summary: TransferSummary::default(),
             issues: Vec::new(),
@@ -116,8 +130,13 @@ impl FileOpsQueue {
         self.push(Job { request, cut: None }, cx);
     }
 
+    /// Monotonic dispatch count, including jobs that have already finished.
+    pub fn transfers_started(&self) -> u64 {
+        self.transfers_started
+    }
+
     pub fn is_busy(&self) -> bool {
-        self.active.is_some() || !self.pending.is_empty()
+        self.active.is_some() || self.auxiliary.is_some() || !self.pending.is_empty()
     }
 
     pub fn conflict(&self) -> Option<&Path> {
@@ -133,7 +152,7 @@ impl FileOpsQueue {
     }
 
     fn start_next(&mut self, cx: &mut Context<Self>) {
-        if self.active.is_some() {
+        if self.active.is_some() || self.auxiliary.is_some() {
             return;
         }
         // A paste still reading the clipboard blocks everything requested after it.
@@ -144,6 +163,7 @@ impl FileOpsQueue {
         let Some(Pending::Job(Job { request, cut })) = self.pending.pop_front() else {
             return;
         };
+        self.transfers_started += 1;
         let request = Arc::new(request);
 
         let cancel = Arc::new(CancelFlag::default());
@@ -160,6 +180,7 @@ impl FileOpsQueue {
                 bytes_copied: 0,
             },
             conflict: None,
+            extra: None,
             apply_to_remaining: false,
         });
 
@@ -169,7 +190,7 @@ impl FileOpsQueue {
         let worker_request = request.clone();
         let worker = cx.background_spawn(async move {
             let execute = move || {
-                execute_transfer(
+                execute_recoverable(
                     &worker_request,
                     &cancel,
                     |update| {
@@ -183,9 +204,9 @@ impl FileOpsQueue {
                             events.unbounded_send(WorkerEvent::Progress).ok();
                         }
                     },
-                    |_, target| {
+                    |_, target, extra| {
                         if events
-                            .unbounded_send(WorkerEvent::Conflict(target.to_path_buf()))
+                            .unbounded_send(WorkerEvent::Conflict(target.to_path_buf(), extra))
                             .is_ok()
                         {
                             decisions
@@ -228,11 +249,12 @@ impl FileOpsQueue {
                                 active.progress = progress;
                             }
                         }
-                        WorkerEvent::Conflict(target) if active.reply.is_some() => {
+                        WorkerEvent::Conflict(target, extra) if active.reply.is_some() => {
+                            active.extra = extra;
                             active.conflict = Some(target);
                             active.apply_to_remaining = false;
                         }
-                        WorkerEvent::Conflict(_) => return,
+                        WorkerEvent::Conflict(..) => return,
                     }
                     cx.notify();
                 });
@@ -243,24 +265,32 @@ impl FileOpsQueue {
                 // Give GPUI a turn for input and painting even when that happens.
                 yield_to_ui().await;
             }
-            let reports = worker.await.unwrap_or_else(|error| {
-                request
-                    .sources
-                    .iter()
-                    .map(|source| ItemReport {
-                        source: source.clone(),
-                        outcome: ItemOutcome::Failed {
-                            message: format!(
-                                "Could not {} {}: {error}",
-                                label(request.kind).to_lowercase(),
-                                source.display()
-                            ),
-                        },
-                    })
-                    .collect()
+            let (reports, undo) = worker.await.unwrap_or_else(|error| {
+                (
+                    request
+                        .sources
+                        .iter()
+                        .map(|source| ItemReport {
+                            source: source.clone(),
+                            outcome: ItemOutcome::Failed {
+                                message: format!(
+                                    "Could not {} {}: {error}",
+                                    label(request.kind).to_lowercase(),
+                                    source.display()
+                                ),
+                            },
+                        })
+                        .collect(),
+                    Undo::default(),
+                )
             });
-            this.update(cx, |queue, cx| queue.finish(&request, cut, reports, cx))
-                .ok();
+            this.update(cx, |queue, cx| {
+                if undo.available() || undo.incomplete() {
+                    queue.undo = undo.available().then_some(undo);
+                }
+                queue.finish(&request, cut, reports, cx);
+            })
+            .ok();
         }));
     }
 
@@ -324,6 +354,8 @@ impl FileOpsQueue {
 
     fn resolve(&mut self, choice: ConflictChoice, cx: &mut Context<Self>) {
         if let Some(job) = &mut self.active
+            && (matches!(choice, ConflictChoice::Skip | ConflictChoice::KeepBoth)
+                || job.extra == Some(choice))
             && job.conflict.take().is_some()
             && let Some(reply) = &job.reply
         {
@@ -334,6 +366,18 @@ impl FileOpsQueue {
                 })
                 .ok();
             cx.notify();
+        }
+    }
+
+    fn answer_conflict(
+        &mut self,
+        choice: ConflictChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.resolve(choice, cx);
+        if self.conflict().is_none() {
+            window.dispatch_action(Box::new(FocusList), cx);
         }
     }
 
@@ -353,7 +397,10 @@ impl FileOpsQueue {
     }
 
     pub(crate) fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active.is_some() || self.summary != TransferSummary::default() {
+        if self.active.is_some()
+            || self.auxiliary.is_some()
+            || self.summary != TransferSummary::default()
+        {
             window.focus(&self.focus, cx);
         }
     }
@@ -404,30 +451,57 @@ impl FileOpsQueue {
                 )
             })
             .when(job.conflict.is_some(), |row| {
-                row.child(
-                    div()
-                        .flex_none()
-                        .debug_selector(|| "file-ops-apply".into())
-                        .child(
-                            Checkbox::new("apply-to-remaining")
-                                .small()
-                                .label("Apply to remaining")
-                                .checked(job.apply_to_remaining)
-                                .on_click(cx.listener(|queue, checked: &bool, _, cx| {
-                                    if let Some(job) = &mut queue.active {
-                                        job.apply_to_remaining = *checked;
-                                        cx.notify();
-                                    }
-                                })),
-                        ),
-                )
-                .child(self.conflict_button("file-ops-skip", "Skip", ConflictChoice::Skip, cx))
-                .child(self.conflict_button(
-                    "file-ops-keep",
-                    "Keep Both",
-                    ConflictChoice::KeepBoth,
-                    cx,
-                ))
+                row.key_context(actions::CONFLICT)
+                    .on_action(cx.listener(|queue, _: &actions::KeepBoth, window, cx| {
+                        queue.answer_conflict(ConflictChoice::KeepBoth, window, cx);
+                    }))
+                    .on_action(cx.listener(|queue, _: &actions::SkipConflict, window, cx| {
+                        queue.answer_conflict(ConflictChoice::Skip, window, cx);
+                    }))
+                    .on_action(cx.listener(|queue, _: &actions::ReplaceFile, window, cx| {
+                        queue.answer_conflict(ConflictChoice::Replace, window, cx);
+                    }))
+                    .on_action(cx.listener(|queue, _: &actions::MergeFolders, window, cx| {
+                        queue.answer_conflict(ConflictChoice::Merge, window, cx);
+                    }))
+                    .on_action(cx.listener(|queue, _: &actions::ApplyRemaining, _, cx| {
+                        if let Some(job) = &mut queue.active {
+                            job.apply_to_remaining = !job.apply_to_remaining;
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex_none()
+                            .debug_selector(|| "file-ops-apply".into())
+                            .child(
+                                Checkbox::new("apply-to-remaining")
+                                    .small()
+                                    .label("Apply to remaining")
+                                    .checked(job.apply_to_remaining)
+                                    .on_click(cx.listener(|queue, checked: &bool, _, cx| {
+                                        if let Some(job) = &mut queue.active {
+                                            job.apply_to_remaining = *checked;
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    )
+                    .when_some(job.extra, |row, choice| {
+                        let label = if choice == ConflictChoice::Merge {
+                            "Merge"
+                        } else {
+                            "Replace"
+                        };
+                        row.child(self.conflict_button("file-ops-resolve", label, choice, cx))
+                    })
+                    .child(self.conflict_button("file-ops-skip", "Skip", ConflictChoice::Skip, cx))
+                    .child(self.conflict_button(
+                        "file-ops-keep",
+                        "Keep Both",
+                        ConflictChoice::KeepBoth,
+                        cx,
+                    ))
             })
             .child(
                 div()
@@ -500,6 +574,17 @@ impl FileOpsQueue {
                     .when(!self.issues.is_empty(), |text| text.text_color(danger))
                     .child(text),
             )
+            .when(self.undo.is_some(), |row| {
+                row.child(
+                    Button::new("file-ops-undo")
+                        .small()
+                        .ghost()
+                        .label("Undo")
+                        .on_click(cx.listener(|queue, _, _, cx| {
+                            queue.undo_transfer(cx);
+                        })),
+                )
+            })
             .when(!self.issues.is_empty(), |row| {
                 row.child(
                     div().debug_selector(|| "file-ops-details".into()).child(
@@ -542,12 +627,14 @@ impl Render for FileOpsQueue {
         let theme = cx.theme().clone();
         let glass = Glass::of(cx);
         let idle = self.active.is_none()
+            && self.auxiliary.is_none()
             && self.summary == TransferSummary::default()
             && !self.close_requested;
         if idle {
             return div().into_any_element();
         }
         let bar = div()
+            .key_context(actions::FILE_OPS)
             .debug_selector(|| "file-ops-bar".into())
             .flex_none()
             .flex()
@@ -590,6 +677,7 @@ impl Render for FileOpsQueue {
                     .bg(glass.content)
                     .map(|bar| match &self.active {
                         Some(job) => bar.child(self.active_strip(job, cx)),
+                        None if self.auxiliary.is_some() => bar.child(self.work_strip(cx)),
                         // A close vetoed by a paste that is still reading the
                         // clipboard has no job to describe yet.
                         None if self.close_requested => bar.child(

@@ -5,43 +5,65 @@ use gpui_kit::Context;
 use std::path::PathBuf;
 
 impl Pane {
+    /// An external reveal can refer to several freshly downloaded items. Re-list
+    /// once so we select from the same generation, even in an existing tab.
+    pub(crate) fn reveal_names(&mut self, names: Vec<std::ffi::OsString>, cx: &mut Context<Self>) {
+        self.leave_rename(cx);
+        self.view.filter.clear();
+        self.view.show_hidden |= names
+            .iter()
+            .any(|name| name.as_encoded_bytes().starts_with(b"."));
+        self.select_after_load = None;
+        self.reveal_after_load = names;
+        self.load(cx);
+        self.changed(cx);
+    }
+
     /// Opens the folder holding `target` and selects `target` by its exact raw name.
     ///
     /// The filter is cleared and hidden files are shown when `target` itself is a dot
     /// name, so the row cannot be projected away. Only the name matters: the list
     /// filters the opened folder's rows, not the folders above it. In another folder the
-    /// selection lands with the listing; in the current folder it applies now.
+    /// selection lands with the listing. In this folder it follows projection.
     pub fn reveal_path(&mut self, target: PathBuf, cx: &mut Context<Self>) {
         let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
             return;
         };
         let name = name.to_os_string();
-        if name.to_string_lossy().starts_with('.') {
-            // Set before navigating: the load projects with the view as it is now.
-            self.view.show_hidden = true;
-        }
-
+        let hidden = name.as_encoded_bytes().starts_with(b".");
         if self.dir() != parent {
             self.navigate(parent.to_path_buf(), cx);
-            // Navigation clears any pending selection, so this goes after it.
+            // The folder's stored preferences may have hidden the target.
+            self.view.show_hidden |= hidden;
             self.select_after_load = Some(name);
             return;
         }
 
         self.leave_rename(cx);
+        let already_visible = self.view.filter.is_empty()
+            && (!hidden || self.view.show_hidden)
+            && !self.is_showing_previous_folder()
+            && !self.projection_pending()
+            && !self.provisional;
         self.view.filter.clear();
-        let listed = self.update_selection(|pane| {
-            pane.reproject();
-            !pane.is_showing_previous_folder()
-                && pane.selection.select_name(&pane.listing.entries, &name)
-        });
-        if listed {
+        self.view.show_hidden |= hidden;
+        // A visible row needs no projection. Preserve immediate selection
+        // during refresh so it takes precedence over a pending batch remap.
+        if already_visible
+            && self
+                .update_selection(|pane| pane.selection.select_name(&pane.listing.entries, &name))
+        {
+            self.pending_reveal = None;
             self.scroll_to_cursor();
             self.changed(cx);
-        } else {
-            // The listing predates the entry or is still loading; select on arrival.
-            self.select_after_load = Some(name);
+            return;
+        }
+        self.pending_reveal = Some((name, self.selection_revision));
+        if self.is_showing_previous_folder() || !self.listing.resolved || self.provisional {
             self.load(cx);
+        } else {
+            self.request_reprojection(true, cx);
+            self.changed(cx);
         }
     }
 }

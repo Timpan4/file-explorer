@@ -109,7 +109,7 @@ impl Source {
 }
 
 trait Adapter: Send + Sync {
-    fn offer(&self, source: Source, initial: Arc<ClipboardPayloads>) -> bool;
+    fn offer(&self, source: Source, initial: Arc<ClipboardPayloads>) -> oneshot::Receiver<()>;
     fn available(&self) -> bool;
     fn receive(
         &self,
@@ -149,6 +149,12 @@ impl NativeClipboard {
         if cx.compositor_name() != "Wayland" {
             return Err(io::Error::other("no Wayland session"));
         }
+        Self::connect_display(cx)
+    }
+
+    /// Connect to WAYLAND_DISPLAY explicitly, including on an offscreen GPUI host.
+    #[cfg(target_os = "linux")]
+    pub fn connect_display(cx: &gpui_kit::App) -> io::Result<Self> {
         let (ownership, losses) = Self::ownership_channel();
         let adapter = Arc::new(wayland::WaylandClipboard::start(
             ownership.clone(),
@@ -280,7 +286,7 @@ impl ClipboardRecorder {
 }
 
 impl Adapter for ClipboardRecorder {
-    fn offer(&self, source: Source, initial: Arc<ClipboardPayloads>) -> bool {
+    fn offer(&self, source: Source, initial: Arc<ClipboardPayloads>) -> oneshot::Receiver<()> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.selection += 1;
         state.gnome = None;
@@ -291,7 +297,9 @@ impl Adapter for ClipboardRecorder {
             payloads: initial.as_ref().clone(),
         });
         state.active = Some(source);
-        true
+        let (reply, published) = oneshot::channel();
+        let _ = reply.send(());
+        published
     }
 
     fn available(&self) -> bool {

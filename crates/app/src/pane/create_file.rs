@@ -20,16 +20,27 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<String, FsError>> {
+        if self.is_showing_previous_folder() {
+            return Task::ready(Err(FsError::InvalidName(
+                "folder unavailable, retry with F5",
+            )));
+        }
         // The new entry must be visible for its inline rename to show.
         self.set_filter("", cx);
         let dir = self.dir().to_path_buf();
         let window = window.window_handle();
         cx.spawn(async move |this, cx| {
-            let name = {
+            let (name, edit) = {
                 let dir = dir.clone();
-                cx.background_spawn(async move { create(&dir) }).await?
+                cx.background_spawn(async move {
+                    let name = create(&dir)?;
+                    let edit = fs::recovery::EntryEdit::record(&dir.join(&name), None);
+                    Ok::<_, FsError>((name, edit))
+                })
+                .await?
             };
             this.update(cx, |pane, cx| {
+                cx.emit(super::PaneEvent::Edited(edit));
                 if pane.dir() == dir {
                     let raw_name = OsString::from(&name);
                     pane.select_after_load = Some(raw_name.clone());

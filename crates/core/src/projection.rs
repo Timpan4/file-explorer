@@ -1,8 +1,8 @@
 use crate::file_type::{TypeLabel, type_label};
-use crate::{Entry, EntryKind, fuzzy::fuzzy_score, natural_cmp};
+use crate::{Entry, EntryKind, fuzzy::fold, natural_cmp};
 use std::cmp::Ordering;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum SortField {
     #[default]
     Name,
@@ -11,7 +11,7 @@ pub enum SortField {
     Size,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum SortDirection {
     #[default]
     Ascending,
@@ -27,7 +27,7 @@ impl SortDirection {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct SortSpec {
     pub field: SortField,
     pub direction: SortDirection,
@@ -92,15 +92,18 @@ fn project_rows(
     show_folder_sizes: bool,
 ) -> Vec<u32> {
     let needle = filter.trim().to_lowercase();
+    // Filtering needs a yes/no subsequence check. Computing the optimal
+    // alignment for every filename is only useful for ranked search.
+    let pattern: Vec<char> = needle
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(fold)
+        .collect();
     let mut rows: Vec<u32> = entries
         .iter()
         .enumerate()
         .filter(|(_, entry)| show_hidden || !entry.hidden)
-        .filter(|(_, entry)| {
-            needle.is_empty()
-                || entry.name.to_lowercase().contains(&needle)
-                || fuzzy_score(&needle, &entry.name).is_some()
-        })
+        .filter(|(_, entry)| pattern.is_empty() || matches_name(&entry.name, &needle, &pattern))
         .map(|(index, _)| index as u32)
         .collect();
 
@@ -125,6 +128,19 @@ fn project_rows(
         )
     });
     rows
+}
+
+fn matches_name(name: &str, needle: &str, pattern: &[char]) -> bool {
+    if name.is_ascii() {
+        let mut bytes = name.bytes();
+        return pattern
+            .iter()
+            .all(|&want| bytes.any(|b| char::from(b.to_ascii_lowercase()) == want));
+    }
+    // Full Unicode lowercasing can expand one character into several or
+    // depend on its neighbours. Keep the original substring semantics.
+    let mut chars = name.chars().map(fold);
+    pattern.iter().all(|&want| chars.any(|c| c == want)) || name.to_lowercase().contains(needle)
 }
 
 fn compare(
@@ -185,6 +201,33 @@ mod tests {
             size,
             modified: None,
         })
+    }
+
+    #[test]
+    fn fast_filter_agrees_with_substring_and_ranked_membership() {
+        for name in [
+            "file 10",
+            "İstanbul",
+            "Årsrapport",
+            "Straße",
+            "ΚΟΣ",
+            "data.tar.gz",
+            "Σίσυφος",
+            "ß",
+            "🗂 report",
+        ] {
+            for query in [
+                " ", "fr", "fl 1", "f  1", "I", "İ", "ς", "Σ", "År", "ss", "ße", "ΣΣ", "d.g",
+                "🗂rep", "tar.gz", "xy",
+            ] {
+                let needle = query.trim().to_lowercase();
+                let expected = name.to_lowercase().contains(&needle)
+                    || crate::fuzzy_score(&needle, name).is_some();
+                let actual =
+                    !project(&[file(name, 0)], query, false, SortSpec::default()).is_empty();
+                assert_eq!(actual, expected, "{query:?} in {name:?}");
+            }
+        }
     }
 
     #[test]

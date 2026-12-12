@@ -118,8 +118,12 @@ pub(super) mod linux {
             if self.sibling_index.is_none() {
                 let choice = prompt(&self.path());
                 check_cancel(cancel)?;
-                if choice == ConflictChoice::Skip {
-                    return Ok(false);
+                match choice {
+                    ConflictChoice::Skip => return Ok(false),
+                    ConflictChoice::KeepBoth => {}
+                    ConflictChoice::Replace | ConflictChoice::Merge => {
+                        return Err(io::Error::other("destination changed during transfer").into());
+                    }
                 }
             }
             let index = match self.sibling_index {
@@ -335,6 +339,9 @@ mod tests {
                 "another sibling"
             );
             match choice {
+                ConflictChoice::Merge | ConflictChoice::Replace => {
+                    unreachable!("only Skip and Keep Both in this test")
+                }
                 ConflictChoice::Skip => {
                     assert_eq!(reports[0].outcome, ItemOutcome::Skipped);
                     assert_only_entries(&dest, &["file (2).txt", "file.txt"]);

@@ -143,6 +143,9 @@ fn panel(dirs: &[&Path], active_tab: usize) -> PanelSnapshot {
         tabs: dirs
             .iter()
             .map(|dir| TabSnapshot {
+                first_visible: 0,
+                mount: None,
+                locked: false,
                 dir: dir.to_path_buf(),
             })
             .collect(),
@@ -161,6 +164,7 @@ fn restore_lists_only_the_focused_tab_and_applies_the_cli_path(cx: &mut TestAppC
     let right = folder(root.path(), "right");
     let cli = folder(root.path(), "cli");
     let saved = SessionSnapshot {
+        layout: file_explorer_core::layout::PanelLayout::columns(2),
         panels: vec![
             panel(&[&left, &left_selected], 1),
             panel(&[&right.join("gone/nested"), &home], 1),
@@ -207,6 +211,7 @@ fn restore_lists_only_the_focused_tab_and_applies_the_cli_path(cx: &mut TestAppC
     assert_eq!(
         load_session(&locations).value,
         Some(SessionSnapshot {
+            layout: file_explorer_core::layout::PanelLayout::columns(2),
             panels: vec![
                 panel(&[&left, &left_selected], 0),
                 panel(&[&right, &cli], 0)
@@ -264,6 +269,7 @@ fn latest_session_is_saved_on_quit_without_waiting_for_the_debounce(cx: &mut Tes
     assert_eq!(
         load_session(&locations).value,
         Some(SessionSnapshot {
+            layout: file_explorer_core::layout::PanelLayout::columns(2),
             panels: vec![panel(&[&home, &home], 1), panel(&[&home], 0)],
             active_panel: 1,
             sidebar_collapsed: false,
@@ -357,6 +363,7 @@ fn archive_tabs_restore_inside_the_archive(cx: &mut TestAppContext) {
     save_session(
         &locations,
         &SessionSnapshot {
+            layout: Default::default(),
             panels: vec![panel(&[&gone, &inner], 1)],
             active_panel: 0,
             sidebar_collapsed: false,
@@ -373,4 +380,196 @@ fn archive_tabs_restore_inside_the_archive(cx: &mut TestAppContext) {
     assert!(window.debug_bounds("file-row-readme.txt").is_some());
     press(window, "ctrl-shift-tab");
     assert_eq!(dir(&workspace, window), root.path());
+}
+
+fn single_tab(dir: &Path) -> SessionSnapshot {
+    SessionSnapshot {
+        layout: Default::default(),
+        panels: vec![panel(&[dir], 0)],
+        active_panel: 0,
+        sidebar_collapsed: false,
+        inspector_open: false,
+        column_widths: ColumnWidths::default(),
+        folder_sizes: false,
+        pinned_menu_actions: Default::default(),
+    }
+}
+
+#[gpui_kit::test]
+fn continuous_wheel_input_saves_the_last_viewport_after_a_quiet_period(cx: &mut TestAppContext) {
+    use gpui_kit::{ScrollDelta, ScrollEvent, point};
+
+    let root = tempfile::tempdir().unwrap();
+    let locations = setup(cx, root.path());
+    let home = folder(root.path(), "home");
+    for i in 0..160 {
+        fs::write(home.join(format!("entry-{i:04}")), "").unwrap();
+    }
+    let (ws, window) = open(cx, &home, None);
+    let executor = window.update(|_, cx| cx.background_executor().clone());
+    let (position, step) = window.update(|_, cx| {
+        let pane = ws.read(cx).active_pane(cx);
+        let scroll = pane.read(cx).scroll.0.borrow();
+        let row_height = scroll.last_item_size.unwrap().contents.height / 160.;
+        (scroll.base_handle.bounds().center(), row_height * 8.)
+    });
+    let wheel = |window: &mut VisualTestContext| {
+        window.simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(0.), -step)),
+            ..Default::default()
+        });
+        window.run_until_parked();
+    };
+    for _ in 0..5 {
+        wheel(window);
+        executor.advance_clock(SESSION_SAVE_DELAY / 2);
+        window.run_until_parked();
+        assert!(load_session(&locations).value.is_none());
+    }
+    assert!(window.debug_bounds("file-row-entry-0040").is_some());
+    assert!(window.debug_bounds("file-row-entry-0000").is_none());
+    executor.advance_clock(SESSION_SAVE_DELAY / 2);
+    window.run_until_parked();
+    let saved = || load_session(&locations).value.unwrap().panels[0].tabs[0].first_visible;
+    assert_eq!(saved(), 40);
+
+    // Closing before the next timer fires must still preserve the final scroll.
+    wheel(window);
+    window.update(|window, _| window.remove_window());
+    cx.quit();
+    assert_eq!(saved(), 48);
+}
+
+#[gpui_kit::test]
+fn restored_scroll_survives_the_preview_and_tracks_the_real_viewport(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let locations = setup(cx, dir.path());
+    let home = folder(dir.path(), "home");
+    for i in 0..400 {
+        fs::write(home.join(format!("entry-{i:04}")), "").unwrap();
+    }
+    let mut snapshot = single_tab(&home);
+    snapshot.panels[0].tabs[0].first_visible = 310;
+    save_session(&locations, &snapshot).unwrap();
+    let (ws, window) = open(cx, &home, None);
+    assert!(window.debug_bounds("file-row-entry-0310").is_some());
+    assert!(window.debug_bounds("file-row-entry-0000").is_none());
+    window.update(|_, cx| {
+        ws.read(cx).active_pane(cx).update(cx, |pane, cx| {
+            pane.scroll
+                .scroll_to_item_strict(81, gpui_kit::ScrollStrategy::Top);
+            cx.notify();
+        });
+    });
+    window.run_until_parked();
+    assert!(window.debug_bounds("file-row-entry-0081").is_some());
+    window
+        .update(|_, cx| cx.background_executor().clone())
+        .advance_clock(SESSION_SAVE_DELAY);
+    window.run_until_parked();
+    assert_eq!(
+        load_session(&locations).value.unwrap().panels[0].tabs[0].first_visible,
+        81
+    );
+    let offline = dir.path().join("offline");
+    fs::rename(&home, &offline).unwrap();
+    press(window, "f5");
+    assert!(window.debug_bounds("file-row-entry-0081").is_some());
+    assert!(window.debug_bounds("file-row-entry-0000").is_none());
+    fs::rename(offline, &home).unwrap();
+    press(window, "f5");
+    assert!(window.debug_bounds("file-row-entry-0081").is_some());
+    assert!(window.debug_bounds("file-row-entry-0000").is_none());
+}
+
+#[gpui_kit::test]
+fn disabling_restore_keeps_the_previous_session_even_on_quit(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let locations = setup(cx, dir.path());
+    let home = folder(dir.path(), "home");
+    let other = folder(dir.path(), "other");
+    let saved = single_tab(&other);
+    save_session(&locations, &saved).unwrap();
+    file_explorer_fs::state_store::save_preferences(
+        &locations,
+        &file_explorer_core::state::Preferences {
+            restore_session: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (ws, window) = open(cx, &home, None);
+    window.update(|_, cx| assert_eq!(ws.read(cx).active_pane(cx).read(cx).dir(), home));
+    press(window, "ctrl-t ctrl-i");
+    window
+        .update(|_, cx| cx.background_executor().clone())
+        .advance_clock(SESSION_SAVE_DELAY);
+    window.run_until_parked();
+    cx.quit();
+    assert_eq!(load_session(&locations).value, Some(saved));
+}
+
+#[gpui_kit::test]
+fn restored_mount_never_reads_the_unmounted_directory(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let locations = setup(cx, dir.path());
+    let drive = folder(dir.path(), "drive");
+    fs::write(drive.join("host-file"), "").unwrap();
+    let mut snapshot = single_tab(&drive);
+    snapshot.panels[0].tabs[0].mount = Some(file_explorer_core::state::MountHint {
+        root: drive.clone(),
+        uuid: Some("expected".into()),
+    });
+    save_session(&locations, &snapshot).unwrap();
+    let (ws, window) = open(cx, dir.path(), None);
+    press(window, "f5");
+    window.update(|_, cx| {
+        let p = ws.read(cx).active_pane(cx);
+        let p = p.read(cx);
+        assert!(p.warning().unwrap().contains("reconnect"));
+        assert_eq!(p.dir(), drive);
+        assert!(p.entries().is_empty());
+    });
+    assert_eq!(load_session(&locations).value, Some(snapshot));
+}
+
+#[gpui_kit::test]
+fn restored_missing_archive_folder_uses_the_deepest_surviving_folder(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let locations = setup(cx, dir.path());
+    archive_fixture::Format::Zip.write(dir.path());
+    let docs = dir
+        .path()
+        .join(archive_fixture::Format::Zip.name())
+        .join("docs");
+    save_session(&locations, &single_tab(&docs.join("old/missing"))).unwrap();
+    let (workspace, window) = open(cx, dir.path(), None);
+    assert_eq!(self::dir(&workspace, window), docs);
+    assert!(window.debug_bounds("file-row-readme.txt").is_some());
+    window.update(|_, cx| assert!(!workspace.read(cx).active_pane(cx).read(cx).can_go_back()));
+}
+
+#[gpui_kit::test]
+fn restored_grid_targets_the_saved_entry_and_clamps_to_a_shorter_listing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let locations = setup(cx, dir.path());
+    let home = folder(dir.path(), "home");
+    for i in 0..313 {
+        fs::write(home.join(format!("grid-{i:04}")), "").unwrap();
+    }
+    let mut snapshot = single_tab(&home);
+    snapshot.panels[0].view_mode = SavedViewMode::Grid {
+        tile_px: GridDensity::default().tile_px(),
+    };
+    snapshot.panels[0].tabs[0].first_visible = 178;
+    save_session(&locations, &snapshot).unwrap();
+    let (_, window) = open(cx, &home, None);
+    assert!(window.debug_bounds("grid-tile-grid-0178").is_some());
+    assert!(window.debug_bounds("grid-tile-grid-0000").is_none());
+    snapshot.panels[0].tabs[0].first_visible = usize::MAX;
+    save_session(&locations, &snapshot).unwrap();
+    let (_, window) = open(cx, &home, None);
+    assert!(window.debug_bounds("grid-tile-grid-0312").is_some());
+    assert!(window.debug_bounds("grid-tile-grid-0000").is_none());
 }

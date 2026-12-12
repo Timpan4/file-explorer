@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 /// Folder names skipped unless `include_ignored` is set.
-const IGNORED_DIRS: [&str; 3] = [".git", "target", "node_modules"];
+pub(crate) const IGNORED_DIRS: [&str; 3] = [".git", "target", "node_modules"];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SearchOptions {

@@ -83,7 +83,7 @@ const TRAILING: i64 = 1;
 
 /// Both sides fold the same way, so a char whose lowercase form expands (`İ`)
 /// still matches itself.
-fn fold(c: char) -> char {
+pub(crate) fn fold(c: char) -> char {
     c.to_lowercase().next().unwrap_or(c)
 }
 

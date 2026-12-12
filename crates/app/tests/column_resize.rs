@@ -177,3 +177,17 @@ fn wider_modified_column_still_drops_type_then_size_then_modified(cx: &mut TestA
     window.simulate_keystrokes("enter");
     assert_eq!(bounds(window, "col-modified").size.width, px(140.0));
 }
+
+#[gpui_kit::test]
+fn shrinking_the_panel_reduces_the_limit_of_an_active_drag(cx: &mut TestAppContext) {
+    let (_dir, _, window) = open(cx);
+    let initial_name_width = bounds(window, "col-name").size.width;
+    let chrome = 1600. - f32::from(initial_name_width);
+    let start = start_drag(window, "resize-col-type");
+    drag_to(window, start, -10.);
+    resize(window, chrome + 255.);
+    let end = drag_to(window, start, -50.);
+    window.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    bounds(window, "resize-col-type");
+    assert_eq!(bounds(window, "col-type").size.width, px(135.));
+}

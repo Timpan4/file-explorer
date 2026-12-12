@@ -9,6 +9,7 @@ pub mod file_type;
 mod fuzzy;
 mod goto;
 mod history;
+pub mod layout;
 pub mod menu;
 mod natural;
 mod projection;

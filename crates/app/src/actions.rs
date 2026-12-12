@@ -1,4 +1,5 @@
-use gpui_kit::{Action, App, KeyBinding, actions};
+use gpui_kit::{Action, App, Global, KeyBinding, KeyBindingContextPredicate, Keystroke, actions};
+use std::collections::BTreeMap;
 
 /// Key context of a focused file list.
 pub const FILE_LIST: &str = "FileList";
@@ -35,6 +36,12 @@ actions!(
         Rename,
         OpenBatchRename,
         UndoBatchRename,
+        UndoLast,
+        ShowTrash,
+        Devices,
+        ConnectServer,
+        CompressZip,
+        ExtractArchive,
         TrashSelected,
         CopyPath,
         CopySelection,
@@ -58,6 +65,12 @@ actions!(
         NewFolder,
         OpenInTerminal,
         NewTab,
+        NewWindow,
+        QuitExplorer,
+        DetachTab,
+        SendTab,
+        TabLeft,
+        TabRight,
         CloseTab,
         ToggleTabLock,
         DuplicateTab,
@@ -69,12 +82,23 @@ actions!(
         FocusList,
         FocusFileOperations,
         OpenCommandPalette,
+        Settings,
+        Layouts,
         GoToFolder,
         OpenSearch,
+        SearchIndex,
+        ManageIndex,
         ToggleSplit,
+        SplitRight,
+        SplitBelow,
+        GrowPanel,
+        ShrinkPanel,
         FocusOtherPanel,
         ToggleInspector,
         ShowInspector,
+        ChangePermissions,
+        ToggleExecutable,
+        Checksum,
         ToggleBookmark,
         ViewDetails,
         ViewGrid,
@@ -87,6 +111,7 @@ actions!(
 
 /// One user-facing command: what the palette shows and the keys that run it.
 pub struct CommandSpec {
+    pub id: &'static str,
     pub name: &'static str,
     /// `(key context, keystroke)` pairs, in display order.
     pub keys: &'static [(&'static str, &'static str)],
@@ -99,6 +124,7 @@ macro_rules! commands {
     ($($name:literal => $action:ident [$($context:ident: $key:literal),* $(,)?]),* $(,)?) => {
         pub const COMMANDS: &[CommandSpec] = &[
             $(CommandSpec {
+                id:stringify!($action),
                 name: $name,
                 keys: &[$(($context, $key)),*],
                 action: || Box::new($action),
@@ -106,18 +132,36 @@ macro_rules! commands {
         ];
 
         pub fn bind_keys(cx: &mut App) {
-            cx.bind_keys([
-                $($(KeyBinding::new($key, $action, Some($context)),)*)*
-            ]);
+            let keys=crate::preferences::current(cx).map(|p|&p.shortcuts);
+            let mut bindings=Vec::new();
+            for spec in COMMANDS{
+                if let Some(keys)=keys && let Some(key)=keys.get(spec.id)
+                    && valid_shortcut(spec,key,keys,cx).is_ok()
+                    && let Some(binding)=binding(spec,key,cx){
+                    bindings.push(binding);
+                }else{
+                    for (context,key) in spec.keys{
+                        if let Some(binding)=load_binding(spec,context,key,cx){bindings.push(binding);}
+                    }
+                }
+            }
+            cx.bind_keys(bindings);
             bind_context_menu_keys(cx);
+            bind_trash_keys(cx);
+            bind_sheet_keys(cx);
+            bind_file_ops_keys(cx);
         }
     };
 }
 
 commands! {
+    "Settings" => Settings [WORKSPACE: "ctrl-,"],
+    "Saved workspace layouts" => Layouts [WORKSPACE: "ctrl-alt-l"],
     "Command palette" => OpenCommandPalette [WORKSPACE: "ctrl-shift-p"],
     "Go to folder" => GoToFolder [WORKSPACE: "ctrl-p", WORKSPACE: "ctrl-g"],
     "Search in folder" => OpenSearch [WORKSPACE: "ctrl-shift-f"],
+    "Search indexed folders" => SearchIndex [WORKSPACE: "ctrl-alt-f"],
+    "Manage search indexes" => ManageIndex [WORKSPACE: "ctrl-alt-i"],
     "Open" => OpenSelected [LIST: "enter"],
     "Go back" => GoBack [WORKSPACE: "alt-left"],
     "Go forward" => GoForward [WORKSPACE: "alt-right"],
@@ -131,7 +175,13 @@ commands! {
     "Open context menu" => OpenContextMenu [LIST: "shift-f10", LIST: "menu"],
     "Rename" => Rename [LIST: "f2"],
     "Batch rename" => OpenBatchRename [],
-    "Undo batch rename" => UndoBatchRename [LIST: "ctrl-z"],
+    "Undo batch rename" => UndoBatchRename [],
+    "Undo last operation" => UndoLast [LIST: "ctrl-z"],
+    "Manage drives" => Devices [WORKSPACE: "ctrl-shift-m"],
+    "Connect to server" => ConnectServer [WORKSPACE: "ctrl-k"],
+    "Open Trash" => ShowTrash [WORKSPACE: "ctrl-shift-delete"],
+    "Compress to ZIP" => CompressZip [LIST: "ctrl-alt-z"],
+    "Extract archive to folder" => ExtractArchive [LIST: "ctrl-alt-e"],
     "Move to trash" => TrashSelected [LIST: "delete"],
     "Copy" => CopySelection [LIST: "ctrl-c"],
     "Cut" => CutSelection [LIST: "ctrl-x"],
@@ -139,9 +189,16 @@ commands! {
     "Duplicate" => DuplicateSelection [LIST: "ctrl-d"],
     "Copy path" => CopyPath [LIST: "ctrl-shift-c"],
     "Toggle split view" => ToggleSplit [WORKSPACE: "ctrl-\\"],
+    "Split panel to the right" => SplitRight [WORKSPACE: "ctrl-alt-right"],
+    "Split panel below" => SplitBelow [WORKSPACE: "ctrl-alt-down"],
+    "Enlarge panel" => GrowPanel [WORKSPACE: "ctrl-alt-="],
+    "Shrink panel" => ShrinkPanel [WORKSPACE: "ctrl-alt--"],
     "Focus other panel" => FocusOtherPanel [LIST: "tab"],
     "Toggle inspector" => ToggleInspector [WORKSPACE: "ctrl-i", LIST: "space"],
     "Show inspector" => ShowInspector [],
+    "Edit permissions" => ChangePermissions [LIST: "ctrl-alt-p"],
+    "Toggle owner execute permission" => ToggleExecutable [LIST: "ctrl-alt-x"],
+    "SHA-256 checksum" => Checksum [LIST: "ctrl-alt-h"],
     "Toggle bookmark for current folder" => ToggleBookmark [WORKSPACE: "ctrl-b"],
     "Details view" => ViewDetails [PANEL: "ctrl-1"],
     "Grid view" => ViewGrid [PANEL: "ctrl-2"],
@@ -149,6 +206,12 @@ commands! {
     "Smaller grid tiles" => ZoomOut [PANEL: "ctrl--"],
     "Reset grid tile size" => ZoomReset [PANEL: "ctrl-0"],
     "Reset column widths" => ResetColumnWidths [],
+    "New window" => NewWindow [WORKSPACE: "ctrl-n"],
+    "Quit File Explorer" => QuitExplorer [WORKSPACE: "ctrl-shift-q"],
+    "Move tab to new window" => DetachTab [WORKSPACE: "ctrl-alt-w"],
+    "Move tab to next panel" => SendTab [WORKSPACE: "ctrl-alt-t"],
+    "Move tab left" => TabLeft [PANEL: "ctrl-shift-pageup"],
+    "Move tab right" => TabRight [PANEL: "ctrl-shift-pagedown"],
     "New tab" => NewTab [WORKSPACE: "ctrl-t"],
     "Close tab" => CloseTab [WORKSPACE: "ctrl-w"],
     "Lock or unlock tab" => ToggleTabLock [PANEL: "ctrl-shift-l"],
@@ -178,17 +241,153 @@ commands! {
     "Extend selection to last" => ExtendLast [LIST: "shift-end"],
 }
 
+struct BaseKeys(Vec<KeyBinding>);
+impl Global for BaseKeys {}
+
+pub(crate) fn remember_base(cx: &mut App) {
+    let keys = cx.key_bindings().borrow().bindings().cloned().collect();
+    cx.set_global(BaseKeys(keys));
+}
+
+pub(crate) fn rebind(cx: &mut App) {
+    let Some(base) = cx.try_global::<BaseKeys>().map(|base| base.0.clone()) else {
+        return;
+    };
+    cx.clear_key_bindings();
+    cx.bind_keys(base);
+    bind_keys(cx);
+    bind_search_keys(cx);
+    bind_batch_keys(cx);
+}
+
+fn load_binding(spec: &CommandSpec, context: &str, key: &str, cx: &App) -> Option<KeyBinding> {
+    let context = if context == WORKSPACE {
+        "Workspace && !ContextMenu"
+    } else {
+        context
+    };
+    let context = KeyBindingContextPredicate::parse(context).ok()?;
+    KeyBinding::load(key, (spec.action)(), Some(context.into()), false, None, cx).ok()
+}
+
+fn binding(spec: &CommandSpec, key: &str, cx: &App) -> Option<KeyBinding> {
+    let context = spec.keys.first().map_or(LIST, |pair| pair.0);
+    load_binding(spec, context, key, cx)
+}
+
+pub(crate) fn valid_shortcut(
+    spec: &CommandSpec,
+    key: &str,
+    keys: &BTreeMap<String, String>,
+    cx: &App,
+) -> Result<(), String> {
+    let Some(parsed) = binding(spec, key, cx) else {
+        return Err("Invalid shortcut".into());
+    };
+    let [press] = parsed.keystrokes() else {
+        return Err("Enter a single keystroke".into());
+    };
+    let keystroke = press.inner();
+    if keystroke.is_modifier_key()
+        || (!keystroke.modifiers.modified() && keystroke.key.chars().count() == 1)
+    {
+        return Err("Add a modifier like Ctrl or Alt".into());
+    }
+    for other in COMMANDS.iter().filter(|item| item.id != spec.id) {
+        let matches = |key: &str| {
+            Keystroke::parse_with_os(key, cx.platform_info().os)
+                .is_ok_and(|value| &value == keystroke)
+        };
+        if other.keys.iter().any(|(_, key)| matches(key))
+            || keys.get(other.id).is_some_and(|key| matches(key))
+        {
+            return Err(format!("Already assigned to {}", other.name));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn shortcut<'a>(spec: &CommandSpec, cx: &'a App) -> Option<&'a str> {
+    let keys = &crate::preferences::current(cx)?.shortcuts;
+    let key = keys.get(spec.id)?;
+    valid_shortcut(spec, key, keys, cx).ok()?;
+    Some(key.as_str())
+}
+
 /// Key context of the recursive search overlay.
 pub const SEARCH: &str = "Search";
 
-actions!(search, [ToggleSearchIgnored, ToggleSearchHidden]);
+actions!(
+    search,
+    [ToggleSearchIgnored, ToggleSearchHidden, RefreshSearchIndex]
+);
 
 /// Search filter toggles. They act only inside the search overlay, so they stay out
 /// of [`COMMANDS`] and the palette.
 pub fn bind_search_keys(cx: &mut App) {
     cx.bind_keys([
+        KeyBinding::new("alt-r", RefreshSearchIndex, Some(SEARCH)),
         KeyBinding::new("alt-i", ToggleSearchIgnored, Some(SEARCH)),
         KeyBinding::new("alt-h", ToggleSearchHidden, Some(SEARCH)),
+    ]);
+}
+
+pub(crate) const FILE_OPS: &str = "FileOperations";
+pub(crate) const CONFLICT: &str = "FileConflict";
+actions!(
+    file_conflict,
+    [
+        KeepBoth,
+        SkipConflict,
+        MergeFolders,
+        ReplaceFile,
+        ApplyRemaining
+    ]
+);
+
+fn bind_file_ops_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("escape", FocusList, Some(FILE_OPS)),
+        KeyBinding::new("alt-k", KeepBoth, Some(CONFLICT)),
+        KeyBinding::new("alt-s", SkipConflict, Some(CONFLICT)),
+        KeyBinding::new("alt-m", MergeFolders, Some(CONFLICT)),
+        KeyBinding::new("alt-r", ReplaceFile, Some(CONFLICT)),
+        KeyBinding::new("alt-a", ApplyRemaining, Some(CONFLICT)),
+    ]);
+}
+
+pub const SHEET: &str = "ExplorerChoice";
+actions!(sheet, [ChoiceUp, ChoiceDown, ChoiceApply, ChoiceCancel]);
+fn bind_sheet_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("up", ChoiceUp, Some(SHEET)),
+        KeyBinding::new("down", ChoiceDown, Some(SHEET)),
+        KeyBinding::new("enter", ChoiceApply, Some(SHEET)),
+        KeyBinding::new("escape", ChoiceCancel, Some(SHEET)),
+    ]);
+}
+
+pub const TRASH: &str = "TrashBrowser";
+actions!(
+    trash,
+    [
+        TrashUp,
+        TrashDown,
+        RestoreTrash,
+        EmptyTrash,
+        ConfirmEmpty,
+        CloseTrash
+    ]
+);
+
+fn bind_trash_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("up", TrashUp, Some(TRASH)),
+        KeyBinding::new("down", TrashDown, Some(TRASH)),
+        KeyBinding::new("enter", RestoreTrash, Some(TRASH)),
+        KeyBinding::new("ctrl-e", EmptyTrash, Some(TRASH)),
+        KeyBinding::new("ctrl-enter", ConfirmEmpty, Some(TRASH)),
+        KeyBinding::new("escape", CloseTrash, Some(TRASH)),
     ]);
 }
 
@@ -230,5 +429,59 @@ pub fn bind_batch_keys(cx: &mut App) {
         KeyBinding::new("enter", BatchApply, Some(BATCH_RENAME)),
         KeyBinding::new("up", BatchPreviewUp, Some(BATCH_RENAME_PREVIEW)),
         KeyBinding::new("down", BatchPreviewDown, Some(BATCH_RENAME_PREVIEW)),
+    ]);
+}
+
+pub(crate) const PICKER: &str = "ExplorerFilePicker";
+actions!(
+    picker,
+    [
+        PickNext,
+        PickPrevious,
+        PickExtendNext,
+        PickExtendPrevious,
+        PickUp,
+        PickHidden,
+        PickAccept,
+        PickEnter,
+        PickCancel,
+        PickAddress,
+        PickList,
+        PickName,
+        PickFilter,
+        PickWritable,
+        PickAll,
+        PickChoice,
+        PickNextChoice,
+        PickNewFolder,
+        PickRefresh,
+        PickSearch
+    ]
+);
+pub(crate) fn bind_picker(cx: &mut App) {
+    let list = Some("ExplorerFilePicker && !Input");
+    let any = Some(PICKER);
+    cx.bind_keys([
+        KeyBinding::new("down", PickNext, list),
+        KeyBinding::new("up", PickPrevious, list),
+        KeyBinding::new("shift-down", PickExtendNext, list),
+        KeyBinding::new("shift-up", PickExtendPrevious, list),
+        KeyBinding::new("alt-up", PickUp, any),
+        KeyBinding::new("backspace", PickUp, list),
+        KeyBinding::new("ctrl-h", PickHidden, any),
+        KeyBinding::new("ctrl-enter", PickAccept, any),
+        KeyBinding::new("enter", PickEnter, list),
+        KeyBinding::new("escape", PickCancel, any),
+        KeyBinding::new("ctrl-l", PickAddress, any),
+        KeyBinding::new("f6", PickList, any),
+        KeyBinding::new("alt-n", PickName, any),
+        KeyBinding::new("ctrl-f", PickSearch, any),
+        KeyBinding::new("alt-f", PickFilter, any),
+        KeyBinding::new("alt-w", PickWritable, any),
+        KeyBinding::new("ctrl-a", PickAll, list),
+        KeyBinding::new("alt-c", PickChoice, any),
+        KeyBinding::new("alt-right", PickNextChoice, any),
+        KeyBinding::new("ctrl-shift-n", PickNewFolder, any),
+        KeyBinding::new("f5", PickRefresh, any),
     ]);
 }

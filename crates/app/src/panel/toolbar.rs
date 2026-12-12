@@ -222,6 +222,13 @@ impl Panel {
         match event {
             InputEvent::PressEnter { .. } => {
                 let typed = input.read(cx).value().to_string();
+                if typed.starts_with("sftp://") || typed.starts_with("smb://") {
+                    self.stop_editing_address(window, cx);
+                    self.address
+                        .update(cx, |field, cx| field.set_value("", window, cx));
+                    cx.emit(PanelEvent::Connect(typed));
+                    return;
+                }
                 let target = self.address_target(&typed);
                 self.open_address(typed, target, window, cx);
             }

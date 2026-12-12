@@ -2,7 +2,11 @@
 
 mod atomic;
 mod bookmarks;
+mod preferences;
 mod session;
+mod windows;
+pub use preferences::{load_preferences, save_preferences};
+pub use windows::{load_windows, save_windows};
 mod stored_path;
 
 pub use bookmarks::{load_bookmarks, save_bookmarks};

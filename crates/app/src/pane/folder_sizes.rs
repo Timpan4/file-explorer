@@ -69,10 +69,15 @@ impl Pane {
         let cancel = Arc::new(CancelFlag::default());
         let worker_cancel = cancel.clone();
         let (sender, mut receiver) = mpsc::unbounded();
+        let isolate = self.isolate_reads(cx);
         let task = cx.spawn(async move |this, cx| {
             let mut worker = cx
                 .background_spawn(async move {
-                    walk_folders(&dir, &entries, &worker_cancel, sender, dir_size);
+                    let _ = super::read_location(isolate, move || {
+                        walk_folders(&dir, &entries, &worker_cancel, sender, dir_size);
+                        Ok(())
+                    })
+                    .await;
                 })
                 .fuse();
             while let Some(first) = receiver.next().await {

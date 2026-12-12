@@ -17,6 +17,8 @@ pub(super) enum MenuAction {
     Cut,
     Paste,
     Duplicate,
+    Compress,
+    Extract,
     CopyPath,
     Rename,
     BatchRename,
@@ -131,6 +133,18 @@ pub(super) fn menu_items(target: &Target, apps: Vec<OpenWithApp>) -> Vec<Item> {
             ]);
         } else {
             items.push(item("rename", "Rename", 2, Run::Rename).hint(Rename));
+        }
+        if !target.inside_archive {
+            if target.row.as_ref().is_some_and(|row| {
+                row.selection.len() == 1
+                    && !row.kind.is_navigable()
+                    && file_explorer_fs::archive::is_archive_name(&row.name)
+            }) {
+                items.push(
+                    item("extract", "Extract to folder", 2, Run::Extract).hint(ExtractArchive),
+                );
+            }
+            items.push(item("compress", "Create ZIP archive", 2, Run::Compress).hint(CompressZip));
         }
         items.push(item("trash", "Move to trash", 2, Run::Trash).hint(TrashSelected));
     }

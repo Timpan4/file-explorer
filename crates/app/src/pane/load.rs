@@ -1,7 +1,6 @@
-//! Two-pass listing, background projection, and the folder watcher.
-
-use super::{Counts, Listing, LiveRefresh, LoadState, Pane, ReprojectThreshold};
-use file_explorer_core::{Entry, Selection, View};
+//! Two-pass listing and live refresh. Only the complete listing commits reveals.
+use super::{Counts, Listing, LiveRefresh, LoadState, Pane, projection::Projection};
+use file_explorer_core::{Entry, Selection};
 use file_explorer_fs::{self as fs, FsError};
 use gpui_kit::{AppContext as _, Context, ScrollStrategy, Task};
 use std::ops::ControlFlow;
@@ -10,136 +9,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-// In a debug projection timing with mixed names and extensions, type sorting
-// took 14 ms at 500 entries and 20 ms at 1,000. Leave room in the 60 Hz frame.
-const REPROJECT_THRESHOLD: usize = 500;
-
-struct Projection {
-    view: View,
-    rows: Vec<u32>,
-    counts: Counts,
-}
-
-impl Projection {
-    fn new(view: View, entries: &[Entry]) -> Self {
-        let rows = view.project(entries);
-        let folders = entries.iter().filter(|e| e.kind.is_navigable()).count();
-        let visible_folders = rows
-            .iter()
-            .filter(|&&row| entries[row as usize].kind.is_navigable())
-            .count();
-        let counts = Counts {
-            folders,
-            files: entries.len() - folders,
-            visible_folders,
-            visible_files: rows.len() - visible_folders,
-            selected: 0,
-        };
-        Self { view, rows, counts }
-    }
-}
-
 impl Pane {
-    fn cancel_reprojection(&mut self) {
-        self.reproject_generation += 1;
-        self.reproject_task = None;
-    }
-
-    // Reveal selects and scrolls immediately using the resulting rows.
-    pub(super) fn reproject(&mut self) {
-        self.cancel_reprojection();
-        self.set_projection(Projection::new(self.view.clone(), &self.listing.entries));
-    }
-
-    pub(super) fn request_reprojection(&mut self, scroll: bool, cx: &mut Context<Self>) {
-        self.cancel_reprojection();
-        if self.is_showing_previous_folder() {
-            return;
-        }
-        let threshold = cx
-            .try_global::<ReprojectThreshold>()
-            .map_or(REPROJECT_THRESHOLD, |threshold| threshold.0);
-        if self.listing.entries.len() < threshold {
-            self.set_projection(Projection::new(self.view.clone(), &self.listing.entries));
-            if scroll {
-                self.scroll_to_cursor();
-            }
-            return;
-        }
-
-        self.spawn_reprojection(scroll, cx);
-    }
-
-    fn spawn_reprojection(&mut self, scroll: bool, cx: &mut Context<Self>) {
-        let entries = self.listing.entries.clone();
-        let metadata_revision = self.metadata_revision;
-        let worker = self.reproject_worker.clone();
-        let view = self.view.clone();
-        let listing_generation = self.generation;
-        let reproject_generation = self.reproject_generation;
-        self.reproject_task = Some(cx.spawn(async move |this, cx| {
-            let projected = cx
-                .background_spawn(async move {
-                    // Dropping a task cancels queued work. Let a projection already
-                    // computing finish before starting the next one for this pane.
-                    let _working = worker.lock().await;
-                    Projection::new(view, &entries)
-                })
-                .await;
-            this.update(cx, |pane, cx| {
-                pane.apply_reprojection(
-                    listing_generation,
-                    reproject_generation,
-                    metadata_revision,
-                    projected,
-                    scroll,
-                    cx,
-                );
-            })
-            .ok();
-        }));
-    }
-
-    fn apply_reprojection(
-        &mut self,
-        listing_generation: u64,
-        reproject_generation: u64,
-        metadata_revision: u64,
-        projected: Projection,
-        scroll: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if listing_generation != self.generation
-            || reproject_generation != self.reproject_generation
-            || projected.view != self.view
-        {
-            return;
-        }
-        self.reproject_task = None;
-        // Metadata can land during a sort. Folder size batches, on the other
-        // hand, deliberately wait until their pass finishes to change the order.
-        if self.view.orders_by_metadata() && metadata_revision != self.metadata_revision {
-            self.spawn_reprojection(scroll, cx);
-            return;
-        }
-        self.set_projection(projected);
-        if scroll {
-            self.scroll_to_cursor();
-        }
-        self.changed(cx);
-    }
-
-    fn set_projection(&mut self, projected: Projection) {
-        self.rows = projected.rows;
-        self.counts = projected.counts;
-        if self.selection != Selection::default() && self.rows.len() != self.listing.entries.len() {
-            self.selection.retain_visible(&self.rows);
-        }
-    }
-
     /// Reads the current folder in two passes: names first so rows paint
     /// immediately, then sizes and dates.
     pub(super) fn load(&mut self, cx: &mut Context<Self>) {
+        if let Some((name, revision)) = self.pending_reveal.take()
+            && self.selection_revision == revision
+        {
+            self.select_after_load = Some(name);
+        }
         self.cancel_reprojection();
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -157,37 +35,65 @@ impl Pane {
         let generation = self.generation;
         let cancel = self.cancel.clone();
         let dir = self.dir().to_path_buf();
-        let previous = (self.listing.dir == dir)
+        let previous = (self.listing.resolved && self.listing.dir == dir && !self.provisional)
             .then(|| (self.listing.entries.clone(), self.listing.archive.clone()));
         let view = self.view.clone();
         self.in_flight = true;
         self.refresh_pending = false;
+        if self.offline {
+            self.disconnect(cx);
+            return;
+        }
+        let restoring = self.restoring;
+        let mounted = self.mount.is_some();
+        let isolate = self.isolate_reads(cx);
         self.changed(cx);
 
         // Sorting a large folder takes tens of milliseconds, so rows are projected
         // here with the listing and with the metadata, never on the UI thread.
         self._load_task = Some(cx.spawn(async move |this, cx| {
             let started = Instant::now();
+            let (send, receive) = futures::channel::oneshot::channel();
             let listing = {
                 let (dir, cancel) = (dir.clone(), cancel.clone());
-                cx.background_spawn(async move {
-                    let (mut entries, source) = fs::archive::list_location(&dir, &cancel)?;
+                cx.background_spawn(super::read_location(isolate, move || {
+                    let dir = if restoring {
+                        fs::archive::restored_folder(&dir, mounted, &cancel)?
+                    } else {
+                        dir
+                    };
+                    let preview = |batch: &[Entry]| {
+                        if previous.is_none() && !cancel.load(Ordering::Relaxed) {
+                            let projected = Projection::new(view.clone(), batch);
+                            let _ =
+                                send.send((dir.clone(), Arc::<[Entry]>::from(batch), projected));
+                        }
+                    };
+                    let (mut entries, source) =
+                        fs::archive::list_location_with_preview(&dir, &cancel, preview)?;
                     // A path that switched between a folder and an archive holds
                     // different entries, and archive folders have no recursive sizes.
                     if let Some((previous, archive)) = previous
                         && archive.as_deref() == source.archive_path()
                     {
                         Entry::carry_metadata(&previous, &mut entries);
-                        if archive.is_none() {
-                            Entry::carry_dir_sizes(&previous, &mut entries);
+                        if archive.is_none() && view.show_folder_sizes {
+                            fs::carry_verified_sizes(&dir, &previous, &mut entries, &cancel)?;
                         }
                     }
                     let projected = Projection::new(view, &entries);
-                    Ok::<_, FsError>((Arc::<[Entry]>::from(entries), projected, source))
-                })
-                .await
+                    Ok::<_, FsError>((dir, Arc::<[Entry]>::from(entries), projected, source))
+                }))
             };
-            let (entries, mut projected, source) = match listing {
+            if let Ok((path, entries, projected)) = receive.await {
+                let _ = this.update(cx, |pane, cx| {
+                    if pane.generation == generation {
+                        pane.restored_path(&path, cx);
+                    }
+                    pane.apply_preview(generation, entries, projected, cx)
+                });
+            }
+            let (dir, entries, mut projected, source) = match listing.await {
                 Ok(result) => result,
                 Err(FsError::Cancelled) => return,
                 Err(error) => {
@@ -205,6 +111,7 @@ impl Pane {
                     if projected.view != pane.view {
                         return ControlFlow::Continue(pane.view.clone());
                     }
+                    pane.restored_path(&dir, cx);
                     pane.apply_listing(
                         Listing {
                             dir: dir.clone(),
@@ -244,22 +151,62 @@ impl Pane {
                 return;
             };
             let enriched = cx
-                .background_spawn(async move {
+                .background_spawn(super::read_location(isolate, move || {
                     let mut entries = entries.to_vec();
-                    source.populate_metadata(&mut entries, &cancel)?;
+                    let warning = source.populate_with_report(&mut entries, &cancel)?;
                     let projected = view
                         .orders_by_metadata()
                         .then(|| Projection::new(view, &entries));
-                    Ok::<_, FsError>((entries.into(), projected))
-                })
+                    Ok::<_, FsError>((entries.into(), projected, warning))
+                }))
                 .await;
-            if let Ok((entries, projected)) = enriched {
-                this.update(cx, |pane, cx| {
-                    pane.apply_metadata(generation, entries, projected, cx)
-                })
-                .ok();
-            }
+            let _ = this.update(cx, |pane, cx| {
+                if generation != pane.generation {
+                    return;
+                }
+                match enriched {
+                    Ok((entries, projected, warning)) => {
+                        pane.details_warning = warning;
+                        pane.apply_metadata(generation, entries, projected, cx)
+                    }
+                    Err(FsError::Cancelled) => {}
+                    Err(error) => {
+                        pane.details_warning = Some(format!(
+                            "Cannot read details for {}. {error}",
+                            dir.display()
+                        ));
+                        pane.finish_load(cx);
+                    }
+                }
+            });
         }));
+    }
+
+    fn apply_preview(
+        &mut self,
+        generation: u64,
+        entries: Arc<[Entry]>,
+        projected: Projection,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.generation || self.view != projected.view || !self.in_flight {
+            return;
+        }
+        self.cancel_reprojection();
+        self.stale = false;
+        self.provisional = true;
+        self.details_warning = None;
+        self.git_status.clear();
+        self.selection.clear();
+        self.listing = Listing {
+            dir: self.dir().to_owned(),
+            entries,
+            archive: None,
+            resolved: true,
+        };
+        self.set_projection(projected);
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.changed(cx);
     }
 
     fn apply_listing(
@@ -271,6 +218,18 @@ impl Pane {
     ) {
         self.cancel_reprojection();
         let same_folder = self.listing.dir == listing.dir;
+        let first = !same_folder
+            || !self.listing.resolved
+            || self.provisional
+            || (self.stale && self.rows.is_empty());
+        self.stale = false;
+        self.provisional = false;
+        self.details_warning = None;
+        if let Some((name, revision)) = self.pending_reveal.take()
+            && revision == self.selection_revision
+        {
+            self.select_after_load = Some(name);
+        }
         let batch_selection = self
             .batch_selection
             .take()
@@ -288,14 +247,23 @@ impl Pane {
         };
         if listing.archive.is_some() {
             self.watcher = None;
-        } else if !same_folder || self.watcher.is_none() {
+        } else if self
+            .watcher
+            .as_ref()
+            .is_none_or(|watch| watch.dir != listing.dir)
+        {
             self.watch(&listing.dir, cx);
         }
         self.listing = listing;
-        let selected_by_name = self
-            .select_after_load
-            .take()
-            .is_some_and(|name| self.selection.select_name(&self.listing.entries, &name));
+        self.load_git(cx);
+        let selected_by_name = if self.reveal_after_load.is_empty() {
+            self.select_after_load
+                .take()
+                .is_some_and(|name| self.selection.select_name(&self.listing.entries, &name))
+        } else {
+            let names = std::mem::take(&mut self.reveal_after_load);
+            self.selection.select_names(&self.listing.entries, &names)
+        };
         if let Some(rename) = &self.rename
             && !rename.committing
             && !self
@@ -308,8 +276,12 @@ impl Pane {
             self.abandon_rename(cx);
         }
         self.set_projection(projected);
-        if !same_folder {
-            self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        if first || self.view.filter.is_empty() {
+            self.first_visible = self.first_visible.min(self.rows.len().saturating_sub(1));
+        }
+        if first {
+            self.scroll
+                .scroll_to_item_strict(self.first_visible, ScrollStrategy::Top);
         }
         // A background refresh must not yank the view back to the cursor.
         if !same_folder || selected_by_name || batch_selection.is_some() {
@@ -321,7 +293,32 @@ impl Pane {
         self.changed(cx);
     }
 
-    fn apply_metadata(
+    fn load_git(&mut self, cx: &mut Context<Self>) {
+        self._git = None;
+        self.git_status.clear();
+        if self.listing.archive.is_some() || !crate::preferences::current(cx).is_some_and(|p| p.git)
+        {
+            return;
+        }
+        let dir = self.listing.dir.clone();
+        let generation = self.generation;
+        let cancel = self.cancel.clone();
+        let work = cx.background_spawn(super::read_location(self.isolate_reads(cx), move || {
+            Ok(file_explorer_fs::git::changes(&dir, &cancel))
+        }));
+        self._git = Some(cx.spawn(async move |this, cx| {
+            let Ok(changes) = work.await else { return };
+            this.update(cx, |this, cx| {
+                if this.generation == generation && !changes.is_empty() {
+                    this.git_status = changes;
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
+    pub(super) fn apply_metadata(
         &mut self,
         generation: u64,
         entries: Arc<[Entry]>,
@@ -376,10 +373,13 @@ impl Pane {
             }
         };
         let watched = dir.to_path_buf();
+        let isolate = self.isolate_reads(cx);
         let task = cx.spawn(async move |this, cx| {
             use futures::StreamExt as _;
             let watcher = cx
-                .background_spawn(async move { fs::watch_directory(&watched, on_change) })
+                .background_spawn(super::read_location(isolate, move || {
+                    fs::watch_directory(&watched, on_change)
+                }))
                 .await;
             let Ok(_watcher) = watcher else {
                 // Unwatched; the next refresh of this folder tries again.
@@ -415,7 +415,7 @@ impl Pane {
         }
     }
 
-    fn fail_load(&mut self, generation: u64, error: &FsError, cx: &mut Context<Self>) {
+    pub(super) fn fail_load(&mut self, generation: u64, error: &FsError, cx: &mut Context<Self>) {
         if generation != self.generation {
             return;
         }
@@ -428,17 +428,24 @@ impl Pane {
                 None,
             ),
         };
-        self.listing = Listing {
-            dir: self.dir().to_path_buf(),
-            entries: Arc::default(),
-            archive,
-            resolved: true,
-        };
-        self.rows.clear();
-        self.counts = Counts::default();
-        self.selection.clear();
+        let keep = self.listing.resolved && self.listing.dir == self.dir();
+        if !keep {
+            self.listing = Listing {
+                dir: self.dir().to_owned(),
+                entries: Arc::default(),
+                archive,
+                resolved: true,
+            };
+            self.rows.clear();
+            self.counts = Counts::default();
+            self.selection.clear();
+            self.git_status.clear();
+        }
+        self.stale = true;
+        self.provisional = false;
+        self.details_warning = None;
         self.watcher = None;
-        self.load = LoadState::Failed(message);
+        self.load = LoadState::Failed(format!("{message}. Retry with F5"));
         self.refresh_pending = false;
         self.finish_load(cx);
     }
@@ -448,110 +455,4 @@ pub(super) struct Watch {
     dir: PathBuf,
     /// Owns the `DirWatcher` once registered; dropping it stops watching.
     _task: Task<()>,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use file_explorer_core::SortField;
-    use gpui_kit::TestAppContext;
-
-    #[gpui_kit::test]
-    fn stale_reprojections_cannot_publish_rows(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("file"), b"").unwrap();
-        let pane = cx.update(|cx| {
-            cx.set_global(LiveRefresh(false));
-            cx.new(|cx| Pane::new(dir.path().to_path_buf(), cx))
-        });
-        cx.run_until_parked();
-
-        cx.update(|cx| {
-            pane.update(cx, |pane, cx| {
-                let revision = pane.revision();
-                let counts = pane.counts();
-                assert_eq!(pane.rows(), [0]);
-
-                for (listing_generation, reproject_generation, view, stale) in [
-                    (
-                        pane.generation - 1,
-                        pane.reproject_generation,
-                        pane.view.clone(),
-                        "listing generation",
-                    ),
-                    (
-                        pane.generation,
-                        pane.reproject_generation - 1,
-                        pane.view.clone(),
-                        "reprojection generation",
-                    ),
-                    (
-                        pane.generation,
-                        pane.reproject_generation,
-                        View {
-                            filter: "absent".into(),
-                            ..pane.view.clone()
-                        },
-                        "view",
-                    ),
-                ] {
-                    pane.apply_reprojection(
-                        listing_generation,
-                        reproject_generation,
-                        pane.metadata_revision,
-                        Projection {
-                            view,
-                            rows: Vec::new(),
-                            counts: Counts::default(),
-                        },
-                        false,
-                        cx,
-                    );
-                    assert_eq!(pane.rows(), [0], "stale {stale} replaced rows");
-                    assert_eq!(pane.counts(), counts, "stale {stale} replaced counts");
-                    assert_eq!(
-                        pane.revision(),
-                        revision,
-                        "stale {stale} notified observers"
-                    );
-                }
-            });
-        });
-    }
-
-    #[gpui_kit::test]
-    fn pending_size_sort_uses_the_new_metadata_snapshot(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a"), b"1").unwrap();
-        std::fs::write(dir.path().join("b"), b"12").unwrap();
-        let pane = cx.update(|cx| {
-            cx.set_global(LiveRefresh(false));
-            cx.set_global(ReprojectThreshold(1));
-            cx.new(|cx| Pane::new(dir.path().to_path_buf(), cx))
-        });
-        cx.run_until_parked();
-
-        cx.update(|cx| {
-            pane.update(cx, |pane, cx| {
-                pane.sort_by(SortField::Size, cx);
-                let mut entries = pane.entries().to_vec();
-                for entry in &mut entries {
-                    let metadata = entry.metadata.as_mut().unwrap();
-                    metadata.size = 3 - metadata.size;
-                }
-                pane.apply_metadata(pane.generation, entries.into(), None, cx);
-            });
-        });
-        cx.run_until_parked();
-
-        cx.update(|cx| {
-            let pane = pane.read(cx);
-            let names: Vec<_> = pane
-                .rows()
-                .iter()
-                .map(|&row| pane.entries()[row as usize].name.as_str())
-                .collect();
-            assert_eq!(names, ["b", "a"]);
-        });
-    }
 }

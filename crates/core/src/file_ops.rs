@@ -22,6 +22,8 @@ pub struct TransferRequest {
 pub enum ConflictChoice {
     Skip,
     KeepBoth,
+    Replace,
+    Merge,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,6 +48,24 @@ pub struct ConflictPolicy(Option<ConflictChoice>);
 impl ConflictPolicy {
     pub fn new(kind: TransferKind) -> Self {
         Self((kind == TransferKind::Duplicate).then_some(ConflictChoice::KeepBoth))
+    }
+
+    /// A remembered merge does not answer a file collision, or vice versa.
+    pub fn choose_for(
+        &mut self,
+        extra: Option<ConflictChoice>,
+        prompt: impl FnOnce() -> ConflictResolution,
+    ) -> ConflictChoice {
+        if let Some(choice @ (ConflictChoice::Replace | ConflictChoice::Merge)) = self.0
+            && Some(choice) != extra
+        {
+            let resolution = prompt();
+            if resolution.apply_to_remaining {
+                self.0 = Some(resolution.choice);
+            }
+            return resolution.choice;
+        }
+        self.choose(prompt)
     }
 
     pub fn choose(&mut self, prompt: impl FnOnce() -> ConflictResolution) -> ConflictChoice {

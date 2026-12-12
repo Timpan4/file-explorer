@@ -74,8 +74,21 @@ impl Index {
             return Ok(());
         }
 
+        let conflict = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "a member is both a file and a folder",
+            )
+        };
         let mut parent = 0;
         for name in member_parts(path, separators).filter_map(native_name) {
+            // A symlink is a leaf. Never follow children recorded beneath it.
+            if self.nodes[parent].kind() == EntryKind::Symlink {
+                return Ok(());
+            }
+            if self.nodes[parent].kind() != EntryKind::Directory {
+                return Err(conflict());
+            }
             let next = self.nodes.len();
             if let Some(&child) = self.nodes[parent].children.get(name) {
                 parent = child;
@@ -98,7 +111,18 @@ impl Index {
             }
         }
         if parent != 0 {
-            self.nodes[parent].member = Some((kind, metadata));
+            let node = &mut self.nodes[parent];
+            if kind == EntryKind::Symlink {
+                node.children.clear();
+            }
+            if kind != EntryKind::Directory && !node.children.is_empty()
+                || node.member.is_some_and(|(previous, _)| {
+                    (previous == EntryKind::Directory) != (kind == EntryKind::Directory)
+                })
+            {
+                return Err(conflict());
+            }
+            node.member = Some((kind, metadata));
         }
         Ok(())
     }

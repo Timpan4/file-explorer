@@ -42,25 +42,23 @@ struct Refresh {
 }
 
 impl Refresh {
-    fn applied(self, cx: &mut App) {
-        for (pane, selection, revision) in self.panes {
+    fn finish(mut self, workspace: &Workspace, applied: bool, cx: &mut Context<Workspace>) {
+        for pane in workspace.live_panes_in(&self.dir, cx) {
+            let previous = self
+                .panes
+                .iter()
+                .position(|(view, _, _)| view.entity_id() == pane.entity_id())
+                .map(|index| self.panes.swap_remove(index));
             pane.update(cx, |pane, cx| {
-                if pane.dir() == self.dir && !pane.is_showing_previous_folder() {
+                if applied
+                    && !pane.is_showing_previous_folder()
+                    && let Some((_, selection, revision)) = previous
+                {
                     pane.refresh_batch_selection_at_revision(selection, revision, cx);
-                }
-            })
-            .ok();
-        }
-    }
-
-    fn failed(self, cx: &mut App) {
-        for (pane, _, _) in self.panes {
-            pane.update(cx, |pane, cx| {
-                if pane.dir() == self.dir {
+                } else {
                     pane.refresh(cx);
                 }
-            })
-            .ok();
+            });
         }
     }
 }
@@ -184,11 +182,10 @@ impl Workspace {
         cx.notify();
     }
 
-    fn batch_refresh(&self, dir: &Path, plan: &Plan, cx: &App) -> Refresh {
+    fn batch_refresh(&self, dir: &Path, plan: &Plan, cx: &Context<Self>) -> Refresh {
         let panes = self
-            .panels
-            .iter()
-            .flat_map(|slot| slot.panel.read(cx).panes())
+            .live_panes_in(dir, cx)
+            .into_iter()
             .filter_map(|pane| {
                 let active = pane.read(cx);
                 (active.dir() == dir && !active.is_showing_previous_folder()).then(|| {
@@ -246,8 +243,11 @@ impl Workspace {
                 let current = workspace.batch_dialog().is_some_and(|view| view == dialog);
                 match result {
                     Ok(undo) => {
+                        workspace
+                            .file_ops
+                            .update(cx, |queue, cx| queue.forget_undo(cx));
                         workspace.batch_rename.undo = Some(Arc::new(undo));
-                        refresh.applied(cx);
+                        refresh.finish(workspace, true, cx);
                         if current {
                             workspace.close_batch_dialog(window, cx);
                         }
@@ -258,7 +258,7 @@ impl Workspace {
                             format!("Batch rename in {} failed. {error}", refresh.dir.display());
                         let cancelled = error.cancelled && error.rollback.is_empty();
                         let keep_error = error.left_changes();
-                        refresh.failed(cx);
+                        refresh.finish(workspace, false, cx);
                         if cancelled {
                             notice("Batch rename cancelled".into(), window, cx);
                         } else if current {
@@ -308,7 +308,7 @@ impl Workspace {
                 match result {
                     Ok(()) => {
                         workspace.batch_rename.undo = None;
-                        refresh.applied(cx);
+                        refresh.finish(workspace, true, cx);
                         notice(format!("Restored {count} names"), window, cx);
                     }
                     Err(error) => {
@@ -316,7 +316,7 @@ impl Workspace {
                             "Undo batch rename in {} failed. {error}",
                             refresh.dir.display()
                         );
-                        refresh.failed(cx);
+                        refresh.finish(workspace, false, cx);
                         workspace.report_batch_error(reason, cx);
                     }
                 }
