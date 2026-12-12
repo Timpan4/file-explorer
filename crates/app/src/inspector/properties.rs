@@ -17,8 +17,19 @@ use gpui_kit::ClipboardItem;
 #[derive(Default)]
 pub(super) struct ChecksumState {
     pub(super) requested: bool,
+    pub(super) copy: bool,
     task: Option<Task<()>>,
     result: Option<Result<String, String>>,
+}
+
+impl ChecksumState {
+    pub(super) fn restart(&self) -> Self {
+        Self {
+            requested: self.requested || self.task.is_some(),
+            copy: self.copy,
+            ..Default::default()
+        }
+    }
 }
 
 impl Inspector {
@@ -27,8 +38,9 @@ impl Inspector {
     }
 
     pub(crate) fn request_hash(&mut self, cx: &mut Context<Self>) {
-        let copy = self.checksum().is_some();
+        let copy = self.checksum.copy || self.checksum().is_some();
         if self.loading {
+            self.checksum.copy = copy;
             self.checksum.requested = true;
             return;
         }
@@ -50,11 +62,13 @@ impl Inspector {
             sha256(&path, identity, &cancel)
                 .map_err(|e| format!("Cannot hash {}. {e}", path.display()))
         });
+        self.checksum.copy = copy;
         self.checksum.result = None;
         self.checksum.task = Some(cx.spawn(async move |this, cx| {
             let result = work.await;
             this.update(cx, |this, cx| {
                 this.checksum.task = None;
+                this.checksum.copy = false;
                 if copy && let Ok(value) = &result {
                     cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
                 }

@@ -313,11 +313,14 @@ impl Inspector {
         };
         let same_target = matches!((&self.target, &target), (Target::One(old),Target::One(new))
             if old.pane == new.pane && old.path == new.path);
-        let pending_hash = same_target && self.checksum.requested && archive_snapshot.is_none();
+
         let same_media = matches!((&self.target, &target), (Target::One(old),Target::One(new)) if old.media == new.media);
         self.cancel_load();
-        self.checksum = properties::ChecksumState::default();
-        self.checksum.requested = pending_hash;
+        self.checksum = if same_target && archive_snapshot.is_none() {
+            self.checksum.restart()
+        } else {
+            properties::ChecksumState::default()
+        };
         // A reload of the same path keeps its snapshot visible until the new one lands.
         let keep = same_target
             && same_media
@@ -781,6 +784,23 @@ mod tests {
                 view.checksum(),
                 Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
             );
+        });
+        // A second request verifies the checksum before copying it. Restart
+        // while the read is already in flight, then check the clipboard.
+        inspector.update(cx, |view, cx| view.request_hash(cx));
+        pane.update(cx, |pane, cx| pane.toggle_lock(cx));
+        inspector.read_with(cx, |view, _| {
+            assert!(view.checksum.requested && view.checksum.copy)
+        });
+        cx.run_until_parked();
+        inspector.read_with(cx, |view, cx| {
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                view.checksum()
+            );
+            assert!(view.checksum().is_some());
         });
         pane.update(cx, |pane, cx| pane.toggle_lock(cx));
         inspector.update(cx, |view, cx| view.request_hash(cx));
