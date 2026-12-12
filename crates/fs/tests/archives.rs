@@ -147,3 +147,34 @@ fn plain_tar_seeks_beyond_the_decode_budget_and_refuses_a_truncated_skip() {
             .contains("unexpected EOF during skip")
     );
 }
+
+#[test]
+fn undo_is_bound_to_the_published_archive_and_extracted_tree() {
+    use file_explorer_fs::{
+        FsError,
+        archive::{compress_tracked, extract_tracked},
+        recovery::Undo,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("folder");
+    let moved = dir.path().join("moved");
+    fs::create_dir(&folder).unwrap();
+    let source = folder.join("note");
+    fs::write(&source, "selected").unwrap();
+    let cancel = CancelFlag::default();
+    let archive = compress_tracked(&[source], &cancel).unwrap();
+    let tree = extract_tracked(archive.path(), &cancel).unwrap();
+    for output in [&archive, &tree] {
+        assert!(Undo::archive_output(output, &cancel).unwrap().available());
+    }
+    fs::rename(&folder, &moved).unwrap();
+    fs::create_dir(&folder).unwrap();
+    fs::create_dir(tree.path()).unwrap();
+    fs::write(archive.path(), "other").unwrap();
+    for output in [&archive, &tree] {
+        assert!(
+            matches!(Undo::archive_output(output, &cancel), Err(FsError::PublishedElsewhere(path)) if path == output.path())
+        );
+    }
+    assert_eq!(fs::read(archive.path()).unwrap(), b"other");
+}

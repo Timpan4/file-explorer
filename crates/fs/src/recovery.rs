@@ -273,10 +273,20 @@ fn snapshot(
     budget: usize,
     cancel: &CancelFlag,
 ) -> io::Result<BTreeMap<PathBuf, Stamp>> {
-    use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+    use rustix::fs::{Mode, OFlags};
     let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let pinned =
         fs::File::from(rustix::fs::open(root, flags, Mode::empty()).map_err(io::Error::from)?);
+    snapshot_pinned(&pinned, budget, cancel)
+}
+
+fn snapshot_pinned(
+    pinned: &fs::File,
+    budget: usize,
+    cancel: &CancelFlag,
+) -> io::Result<BTreeMap<PathBuf, Stamp>> {
+    use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut pending = vec![PathBuf::new()];
     let mut stamps = BTreeMap::new();
     while let Some(relative) = pending.pop() {
@@ -287,7 +297,7 @@ fn snapshot(
             pinned.try_clone()?
         } else {
             fs::File::from(openat2(
-                &pinned,
+                pinned,
                 &relative,
                 flags,
                 Mode::empty(),
@@ -297,6 +307,9 @@ fn snapshot(
         let stat = entry.metadata()?;
         if stat.is_dir() {
             for child in fs::read_dir(fd_path(&entry))? {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(io::Error::other("snapshot cancelled"));
+                }
                 if pending.len() + stamps.len() + 1 >= budget {
                     return Err(io::Error::other("too many entries for undo"));
                 }
@@ -375,10 +388,27 @@ impl Undo {
         }
     }
 
-    pub fn archive_output(path: &Path, cancel: &CancelFlag) -> Self {
+    pub fn archive_output(
+        output: &crate::archive::Published,
+        cancel: &CancelFlag,
+    ) -> Result<Self, FsError> {
+        let stamps = snapshot_pinned(&output.file, MAX_STAMPS, cancel);
+        output.verify()?;
         let mut undo = Self::default();
-        undo.transferred(path, None, cancel);
-        undo
+        if let Ok(stamps) = stamps {
+            if stamps.get(Path::new("")) != Some(&output.stamp) {
+                return Err(FsError::PublishedElsewhere(output.path().to_owned()));
+            }
+            undo.entries = stamps.len();
+            undo.steps.push(Step::Transfer {
+                destination: output.path().to_owned(),
+                source: None,
+                stamps,
+            });
+        } else {
+            undo.invalidate();
+        }
+        Ok(undo)
     }
 
     pub fn permission_change(current: crate::properties::Permissions, previous: u32) -> Self {

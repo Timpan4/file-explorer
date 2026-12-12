@@ -67,6 +67,7 @@ pub enum FsError {
     AlreadyExists(String),
     Trash(String),
     TrashCleanup(String),
+    PublishedElsewhere(std::path::PathBuf),
 }
 
 impl std::fmt::Display for FsError {
@@ -83,6 +84,11 @@ impl std::fmt::Display for FsError {
             }
             Self::InvalidName(reason) => formatter.write_str(reason),
             Self::AlreadyExists(name) => write!(formatter, "\"{name}\" already exists"),
+            Self::PublishedElsewhere(path) => write!(
+                formatter,
+                "Created {}, but the output or its location changed. Undo is unavailable.",
+                path.display()
+            ),
             Self::TrashCleanup(message) => formatter.write_str(message),
             Self::Trash(message) => write!(formatter, "could not move to trash: {message}"),
         }

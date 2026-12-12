@@ -4,7 +4,9 @@
 mod export;
 mod index;
 #[cfg(target_os = "linux")]
-pub use export::{OpenCopy, compress, extract, open_member};
+pub use export::{
+    OpenCopy, Published, compress, compress_tracked, extract, extract_tracked, open_member,
+};
 mod readers;
 mod restore;
 pub use restore::{mount_path, restored_folder};

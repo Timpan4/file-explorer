@@ -173,6 +173,50 @@ fn refuses_member_actions_before_dispatch(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn an_open_member_survives_tab_close_and_a_second_request_does_not_replace_the_first(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    Format::Zip.write(dir.path());
+    let archive = dir.path().join(Format::Zip.name());
+    let (workspace, cx, recorder) = open(cx, &archive);
+    keys(cx, "ctrl-t");
+    let pane = cx.update(|_, cx| workspace.read(cx).active_pane(cx));
+    cx.update(|_, cx| {
+        pane.update(cx, |pane, cx| {
+            let row = pane
+                .rows()
+                .iter()
+                .position(|&id| pane.entries()[id as usize].name == "license.txt")
+                .unwrap();
+            pane.open_row(row, cx);
+            pane.open_row(row, cx);
+        })
+    });
+    cx.run_until_parked();
+    let launches = recorder.take();
+    let [file_explorer::DesktopLaunch::Default(copy)] = launches.as_slice() else {
+        panic!("expected exactly one open")
+    };
+    workspace.read_with(cx, |workspace, cx| {
+        assert!(
+            workspace
+                .active_panel()
+                .read(cx)
+                .action_error()
+                .is_some_and(|s| s.contains("already opening"))
+        );
+    });
+    let old = pane.downgrade();
+    drop(pane);
+    keys(cx, "ctrl-w");
+    assert!(old.upgrade().is_none());
+    assert_eq!(std::fs::read(copy).unwrap(), b"Test fixture.\n");
+    keys(cx, "end enter");
+    assert_eq!(recorder.take(), launches);
+}
+
+#[gpui_kit::test]
 fn archive_menu_opens_an_archive_and_hides_member_write_actions(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     Format::Zip.write(dir.path());

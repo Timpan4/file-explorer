@@ -12,6 +12,27 @@ use std::path::{Path, PathBuf};
 use tempfile::{Builder, TempDir};
 use zip::{ZipWriter, write::SimpleFileOptions};
 
+/// Pin the actual output until Undo has inspected it, even if a parent
+/// directory is renamed and the old path is reused.
+pub struct Published {
+    path: PathBuf,
+    pub(crate) file: fs::File,
+    pub(crate) stamp: crate::recovery::Stamp,
+}
+
+impl Published {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn verify(&self) -> Result<(), FsError> {
+        if self.stamp.check(&self.path).is_err() {
+            return Err(FsError::PublishedElsewhere(self.path.clone()));
+        }
+        Ok(())
+    }
+}
+
 fn publish(
     staged: &Path,
     folder: &Path,
@@ -19,7 +40,8 @@ fn publish(
     name: OsString,
     is_dir: bool,
     cancel: &CancelFlag,
-) -> Result<PathBuf, FsError> {
+) -> Result<Published, FsError> {
+    let file = fs::File::open(staged)?;
     for i in 1..=10_000 {
         check_cancel(cancel)?;
         let output = if i == 1 {
@@ -38,7 +60,18 @@ fn publish(
                 .ok_or(FsError::InvalidName("missing output name"))?,
         );
         match rename_noreplace(staged, &target) {
-            Ok(()) => return Ok(output),
+            Ok(()) => {
+                let stat = file
+                    .metadata()
+                    .map_err(|_| FsError::PublishedElsewhere(output.clone()))?;
+                let published = Published {
+                    path: output,
+                    file,
+                    stamp: crate::recovery::Stamp::from(&stat),
+                };
+                published.verify()?;
+                return Ok(published);
+            }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error.into()),
         }
@@ -74,6 +107,10 @@ fn unpack(
 }
 
 pub fn extract(path: &Path, cancel: &CancelFlag) -> Result<PathBuf, FsError> {
+    Ok(extract_tracked(path, cancel)?.path)
+}
+
+pub fn extract_tracked(path: &Path, cancel: &CancelFlag) -> Result<Published, FsError> {
     check_cancel(cancel)?;
     let (key, format) = resolve(path)
         .filter(|(k, _)| k.path == path)
@@ -114,7 +151,7 @@ pub struct OpenCopy {
 
 impl OpenCopy {
     /// The archive can be rewritten or the temporary file replaced while the
-    /// tab stays open. Check both versions before launching an earlier copy.
+    /// app stays open. Check both versions before launching an earlier copy.
     pub fn current(&self) -> bool {
         resolve(&self.source).is_some_and(|(key, _)| key == self.version)
             && self
@@ -228,6 +265,10 @@ impl Inputs {
 }
 
 pub fn compress(sources: &[PathBuf], cancel: &CancelFlag) -> Result<PathBuf, FsError> {
+    Ok(compress_tracked(sources, cancel)?.path)
+}
+
+pub fn compress_tracked(sources: &[PathBuf], cancel: &CancelFlag) -> Result<Published, FsError> {
     check_cancel(cancel)?;
     let first = sources
         .first()

@@ -17,6 +17,7 @@ impl Pane {
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
         self.generation += 1;
+        self.member_task = None;
         // The size pass keeps its handle until the walker exits, so repeated
         // refreshes coalesce into one restart on the newest listing.
         self.cancel_folder_sizes();

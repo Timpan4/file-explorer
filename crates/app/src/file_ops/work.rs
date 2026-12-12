@@ -4,7 +4,7 @@ use file_explorer_fs::{FsError, batch_rename::Undo as BatchUndo, recovery::Trash
 
 fn archive_error(action: &'static str, path: &Path, error: FsError) -> FsError {
     match error {
-        FsError::Cancelled => error,
+        FsError::Cancelled | FsError::PublishedElsewhere(_) => error,
         _ => FsError::Archive {
             action,
             path: path.to_owned(),
@@ -53,22 +53,24 @@ impl Work {
                 Ok(())
             }
             Self::Extract(path) => {
-                let out = file_explorer_fs::archive::extract(path, cancel)
+                let out = file_explorer_fs::archive::extract_tracked(path, cancel)
                     .map_err(|error| archive_error("extract archive", path, error))?;
-                *log = Some(Undo::archive_output(&out, cancel));
-                affected.extend(out.parent().map(Path::to_owned));
+                *log = Some(Undo::archive_output(&out, cancel)?);
+                affected.extend(out.path().parent().map(Path::to_owned));
                 Ok(())
             }
             Self::Compress(paths) => {
-                let out = file_explorer_fs::archive::compress(paths, cancel).map_err(|error| {
-                    archive_error(
-                        "create ZIP from",
-                        paths.first().map_or(Path::new(""), PathBuf::as_path),
-                        error,
-                    )
-                })?;
-                *log = Some(Undo::archive_output(&out, cancel));
-                affected.extend(out.parent().map(Path::to_owned));
+                let out = file_explorer_fs::archive::compress_tracked(paths, cancel).map_err(
+                    |error| {
+                        archive_error(
+                            "create ZIP from",
+                            paths.first().map_or(Path::new(""), PathBuf::as_path),
+                            error,
+                        )
+                    },
+                )?;
+                *log = Some(Undo::archive_output(&out, cancel)?);
+                affected.extend(out.path().parent().map(Path::to_owned));
                 Ok(())
             }
             Self::Undo(undo) => {
@@ -194,6 +196,9 @@ impl FileOpsQueue {
                 let mut affected = HashSet::new();
                 let mut log = None;
                 let status = work.execute(&cancel, &mut affected, &mut log);
+                if let Err(FsError::PublishedElsewhere(path)) = &status {
+                    affected.extend(path.parent().map(Path::to_owned));
+                }
                 let _ = done.send((work, affected, status, log));
             });
         let failed = match launch {
@@ -226,7 +231,10 @@ impl FileOpsQueue {
                                 queue.undo = Some(UndoRecord::Files(undo));
                             }
                         } else if status.is_ok()
-                            || matches!(status, Err(FsError::TrashCleanup(_)))
+                            || matches!(
+                                status,
+                                Err(FsError::TrashCleanup(_) | FsError::PublishedElsewhere(_))
+                            )
                             || matches!(work, Work::Empty(_))
                         {
                             queue.undo = log.filter(Undo::available).map(UndoRecord::Files);
@@ -242,6 +250,11 @@ impl FileOpsQueue {
                 match status {
                     Ok(()) => queue.summary.completed += 1,
                     Err(FsError::Cancelled) => queue.summary.cancelled += 1,
+                    Err(error @ FsError::PublishedElsewhere(_)) => {
+                        queue.summary.completed += 1;
+                        queue.issues.push(error.to_string());
+                        queue.show_details = true;
+                    }
                     Err(FsError::TrashCleanup(message)) => {
                         queue.summary.completed += 1;
                         queue.issues.push(message);

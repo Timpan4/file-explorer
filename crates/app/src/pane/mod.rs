@@ -47,6 +47,7 @@ mod create_file;
 mod file_ops;
 mod folder_sizes;
 mod load;
+mod member;
 mod mount;
 pub(crate) use mount::read_location;
 mod projection;
@@ -108,7 +109,6 @@ pub struct Pane {
     /// A locked tab ignores every close request until it is unlocked.
     locked: bool,
     _load_task: Option<Task<()>>,
-    open_copies: Vec<Arc<file_explorer_fs::archive::OpenCopy>>,
     member_task: Option<Task<()>>,
     first_visible: usize,
     pub scroll: UniformListScrollHandle,
@@ -200,7 +200,6 @@ impl Pane {
             rename: None,
             locked: false,
             _load_task: None,
-            open_copies: Vec::new(),
             member_task: None,
             first_visible: 0,
             scroll: UniformListScrollHandle::new(),
@@ -492,53 +491,6 @@ impl Pane {
         } else {
             desktop_actions::launch(DesktopLaunch::Default(path), cx).detach_and_log_err(cx);
         }
-    }
-
-    fn open_member(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let prior = self
-            .open_copies
-            .iter()
-            .rev()
-            .find(|c| c.source == path)
-            .cloned();
-        let full = self.open_copies.len() >= 16;
-        let cancel = self.cancel.clone();
-        let generation = self.generation;
-        let task = cx.background_spawn(read_location(self.isolate_reads(cx), move || {
-            if let Some(prior) = prior
-                && prior.current()
-            {
-                return Ok((prior, false));
-            }
-            if full {
-                return Err(file_explorer_fs::FsError::InvalidName(
-                    "Close this tab to release the 16 open archive copies",
-                ));
-            }
-            file_explorer_fs::archive::open_member(&path, &cancel)
-                .map(|copy| (Arc::new(copy), true))
-        }));
-        self.member_task = Some(cx.spawn(async move |this, cx| {
-            let result = task.await;
-            this.update(cx, |pane, cx| {
-                if generation != pane.generation {
-                    return;
-                }
-                match result {
-                    Ok((copy, new)) => {
-                        desktop_actions::launch(DesktopLaunch::Default(copy.path.clone()), cx)
-                            .detach_and_log_err(cx);
-                        if new {
-                            pane.open_copies.push(copy);
-                        }
-                    }
-                    Err(error) => cx.emit(PaneEvent::Failed(format!(
-                        "Cannot open archive member. {error}"
-                    ))),
-                }
-            })
-            .ok();
-        }));
     }
 
     /// The second press of a double click on the row rendered for `path`. Opens it
