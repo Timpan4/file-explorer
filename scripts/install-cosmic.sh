@@ -57,6 +57,7 @@ allowed=("${local_files[@]}" "$autostart" "$portal" "$config/mimeapps.list" "$co
 installs=$state/file-explorer/installations
 if [[ $mode != --stage ]]; then
     mkdir -p -- "$installs"
+    installs=$(realpath -e -- "$installs")
     exec 9< "$installs"
     flock -n 9 || { echo "Another Explorer install or restore is running" >&2; exit 1; }
 fi
@@ -71,7 +72,13 @@ cleanup(){
         # Run in a fresh errexit context. Even if the database helper is
         # broken, all files are restored before the cache refresh is retried.
         set +e
-        (set -e; prepare_restore; restore_files)
+        (
+            set -e
+            pending=''
+            trap 'if [[ -n $pending ]];then rm -f -- "$pending";fi' EXIT
+            prepare_restore
+            restore_files
+        )
         if (( $? != 0 )); then
             echo "Rollback or database refresh failed. Retry --restore $backup." >&2
         fi
@@ -100,6 +107,13 @@ fingerprint(){
         return 1
     fi
 }
+file_state(){
+    local digest permissions
+    digest=$(fingerprint "$1") || return 1
+    if [[ $digest == absent ]]; then echo absent; return; fi
+    if [[ $# == 2 ]]; then permissions=$2; else permissions=$(stat -c %a -- "$1") || return 1; fi
+    printf '%s:%s\n' "$digest" "$permissions"
+}
 restore_files(){
     local file old
     for file in "${changed[@]}"; do
@@ -120,9 +134,9 @@ restore_files(){
     update_entries
 }
 prepare_restore(){
-    local file digest found candidate original current
+    local file digest found candidate original current recorded
 
-    [[ $(dirname "$backup") == "$(realpath -e -- "$installs")" && -O $backup && -s $backup/after ]] || {
+    [[ $(dirname "$backup") == "$installs" && -O $backup && -s $backup/after ]] || {
         echo 'Expected a completed backup from this installer and user' >&2; exit 1;
     }
     changed=()
@@ -133,17 +147,21 @@ prepare_restore(){
         done
         "$found" || { echo "Unknown desktop path: $file" >&2; exit 1; }
         if [[ -f $backup$file && ! -L $backup$file ]];then
-            original=$(fingerprint "$backup$file")
+            original=$(file_state "$backup$file")
         elif grep -Fxq -- "$file" "$backup/created"; then
             original=absent
         else
             echo "Missing original $file" >&2; exit 1
         fi
-        if [[ -f $backup/before ]] && ! grep -Fxq -- "$original"$'\t'"$file" "$backup/before"; then
+        recorded=$original
+        # Older backup manifests stored only the content digest.
+        if [[ ! -f $backup/format ]];then recorded=${original%%:*};fi
+        if [[ -f $backup/before ]] && ! grep -Fxq -- "$recorded"$'\t'"$file" "$backup/before"; then
             echo "Changed backup for $file" >&2; exit 1
         fi
-        current=$(fingerprint "$file")
+        current=$(file_state "$file")
         if [[ $current == "$original" ]]; then continue; fi
+        if [[ ! -f $backup/format ]];then current=${current%%:*};fi
         if [[ $current != "$digest" ]];then
             echo "Changed since install, refusing to overwrite $file" >&2; exit 1
         fi
@@ -163,7 +181,10 @@ recognized_executable(){
     cmp -s -- "$exe" "$local_exe" && return 0
     hash=$(fingerprint "$local_exe") || return 1
     for record in "$installs"/before.*/after; do
-        if [[ -f $record ]] && grep -Fxq -- "$hash"$'\t'"$local_exe" "$record"; then return 0; fi
+        if [[ -f $record ]] && awk -F '\t' -v hash="$hash" -v exe="$local_exe" '
+            $2==exe && ($1==hash || index($1,hash ":")==1) { found=1 }
+            END { exit !found }
+        ' "$record"; then return 0; fi
     done
     # The original README installed through Cargo without a digest record.
     # Check its manifest, legacy desktop entry and application identifiers
@@ -238,13 +259,10 @@ fi
 base="$template/cosmic-portals.conf.example"
 IFS=: read -r -a config_dirs <<< "${XDG_CONFIG_DIRS:-/etc/xdg}"
 IFS=: read -r -a data_dirs <<< "${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
-IFS=: read -r -a desktops <<< "${XDG_CURRENT_DESKTOP:-COSMIC}"
 for dir in "$config" "${config_dirs[@]}" /etc "$data" "${data_dirs[@]}" /usr/share; do
     [[ $dir == /* ]] || continue
-    for desktop in "${desktops[@]}" ""; do
-        [[ $desktop != */* ]] || continue
-        name=${desktop,,}
-        candidate="$dir/xdg-desktop-portal/${name:+$name-}portals.conf"
+    for name in cosmic-portals.conf portals.conf; do
+        candidate="$dir/xdg-desktop-portal/$name"
         if [[ -f $candidate ]];then base=$candidate;break 2;fi
     done
 done
@@ -287,7 +305,8 @@ if [[ $mode != --stage ]];then
         ' "$input" > "$scratch/$name"
         add_file "$scratch/$name" "$file" 600
     done
-    backup=$(mktemp -d "$state/file-explorer/installations/before.XXXXXXXX")
+    backup=$(mktemp -d "$installs/before.XXXXXXXX")
+    printf '2\n' > "$backup/format"
     echo "Backup: $backup"
     changed=("${destinations[@]}" "${retire[@]}")
     : > "$backup/created"
@@ -302,7 +321,7 @@ if [[ $mode != --stage ]];then
         else
             printf '%s\n' "$file" >> "$backup/created"
         fi
-        digest=$(fingerprint "$backup$file")
+        digest=$(file_state "$backup$file")
         printf '%s\t%s\n' "$digest" "$file" >> "$backup/before"
     done
     # Older builds need to be able to read their pre-upgrade session again.
@@ -315,7 +334,7 @@ if [[ $mode != --stage ]];then
     done
     xdg-mime query default inode/directory > "$backup/previous-handler" || true
     for i in "${!sources[@]}"; do
-        digest=$(fingerprint "${sources[i]}")
+        digest=$(file_state "${sources[i]}" "${modes[i]}")
         printf '%s\t%s\n' "$digest" "${destinations[i]}" >> "$backup/after.tmp"
     done
     for file in "${retire[@]}"; do
@@ -346,7 +365,7 @@ else
     LC_ALL=C XDG_CURRENT_DESKTOP=COSMIC gio mime inode/directory |
         awk 'NR==1 && $NF=="dev.file-explorer.desktop" { ok=1 } END { exit !ok }'
     while IFS=$'\t' read -r digest file; do
-        current=$(fingerprint "$file")
+        current=$(file_state "$file")
         [[ $current == "$digest" ]] || { echo "Could not verify $file" >&2; exit 1; }
     done < "$backup/after"
     rollback=false

@@ -13,12 +13,15 @@ if [[ ${1:-} == --inside ]]; then
     test -r "$VK_DRIVER_FILES"
     export XDG_CONFIG_HOME=$HOME/.config XDG_STATE_HOME=$HOME/.local/state
     export XDG_DATA_HOME=$HOME/.local/share XDG_CACHE_HOME=$HOME/.cache CARGO_HOME=$HOME/.cargo
-    export XDG_CURRENT_DESKTOP=COSMIC XDG_DATA_DIRS=/usr/local/share:/usr/share
+    export XDG_CURRENT_DESKTOP=COSMIC XDG_CONFIG_DIRS=/etc/xdg XDG_DATA_DIRS=/usr/local/share:/usr/share
     unset DBUS_SESSION_BUS_ADDRESS DISPLAY WAYLAND_SOCKET WAYLAND_DISPLAY XDG_ACTIVATION_TOKEN
     bun_dir=$(dirname "$(command -v bun)")
     export PATH="$CARGO_HOME/bin:/usr/bin:$bun_dir"
     installer=/usr/share/file-explorer/install-cosmic.sh
     test "$(command -v file-explorer)" = /usr/bin/file-explorer
+    mkdir "$HOME/state"
+    mkdir -p "$HOME/.local"
+    ln -s "$HOME/state" "$XDG_STATE_HOME"
     mkdir -p "$XDG_CONFIG_HOME/xdg-desktop-portal" "$XDG_STATE_HOME/file-explorer"
     portal=$XDG_CONFIG_HOME/xdg-desktop-portal/cosmic-portals.conf
     printf '[preferred]\ndefault=cosmic;gtk;\norg.freedesktop.impl.portal.Secret=custom;\n' > "$portal"
@@ -99,6 +102,15 @@ for package in "$older" "$newer"; do
     done < "$work/installed"
     grep -Fxq 'unrelated' "$root/home/control"
 done
+# The overlay includes the host's /usr, so prove these came from the package.
+for asset in applications/{dev.file-explorer,file-explorer}.desktop \
+    file-explorer/{install-cosmic.sh,dev.file-explorer.Service.desktop,cosmic-portals.conf.example} \
+    dbus-1/services/org.freedesktop.impl.portal.desktop.fileexplorer.service \
+    xdg-desktop-portal/portals/fileexplorer.portal icons/hicolor/scalable/apps/dev.file-explorer.svg; do
+    test -s "$root/usr/share/$asset"
+    grep -Fxq "$root/usr/share/$asset" "$work/installed"
+done
+test -x "$root/usr/share/file-explorer/install-cosmic.sh"
 test ! -e "$root/etc/xdg/autostart/dev.file-explorer.Service.desktop"
 desktop-file-validate "$root/usr/share/applications/"*.desktop "$root/usr/share/file-explorer/"*.desktop
 grep -Fxq 'Exec=/usr/bin/file-explorer -- %F' "$root/usr/share/applications/dev.file-explorer.desktop"

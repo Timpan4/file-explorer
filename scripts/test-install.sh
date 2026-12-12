@@ -10,6 +10,8 @@ export HOME="$fixture" XDG_RUNTIME_DIR="$fixture" XDG_CURRENT_DESKTOP=COSMIC
 export XDG_CONFIG_HOME="$HOME/.config" XDG_STATE_HOME="$HOME/.local/state"
 export XDG_DATA_HOME="$HOME/.local/share" XDG_CACHE_HOME="$HOME/.cache" CARGO_HOME="$HOME/.cargo"
 unset DISPLAY WAYLAND_SOCKET WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS
+mkdir -p "$HOME/.local" "$HOME/state-store"
+ln -s "$HOME/state-store" "$XDG_STATE_HOME"
 mkdir -p "$CARGO_HOME/bin" "$XDG_DATA_HOME/applications" "$XDG_STATE_HOME/file-explorer" \
     "$XDG_CONFIG_HOME/xdg-desktop-portal"
 portal="$XDG_CONFIG_HOME/xdg-desktop-portal/cosmic-portals.conf"
@@ -60,6 +62,12 @@ grep -Fq 'Changed since install' "$fixture/refused"
 cmp "$EXPLORER_BIN" "$executable"
 cp "$fixture/configured" "$portal"
 printf 'current session\n' > "$XDG_STATE_HOME/file-explorer/session.json"
+# A chmod alone is a later user edit. Refuse before touching any other file.
+chmod 640 "$specific"
+if bash scripts/install-cosmic.sh --restore "$backup" 2>"$fixture/refused";then exit 1;fi
+grep -Fq 'Changed since install' "$fixture/refused"
+cmp "$EXPLORER_BIN" "$executable"
+chmod 600 "$specific"
 # Another installer must be refused even before restore validation.
 if flock -x "$(dirname "$backup")" bash scripts/install-cosmic.sh --restore "$backup" 2>"$fixture/locked"; then exit 1;fi
 grep -Fq 'Another Explorer install' "$fixture/locked"
@@ -83,6 +91,26 @@ test ! -e "$XDG_CONFIG_HOME/autostart/dev.file-explorer.Service.desktop"
 test "$(xdg-mime query default inode/directory)" = file-explorer.desktop
 echo 'Rollback restored the original files and preserved later user changes'
 
+# Identical bytes with different permissions are still a change to undo.
+cp "$EXPLORER_BIN" "$executable"
+chmod 700 "$executable"
+cp "$specific" "$fixture/original-specific"
+printf '[Default Applications]\ninode/directory=dev.file-explorer.desktop\ntext/plain=cosmic.desktop\n' > "$specific"
+chmod 644 "$specific"
+bash scripts/install-cosmic.sh --install > "$fixture/reinstalled"
+same=$(sed -n 's/^Backup: //p' "$fixture/reinstalled")
+cmp "$specific" "$same$specific"
+cmp "$executable" "$same$executable"
+test "$(stat -c %a "$specific")" = 600
+test "$(stat -c %a "$executable")" = 755
+bash scripts/install-cosmic.sh --restore "$same"
+test "$(stat -c %a "$specific")" = 644
+test "$(stat -c %a "$executable")" = 700
+cp "$fixture/original-specific" "$specific"
+cp /usr/bin/true "$executable"
+chmod 755 "$executable"
+echo 'Restore checked later chmod and recovered original file modes'
+
 # Enforce rollback after a helper fails inside a shell function.
 printf '#!/bin/sh\nexit 19\n' > "$fixture/fail/update-desktop-database"
 chmod +x "$fixture/fail/update-desktop-database"
@@ -97,6 +125,19 @@ test ! -e "$XDG_DATA_HOME/applications/dev.file-explorer.desktop"
 bash scripts/install-cosmic.sh --restore "$failed"
 echo 'Exclusive lock, resumable restore and rollback after database failure passed'
 
+# Rollback must clean temporary files even if its own rename fails.
+cat > "$fixture/fail/mv" <<'STUB'
+#!/usr/bin/env bash
+if [[ $2 == */.explorer-restore.* ]]; then exit 18; fi
+exec /usr/bin/mv "$@"
+STUB
+chmod +x "$fixture/fail/mv"
+if PATH="$fixture/fail:$PATH" bash scripts/install-cosmic.sh --install > "$fixture/attempt2" 2>"$fixture/error2"; then exit 1; fi
+grep -Fq 'Retry --restore' "$fixture/error2"
+test -z "$(find "$fixture" -name '.explorer-restore.*' -print -quit)"
+failed=$(sed -n 's/^Backup: //p' "$fixture/attempt2")
+bash scripts/install-cosmic.sh --restore "$failed"
+cmp /usr/bin/true "$executable"
 # Prefer a generic file in an earlier directory over a desktop-specific one later.
 export XDG_CONFIG_DIRS="$fixture/system1:$fixture/system2"
 export XDG_DATA_DIRS="$fixture/data1:/usr/share"
@@ -104,6 +145,8 @@ for dir in system1 system2 data1; do mkdir -p "$fixture/$dir/xdg-desktop-portal"
 for pair in system1/portals.conf system2/cosmic-portals.conf data1/cosmic-portals.conf; do
     printf '[preferred]\ndefault=%s;\n' "${pair%/*}" > "$fixture/${pair%/*}/xdg-desktop-portal/${pair#*/}"
 done
+printf '[preferred]\ndefault=gnome;\n' > "$fixture/system1/xdg-desktop-portal/gnome-portals.conf"
+export XDG_CURRENT_DESKTOP=GNOME:COSMIC
 for expected in system1 system2 data1; do
     bash scripts/install-cosmic.sh --stage "$fixture/stage-$expected"
     grep -Fxq "default=$expected;" "$fixture/stage-$expected/.config/xdg-desktop-portal/cosmic-portals.conf"

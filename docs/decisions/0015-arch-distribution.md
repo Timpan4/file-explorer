@@ -10,7 +10,7 @@ An executable copied into a home directory has no package ownership or upgrade p
 
 Build a local Arch package with makepkg from a versioned source snapshot and the workspace lockfile, including the pinned GPUI patch. Use system paths for the binary, desktop entries, icon, FileChooser descriptor, on-demand D-Bus service and documentation. Do not rewrite users' defaults or restart desktop services in a package hook. Provide an explicit, backed-up per-user switch for COSMIC including migration of the old user-local launchers. Never silently remove or replace a separate executable on PATH.
 
-Serialize user installs, migrations and restores using a lock in the user state directory. Record the original and planned contents before publishing any change. An interrupted transaction can then restore each managed file still in its installed state and leave already restored files alone. Reject other edits before restoring. Identify a previous local binary by its package or installer digest, or by the documented Cargo installation and matching application identity. A launcher alone is insufficient.
+Serialize user installs, migrations and restores using a lock in the user state directory. Record the original and planned contents and permissions before publishing any change. An interrupted transaction can then restore each managed file still in its installed state and leave already restored files alone. Reject other edits before restoring. Identify a previous local binary by its package or installer digest, or by the documented Cargo installation and matching application identity. A launcher alone is insufficient.
 
 ## Consequences
 

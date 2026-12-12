@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Package the workspace exactly as tested, including new files before a commit.
+# Include tracked build inputs from the worktree, including staged additions.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 release=1
@@ -21,17 +21,26 @@ version+=.r$(git rev-list --count HEAD).g$(git rev-parse --short=10 HEAD)
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 export LC_ALL=C
-mkdir -p "$output"
-output=$(realpath "$output")
+output=$(realpath -m -- "$output")
+trees=(crates/app crates/core crates/fs crates/drag-icon vendor/gpui-pre-linux)
+for tree in "${trees[@]}"; do
+    path=$(realpath -e -- "$tree")
+    [[ $output != "$path" && $output != "$path/"* ]] || {
+        echo "Package output cannot be inside $tree" >&2
+        exit 2
+    }
+done
+mkdir -p -- "$output"
 name=file-explorer-$version
 out="$output/$name-$release"
 mkdir "$out" || { echo "Use a new --pkgrel or clean output directory. Keeping $out" >&2; exit 1; }
 # Include build inputs, installed docs and their benchmark. Never include target,
 # screenshots, Git state, unrelated platform work, or home-directory settings.
 {
-    git ls-files --cached --others --exclude-standard -z -- \
-        crates/app crates/core crates/fs crates/drag-icon vendor/gpui-pre-linux \
-        ':(exclude,glob)**/target/**' ':(exclude,glob)**/.git/**'
+    git ls-files --cached -z -- "${trees[@]}" ':(exclude,glob)**/target/**' |
+        while IFS= read -r -d '' path; do
+            if [[ -e $path || -L $path ]]; then printf '%s\0' "$path"; fi
+        done
     printf '%s\0' Cargo.toml Cargo.lock README.md docs/{cosmic,release,performance,backlog}.md \
         packaging/arch/LICENSE-MIT scripts/install-cosmic.sh scripts/bench-wayland.sh \
         packaging/linux/{file-explorer.desktop,dev.file-explorer.desktop,dev.file-explorer.Service.desktop,dev.file-explorer.svg,cosmic-portals.conf.example,fileexplorer.portal,org.freedesktop.impl.portal.desktop.fileexplorer.service.in}
