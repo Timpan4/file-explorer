@@ -6,8 +6,8 @@ mod purge;
 mod replacement;
 use crate::transfer::publish::{fd_path, rename_noreplace};
 use crate::{CancelFlag, FsError};
-pub(crate) use bin::{Bin, mount_id};
-pub use purge::{purge_entries, trash_entries};
+pub(crate) use bin::{Bin, Stored, mount_id};
+pub use purge::{purge_entries, purge_entries_tracked, trash_entries};
 use replacement::Replacement;
 use std::collections::BTreeMap;
 use std::fs;
@@ -109,6 +109,66 @@ impl LinkUpdates {
     }
 }
 
+// The listing library parsed this record earlier. Re-read the first Path
+// from the descriptor we stamp, including relative paths on drive Trash.
+fn record_stamp(info: &Path, original: &Path, top: &Path) -> Option<Stamp> {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::io::Read;
+    let mut record = fs::File::from(
+        open(
+            info,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?,
+    );
+    let meta = record.metadata().ok()?;
+    let stamp = Stamp::from(&meta);
+    const LIMIT: u64 = 64 * 1024;
+    if !meta.is_file() || meta.len() > LIMIT {
+        return None;
+    }
+    let mut contents = String::new();
+    record
+        .by_ref()
+        .take(LIMIT + 1)
+        .read_to_string(&mut contents)
+        .ok()?;
+    if contents.len() as u64 > LIMIT {
+        return None;
+    }
+    let mut lines = contents.lines();
+    if lines.next()?.trim() != "[Trash Info]" {
+        return None;
+    }
+    let encoded = lines
+        .filter_map(|l| l.split_once('='))
+        .find(|(k, _)| k.trim() == "Path")?
+        .1
+        .trim();
+    let value = encoded
+        .replace(' ', "%20")
+        .replace('#', "%23")
+        .replace('?', "%3F");
+    let absolute = value.starts_with('/');
+    let uri = if absolute {
+        format!("file://{value}")
+    } else {
+        format!("file:///{value}")
+    };
+    let path = file_explorer_core::clipboard_formats::decode_uri(uri.as_bytes())?;
+    let decoded = if absolute {
+        path
+    } else {
+        top.join(path.strip_prefix("/").ok()?)
+    };
+    if decoded != original || stamp != Stamp::from(&record.metadata().ok()?) {
+        return None;
+    }
+    stamp.check(info).ok()?;
+    Some(stamp)
+}
+
 impl TrashEntry {
     fn with_links(&self, updates: &LinkUpdates) -> Self {
         let mut entry = self.clone();
@@ -163,7 +223,13 @@ impl TrashEntry {
         {
             return None;
         }
-        let info_stamp = Stamp::read(&info).ok()?;
+        let parent = root.parent()?;
+        let top = if parent.file_name().is_some_and(|p| p == ".Trash") {
+            parent.parent()?
+        } else {
+            parent
+        };
+        let info_stamp = record_stamp(&info, &original, top)?;
         let stamp = Stamp::read(&file).ok()?;
         let original_parent = original
             .parent()?
@@ -214,7 +280,7 @@ impl TrashEntry {
         {
             return Err(io::Error::other("original folder changed").into());
         }
-        if target.symlink_metadata().is_ok() {
+        if exists(target)? {
             return Err(FsError::AlreadyExists(self.original.display().to_string()));
         }
         let (_files, source) = guarded::target(&self.file, false)?;
@@ -268,22 +334,46 @@ pub struct EntryEdit {
     previous: Option<PathBuf>,
 }
 
+type Id = (u64, u64);
+#[derive(Debug, Clone)]
+pub(crate) struct ReturnPath {
+    pub(crate) path: PathBuf,
+    pub(crate) parent: Id,
+}
+
+impl ReturnPath {
+    pub(crate) fn new(dir: &fs::File, name: &std::ffi::OsStr) -> io::Result<Self> {
+        let parent = Stamp::from(&dir.metadata()?).id;
+        let folder = fs::read_link(fd_path(dir))?;
+        if Stamp::from(&folder.metadata()?).id != parent {
+            return Err(io::Error::other("original folder changed"));
+        }
+        Ok(Self {
+            path: folder.join(name),
+            parent,
+        })
+    }
+    fn target(&self) -> io::Result<(fs::File, PathBuf)> {
+        let (dir, path) = guarded::target(&self.path, false)?;
+        if Stamp::from(&dir.metadata()?).id != self.parent {
+            return Err(io::Error::other("original folder changed"));
+        }
+        Ok((dir, path))
+    }
+}
+
 #[derive(Debug)]
 enum Step {
     Inline(EntryEdit),
     Replace(Box<Replacement>),
     Mode(crate::properties::Permissions, u32),
-    Restore {
-        original: PathBuf,
-        id: (u64, u64),
-        parent_id: Option<(u64, u64)>,
-    },
+    Restore(Box<TrashEntry>),
     Transfer {
         destination: PathBuf,
-        source: Option<PathBuf>,
+        source: Option<ReturnPath>,
         stamps: BTreeMap<PathBuf, Stamp>,
     },
-    Recreate(PathBuf, u32),
+    Recreate(PathBuf, u32, Id),
 }
 
 #[derive(Debug, Default)]
@@ -291,6 +381,45 @@ pub struct Undo {
     steps: Vec<Step>,
     entries: usize,
     incomplete: bool,
+    unavailable: Option<String>,
+    // Only verified moves within this job can advance an alias's ctime.
+    aliases: std::collections::HashMap<Id, Stamp>,
+    recreated: std::collections::HashMap<Id, Id>,
+}
+
+fn tracked(stamp: Stamp) -> bool {
+    stamp.links > 1 && stamp.mode & 0o170000 != 0o040000
+}
+
+fn alias_pin(path: &Path, stamp: Stamp) -> io::Result<Option<fs::File>> {
+    use rustix::fs::{Mode, OFlags, open};
+    if !tracked(stamp) {
+        return Ok(None);
+    }
+    let file = fs::File::from(open(
+        path,
+        OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )?);
+    if Stamp::from(&file.metadata()?) != stamp {
+        return Err(io::Error::other("a linked file changed"));
+    }
+    Ok(Some(file))
+}
+
+fn advance(
+    aliases: &mut std::collections::HashMap<Id, Stamp>,
+    before: Stamp,
+    pin: Option<fs::File>,
+) -> io::Result<()> {
+    if let Some(file) = pin {
+        let stamp = Stamp::from(&file.metadata()?);
+        if !stamp.same_after_move(before) {
+            return Err(io::Error::other("a linked file changed"));
+        }
+        aliases.insert(stamp.id, stamp);
+    }
+    Ok(())
 }
 
 // Bound retained metadata for a job. Refuse an incomplete undo rather than
@@ -299,39 +428,50 @@ const MAX_STAMPS: usize = 100_000;
 
 fn snapshot(
     root: &Path,
-    budget: usize,
+    mut budget: usize,
     cancel: &CancelFlag,
 ) -> io::Result<BTreeMap<PathBuf, Stamp>> {
     use rustix::fs::{Mode, OFlags};
     let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let pinned =
         fs::File::from(rustix::fs::open(root, flags, Mode::empty()).map_err(io::Error::from)?);
-    snapshot_pinned(&pinned, budget, cancel)
+    snapshot_pinned(&pinned, &mut budget, cancel)
 }
 
 fn snapshot_pinned(
     pinned: &fs::File,
-    budget: usize,
+    remaining: &mut usize,
     cancel: &CancelFlag,
 ) -> io::Result<BTreeMap<PathBuf, Stamp>> {
     use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
     let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    // Charge names when discovered, including the prefix of a failed walk.
+    let mut reserve = || -> io::Result<()> {
+        *remaining = remaining
+            .checked_sub(1)
+            .ok_or_else(|| io::Error::other("too many entries to verify"))?;
+        Ok(())
+    };
+    reserve()?;
     let mut pending = vec![PathBuf::new()];
     let mut stamps = BTreeMap::new();
     while let Some(relative) = pending.pop() {
-        if cancel.load(Ordering::Relaxed) || stamps.len() >= budget {
+        if cancel.load(Ordering::Relaxed) {
             return Err(io::Error::other("cannot verify the entire operation"));
         }
         let entry = if relative.as_os_str().is_empty() {
             pinned.try_clone()?
         } else {
-            fs::File::from(openat2(
-                pinned,
-                &relative,
-                flags,
-                Mode::empty(),
-                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
-            )?)
+            fs::File::from(
+                openat2(
+                    pinned,
+                    &relative,
+                    flags,
+                    Mode::empty(),
+                    ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+                )
+                .map_err(crate::openat2_error)?,
+            )
         };
         let stat = entry.metadata()?;
         if stat.is_dir() {
@@ -339,9 +479,7 @@ fn snapshot_pinned(
                 if cancel.load(Ordering::Relaxed) {
                     return Err(io::Error::other("snapshot cancelled"));
                 }
-                if pending.len() + stamps.len() + 1 >= budget {
-                    return Err(io::Error::other("too many entries for undo"));
-                }
+                reserve()?;
                 pending.push(relative.join(child?.file_name()));
             }
         }
@@ -356,17 +494,24 @@ fn snapshot_pinned(
 pub(crate) struct OutputProof {
     file: fs::File,
     root: Stamp,
-    tree: Option<BTreeMap<PathBuf, Stamp>>,
+    tree: Result<BTreeMap<PathBuf, Stamp>, io::Error>,
+    initial: Stamp,
 }
 
 impl OutputProof {
     pub(crate) fn prepare(file: fs::File, cancel: &CancelFlag) -> Result<Self, FsError> {
         let root = Stamp::from(&file.metadata()?);
-        let tree = snapshot_pinned(&file, MAX_STAMPS, cancel).ok();
+        let mut remaining = MAX_STAMPS;
+        let tree = snapshot_pinned(&file, &mut remaining, cancel);
         if cancel.load(Ordering::Relaxed) {
             return Err(FsError::Cancelled);
         }
-        Ok(Self { file, root, tree })
+        Ok(Self {
+            file,
+            root,
+            initial: root,
+            tree,
+        })
     }
 
     pub(crate) fn published(mut self, dest: &Path) -> Result<Self, FsError> {
@@ -375,7 +520,7 @@ impl OutputProof {
         if !current.same_after_move(self.root) || current.check(dest).is_err() {
             return Err(changed());
         }
-        if let Some(tree) = self.tree.as_mut() {
+        if let Ok(tree) = self.tree.as_mut() {
             if tree.get(Path::new("")) != Some(&self.root) {
                 return Err(changed());
             }
@@ -411,10 +556,18 @@ fn verify_tree(
     Ok(())
 }
 
+fn exists(path: &Path) -> io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn undo_entry(
     path: &Path,
     stamp: &mut Stamp,
-    back: Option<&Path>,
+    back: Option<(&Path, Option<Id>)>,
     tree: Option<&BTreeMap<PathBuf, Stamp>>,
     cancel: &CancelFlag,
 ) -> Result<(), FsError> {
@@ -422,12 +575,23 @@ fn undo_entry(
     if let Some(tree) = tree {
         verify_tree(path, tree, false, cancel)?;
     }
-    let to = back.map(|path| guarded::target(path, false)).transpose()?;
+    let to = back
+        .map(|(path, expected)| match expected {
+            Some(parent) => ReturnPath {
+                path: path.to_owned(),
+                parent,
+            }
+            .target(),
+            None => guarded::target(path, false),
+        })
+        .transpose()?;
     if let Some((_, target)) = &to
-        && target.symlink_metadata().is_ok()
+        && exists(target)?
     {
         return Err(FsError::AlreadyExists(
-            back.unwrap_or(target).display().to_string(),
+            back.map_or(target.as_path(), |(path, _)| path)
+                .display()
+                .to_string(),
         ));
     }
     let bin = if to.is_none() {
@@ -435,7 +599,7 @@ fn undo_entry(
     } else {
         None
     };
-    guarded::take_retryable(path, stamp, |slot| {
+    let warning = guarded::take_retryable(path, stamp, |slot| {
         if let Some(tree) = tree {
             verify_tree(slot, tree, true, cancel)?;
         }
@@ -445,10 +609,14 @@ fn undo_entry(
         if let Some((_, target)) = &to {
             rename_noreplace(slot, target)?;
         } else if let Some(bin) = bin {
-            bin.store(slot)?;
+            return Ok(bin.store(slot)?.warning);
         }
-        Ok(())
-    })
+        Ok(None)
+    })?;
+    if let Some(warning) = warning {
+        return Err(FsError::TrashCleanup(warning));
+    }
+    Ok(())
 }
 
 impl Undo {
@@ -468,18 +636,38 @@ impl Undo {
     pub(crate) fn published(
         &mut self,
         destination: PathBuf,
-        source: Option<PathBuf>,
+        source: Option<ReturnPath>,
         proof: OutputProof,
     ) -> Result<(), FsError> {
-        if let Err(error) = proof.verify(&destination) {
-            self.invalidate();
-            return Err(error);
-        }
-        let Some(stamps) = proof.tree else {
-            self.invalidate();
-            return Ok(());
+        proof
+            .verify(&destination)
+            .inspect_err(|_| self.invalidate())?;
+        self.record_verified(destination, source, proof);
+        Ok(())
+    }
+
+    pub(crate) fn record_verified(
+        &mut self,
+        destination: PathBuf,
+        source: Option<ReturnPath>,
+        proof: OutputProof,
+    ) {
+        let stamps = match proof.tree {
+            Ok(stamps) => stamps,
+            Err(error) => {
+                self.unavailable = Some(format!(
+                    "Undo unavailable for {}. {error}",
+                    destination.display()
+                ));
+                self.invalidate();
+                return;
+            }
         };
+        if source.is_some() {
+            self.note_move(proof.initial, proof.root);
+        }
         if stamps.len() > MAX_STAMPS.saturating_sub(self.entries) {
+            self.unavailable = Some("Undo unavailable for more than 100,000 entries.".into());
             self.invalidate();
         } else if !self.incomplete {
             self.entries += stamps.len();
@@ -489,7 +677,6 @@ impl Undo {
                 stamps,
             });
         }
-        Ok(())
     }
 
     pub fn permission_change(current: crate::properties::Permissions, previous: u32) -> Self {
@@ -508,24 +695,41 @@ impl Undo {
     pub(crate) fn invalidate(&mut self) {
         self.incomplete = true;
     }
-    pub(crate) fn trashed(&mut self, original: PathBuf, stamp: Stamp) {
-        self.trashed_in(original, stamp, None);
+    pub fn warning(&self) -> Option<&str> {
+        self.unavailable.as_deref()
     }
-    pub(crate) fn trashed_in(
-        &mut self,
-        original: PathBuf,
-        stamp: Stamp,
-        parent_id: Option<(u64, u64)>,
-    ) {
-        self.steps.push(Step::Restore {
-            original,
-            parent_id,
-            id: stamp.id,
-        });
+
+    pub fn depends_on_trash(&self, changed: &std::collections::HashSet<PathBuf>) -> bool {
+        self.steps.iter().any(|step| match step {
+            Step::Restore(entry) => changed.contains(entry.id()),
+            Step::Replace(step) => changed.contains(step.previous.id()),
+            _ => false,
+        })
     }
-    pub(crate) fn removed_dir(&mut self, path: PathBuf, mode: u32) {
-        self.steps.push(Step::Recreate(path, mode));
+
+    fn note_move(&mut self, before: Stamp, after: Stamp) {
+        if tracked(before)
+            && (!after.same_after_move(before)
+                || self
+                    .aliases
+                    .insert(after.id, after)
+                    .is_some_and(|last| last != before))
+        {
+            self.unavailable =
+                Some("Undo unavailable because a linked file changed during the operation.".into());
+            self.invalidate();
+        }
     }
+
+    pub(crate) fn trashed(&mut self, entry: Box<TrashEntry>, before: Stamp) {
+        self.note_move(before, entry.stamp);
+        self.steps.push(Step::Restore(entry));
+    }
+
+    pub(crate) fn removed_dir(&mut self, path: PathBuf, mode: u32, id: Id) {
+        self.steps.push(Step::Recreate(path, mode, id));
+    }
+
     pub fn affected(&self) -> Vec<PathBuf> {
         let mut paths = Vec::new();
         for step in &self.steps {
@@ -533,19 +737,18 @@ impl Undo {
                 Step::Inline(edit) => paths.push(&edit.path),
                 Step::Replace(replacement) => {
                     paths.push(&replacement.destination);
-                    paths.extend(&replacement.back);
+                    paths.extend(replacement.back.iter().map(|b| &b.path));
                 }
                 Step::Mode(entry, _) => paths.push(&entry.path),
-                Step::Restore { original, .. } | Step::Recreate(original, _) => {
-                    paths.push(original)
-                }
+                Step::Restore(entry) => paths.push(&entry.original),
+                Step::Recreate(original, _, _) => paths.push(original),
                 Step::Transfer {
                     destination,
                     source,
                     ..
                 } => {
                     paths.push(destination);
-                    paths.extend(source);
+                    paths.extend(source.iter().map(|s| &s.path));
                 }
             }
         }
@@ -559,56 +762,23 @@ impl Undo {
         if !self.available() {
             return Err(FsError::InvalidName("no complete operation to undo"));
         }
-        let trash = if self
-            .steps
-            .iter()
-            .any(|s| matches!(s, Step::Restore { .. } | Step::Replace(_)))
-        {
-            records()?
-        } else {
-            Vec::new()
-        };
-        // Never retire the replacement if its previous version has since
-        // been removed from Trash. Index once, even for large selections.
-        let mut records = std::collections::HashMap::new();
-        for entry in &trash {
-            let key = (entry.original.as_path(), entry.stamp.id);
-            records
-                .entry(key)
-                .and_modify(|slot| *slot = None)
-                .or_insert(Some(entry));
-        }
-        let restore_entry = |original: &Path, id: (u64, u64)| {
-            records
-                .get(&(original, id))
-                .copied()
-                .flatten()
-                .ok_or_else(|| {
-                    FsError::Trash(format!(
-                        "Cannot identify {} in Trash. Open Trash to restore it.",
-                        original.display()
-                    ))
-                })
-        };
+        // Check all stored records before taking any destination, directly
+        // against the identities recorded by this job at publication.
         for step in &self.steps {
             if cancel.load(Ordering::Relaxed) {
                 return Err(FsError::Cancelled);
             }
-            match step {
-                Step::Restore { original, id, .. } => restore_entry(original, *id)?.verify()?,
-                Step::Replace(replacement) => {
-                    let prior = restore_entry(&replacement.destination, replacement.previous.id)?;
-                    prior.verify()?;
-                    if !prior.stamp.same_after_move(replacement.previous) {
-                        return Err(
-                            io::Error::other("the previous version changed in Trash").into()
-                        );
-                    }
-                }
-                _ => {}
-            }
+            let entry = match step {
+                Step::Restore(entry) => entry.as_ref(),
+                Step::Replace(replacement) => &replacement.previous,
+                _ => continue,
+            };
+            entry.info_stamp.check(&entry.info)?;
+            self.aliases
+                .get(&entry.stamp.id)
+                .unwrap_or(&entry.stamp)
+                .check(&entry.file)?;
         }
-        let mut links = LinkUpdates::default();
         while let Some(step) = self.steps.last_mut() {
             if cancel.load(Ordering::Relaxed) {
                 return Err(FsError::Cancelled);
@@ -625,22 +795,34 @@ impl Undo {
                         ))
                         .into());
                     }
-                    undo_entry(
+                    let result = undo_entry(
                         &edit.path,
                         &mut edit.stamp,
-                        edit.previous.as_deref(),
+                        edit.previous.as_deref().map(|path| (path, None)),
                         None,
                         cancel,
-                    )?;
+                    );
+                    if matches!(result, Err(FsError::TrashCleanup(_))) {
+                        self.steps.pop();
+                    }
+                    result?;
                 }
                 Step::Mode(entry, mode) => entry.set(*mode)?,
                 Step::Replace(replacement) => {
-                    let prior = restore_entry(&replacement.destination, replacement.previous.id)?
-                        .with_links(&links);
+                    let mut prior = replacement.previous.clone();
+                    if let Some(stamp) = self.aliases.get(&prior.stamp.id) {
+                        prior.stamp = *stamp;
+                    }
+                    if let Some(back) = &mut replacement.back
+                        && let Some(id) = self.recreated.get(&back.parent)
+                    {
+                        back.parent = *id;
+                    }
                     let pin = prior.pin_link()?;
                     let retained = replacement.undo(&prior, cancel)?;
                     self.steps.pop();
                     let cleanup = prior.finish_restore();
+                    advance(&mut self.aliases, prior.stamp, pin)?;
                     if let Some(message) = retained {
                         return Err(FsError::TrashCleanup(match cleanup {
                             Ok(()) => message,
@@ -648,34 +830,30 @@ impl Undo {
                         }));
                     }
                     cleanup?;
-                    links.finish(pin, prior.stamp, false)?;
                     continue;
                 }
-                Step::Restore {
-                    original,
-                    id,
-                    parent_id,
-                } => {
-                    let entry = restore_entry(original, *id)?.with_links(&links);
-                    let pin = entry.pin_link()?;
-                    if let Some(expected) = *parent_id {
-                        let (parent, target) = guarded::target(original, false)?;
-                        if Stamp::from(&parent.metadata()?).id != expected {
-                            return Err(
-                                io::Error::other("original destination directory changed").into()
-                            );
-                        }
-                        entry.restore_to(&parent, &target)?;
-                    } else {
-                        entry.restore_payload()?;
+                Step::Restore(entry) => {
+                    if let Some(stamp) = self.aliases.get(&entry.stamp.id) {
+                        entry.stamp = *stamp;
                     }
-                    // Publication committed. A metadata error must not replay the move.
+                    if let Some(before) = entry.original_parent
+                        && let Some(id) = self.recreated.get(&before)
+                    {
+                        entry.original_parent = Some(*id);
+                    }
+                    let pin = entry.pin_link()?;
+                    entry.restore_payload()?;
+                    let stamp = entry.stamp;
+                    let cleanup = entry.finish_restore();
                     self.steps.pop();
-                    entry.finish_restore()?;
-                    links.finish(pin, entry.stamp, false)?;
+                    advance(&mut self.aliases, stamp, pin)?;
+                    cleanup?;
                     continue;
                 }
-                Step::Recreate(path, mode) => guarded::recreate(path, *mode)?,
+                Step::Recreate(path, mode, before) => {
+                    let now = guarded::recreate(path, *mode)?;
+                    self.recreated.insert(*before, now);
+                }
                 Step::Transfer {
                     destination,
                     source,
@@ -684,20 +862,53 @@ impl Undo {
                     let mut stamp = *stamps
                         .get(Path::new(""))
                         .ok_or(FsError::InvalidName("missing undo identity"))?;
-                    if let Err(error) = undo_entry(
-                        destination,
-                        &mut stamp,
-                        source.as_deref(),
-                        Some(stamps),
-                        cancel,
-                    ) {
+                    if let Some(current) = self.aliases.get(&stamp.id) {
+                        stamp = *current;
                         stamps.insert(PathBuf::new(), stamp);
+                    }
+                    let pin = alias_pin(destination, stamp)?;
+                    let back = source.as_ref().map(|s| {
+                        let parent = self.recreated.get(&s.parent).copied().unwrap_or(s.parent);
+                        (s.path.as_path(), Some(parent))
+                    });
+                    if let Err(error) =
+                        undo_entry(destination, &mut stamp, back, Some(stamps), cancel)
+                    {
+                        stamps.insert(PathBuf::new(), stamp);
+                        if matches!(error, FsError::TrashCleanup(_)) {
+                            self.steps.pop();
+                        } else if pin.is_some() {
+                            self.aliases.insert(stamp.id, stamp);
+                        }
                         return Err(error);
                     }
+                    self.steps.pop();
+                    advance(&mut self.aliases, stamp, pin)?;
+                    continue;
                 }
             }
             self.steps.pop();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn original_path_must_match_the_record_we_stamp() {
+        let folder = tempfile::tempdir().unwrap();
+        let top = folder.path();
+        let record = top.join("x.trashinfo");
+        let a = top.join("a b");
+        let b = top.join("b");
+        fs::write(&record, "[Trash Info]\nPath=a%20b\nPath=b\n").unwrap();
+        let stamp = record_stamp(&record, &a, top).unwrap();
+        assert!(record_stamp(&record, &b, top).is_none());
+        fs::write(&record, "[Trash Info]\nPath=b\n").unwrap();
+        assert!(stamp.check(&record).is_err());
+        assert!(record_stamp(&record, &a, top).is_none());
+        assert!(record_stamp(&record, &b, top).is_some());
     }
 }

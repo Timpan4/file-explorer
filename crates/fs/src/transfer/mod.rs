@@ -4,7 +4,7 @@
 mod conflicts;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../../tests/support/mod.rs"]
-mod fixture;
+pub(crate) mod fixture;
 pub(crate) mod publish;
 mod trash;
 #[cfg(target_os = "linux")]
@@ -218,12 +218,13 @@ mod linux {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
     use std::path::PathBuf;
 
-    use crate::recovery::{OutputProof, Stamp as Original};
+    use crate::recovery::{OutputProof, ReturnPath, Stamp as Original, Stored};
 
     pub(super) enum Effect {
         Copied,
-        Renamed,
-        Retired(PathBuf, Original),
+        Renamed(ReturnPath),
+        Retired(Stored, Original),
+        Held(String),
         Retained(String),
     }
 
@@ -241,14 +242,28 @@ mod linux {
                 effect,
             } = self;
             let back = match effect {
-                Effect::Renamed => Some(source.to_owned()),
+                Effect::Renamed(back) => Some(back),
                 Effect::Copied => None,
-                Effect::Retired(original, stamp) => {
-                    undo.trashed(original, stamp);
-                    undo.published(dest.clone(), None, proof).map_err(|error| {
-                        FsError::TrashCleanup(format!("{} is in Trash. {error}", source.display()))
-                    })?;
+                Effect::Retired(stored, stamp) => {
+                    undo.trashed(stored.entry, stamp);
+                    if proof.verify(&dest).is_err() {
+                        return Err(FsError::TrashCleanup(format!(
+                            "{} is in Trash. {} changed. Undo can restore the source only.",
+                            source.display(),
+                            dest.display()
+                        )));
+                    }
+                    undo.record_verified(dest.clone(), None, proof);
+                    if let Some(message) = stored.warning {
+                        return Err(FsError::TrashCleanup(message));
+                    }
                     return Ok(ItemOutcome::Completed { dest: Some(dest) });
+                }
+                Effect::Held(reason) => {
+                    return Err(FsError::InHolding(format!(
+                        "Copied to {}. {reason}",
+                        dest.display()
+                    )));
                 }
                 Effect::Retained(reason) => {
                     undo.published(dest.clone(), None, proof)?;
@@ -266,7 +281,7 @@ mod linux {
 
     pub(super) fn transfer_item(
         kind: TransferKind,
-        (source, original): (&Path, Original),
+        (source, mut original): (&Path, Original),
         destination: Option<&Path>,
         approved: Option<(&File, &File)>,
         cancel: &CancelFlag,
@@ -295,7 +310,7 @@ mod linux {
             )
             .map_err(io::Error::from)?,
         );
-        let metadata = pinned.metadata()?;
+        let mut metadata = pinned.metadata()?;
         if Original::from(&metadata) != original {
             return Err(io::Error::other("source changed before transfer").into());
         }
@@ -320,25 +335,23 @@ mod linux {
         let cross_device = kind == TransferKind::Move;
         if cross_device && metadata.dev() == destination_identity.0 {
             let proof = OutputProof::prepare(pinned.try_clone()?, cancel)?;
-            // A prompt can wait while another process replaces `name`; `pinned`
-            // keeps the replacement from taking the selected identity. The check
-            // narrows that window; no syscall closes it between the check and the
-            // rename.
-            let still_source = || match anchored.symlink_metadata() {
-                Ok(current) if Original::from(&current) == original => Ok(()),
-                Ok(_) => Err(io::Error::other(
-                    "source changed while waiting; it was not moved",
-                )),
-                Err(error) => Err(error),
-            };
-            match target.claim(&anchored, cancel, conflict, still_source) {
-                Err(FsError::Io(error)) if error.kind() == io::ErrorKind::CrossesDevices => {}
+            let back = ReturnPath::new(&source_folder.dir, name)?;
+            match target.claim(&anchored, cancel, conflict, Some(&mut original)) {
+                Err(FsError::Io(error)) if error.kind() == io::ErrorKind::CrossesDevices => {
+                    // A rolled-back claim changed only ctime. Validate the
+                    // restored entry before falling back to a checked copy.
+                    metadata = pinned.metadata()?;
+                    original.check(&anchored)?;
+                    if Original::from(&metadata) != original {
+                        return Err(io::Error::other("source changed after rollback").into());
+                    }
+                }
                 Ok(Some(dest)) => {
                     let proof = proof.published(&dest)?;
                     return Ok(Some(Published {
                         dest,
                         proof,
-                        effect: Effect::Renamed,
+                        effect: Effect::Renamed(back),
                     }));
                 }
                 Ok(None) => return Ok(None),
@@ -377,14 +390,14 @@ mod linux {
         );
         let proof = OutputProof::prepare(output, cancel)?;
         let Some(dest) = target
-            .claim(&staged, cancel, conflict, || Ok(()))
+            .claim(&staged, cancel, conflict, None)
             .map_err(|error| at_target(&target, error))?
         else {
             return Ok(None);
         };
         let proof = proof.published(&dest)?;
         let effect = if cross_device {
-            let retire = || -> Result<PathBuf, FsError> {
+            let retire = || -> Result<Stored, FsError> {
                 check_cancel(cancel)?;
                 destination.sync().map_err(|error| at_path(&dest, error))?;
                 copy.revalidate()?;
@@ -393,6 +406,7 @@ mod linux {
             };
             match retire() {
                 Ok(original_path) => Effect::Retired(original_path, original),
+                Err(FsError::InHolding(message)) => Effect::Held(message),
                 Err(error) => Effect::Retained(error.to_string()),
             }
         } else {

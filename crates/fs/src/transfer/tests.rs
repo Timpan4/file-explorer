@@ -435,3 +435,19 @@ fn same_mount_move_preserves_a_file_edited_during_the_final_prompt() {
     assert_eq!(fs::read(&source).unwrap(), b"edited");
     assert_only_entries(&target, &["entry"]);
 }
+
+#[test]
+fn publication_refuses_an_arrival_before_the_first_verification() {
+    use crate::recovery::OutputProof;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("entry");
+    fs::write(&path, "selected").unwrap();
+    let proof = OutputProof::prepare(fs::File::open(&path).unwrap(), &Default::default()).unwrap();
+    fs::rename(&path, root.path().join("saved")).unwrap();
+    fs::write(&path, "arrival").unwrap();
+    assert!(matches!(
+        proof.published(&path),
+        Err(FsError::PublishedElsewhere(_))
+    ));
+    assert_eq!(fs::read(path).unwrap(), b"arrival");
+}

@@ -17,7 +17,7 @@ pub(super) fn retire_checked(
     original: &Path,
     stamp: crate::recovery::Stamp,
     cancel: &CancelFlag,
-) -> Result<std::path::PathBuf, FsError> {
+) -> Result<crate::recovery::Stored, FsError> {
     use crate::recovery::{Bin, guarded};
     super::check_cancel(cancel)?;
     let bin = Bin::for_entry(original, stamp).map_err(|error| {
@@ -26,11 +26,16 @@ pub(super) fn retire_checked(
             original.display()
         ))
     })?;
+    bin.check_parent(
+        anchored
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )?;
     guarded::take(anchored, stamp, |slot| {
         super::check_cancel(cancel)?;
         bin.store(slot)
-    })?;
-    Ok(bin.original)
+    })
 }
 
 #[cfg(all(test, target_os = "linux"))]

@@ -39,7 +39,7 @@ impl Work {
         cancel: &CancelFlag,
         affected: &mut HashSet<PathBuf>,
         log: &mut Option<Undo>,
-        trash_changed: &mut bool,
+        trash_changed: &mut HashSet<PathBuf>,
     ) -> Result<(), FsError> {
         match self {
             Self::Permissions(entry, mode) => {
@@ -92,7 +92,11 @@ impl Work {
                 })
             }
             Self::Empty(entries) => {
-                file_explorer_fs::recovery::purge_entries(entries, cancel, || *trash_changed = true)
+                file_explorer_fs::recovery::purge_entries_tracked(entries, cancel, |id| {
+                    if !trash_changed.contains(id) {
+                        trash_changed.insert(id.to_owned());
+                    }
+                })
             }
         }
     }
@@ -225,7 +229,7 @@ impl FileOpsQueue {
                 };
                 let mut affected = HashSet::new();
                 let mut log = None;
-                let mut trash_changed = false;
+                let mut trash_changed = HashSet::new();
                 let status = work.execute(&cancel, &mut affected, &mut log, &mut trash_changed);
                 if let Err(FsError::PublishedElsewhere(path)) = &status {
                     affected.extend(path.parent().map(Path::to_owned));
@@ -257,6 +261,7 @@ impl FileOpsQueue {
                 queue.task = None;
                 let status = match result {
                     Ok((work, directories, status, log, trash_changed)) => {
+                        if let Some(message)=log.as_ref().and_then(Undo::warning){queue.issues.push(message.to_owned());queue.show_details=true;}
                         if let Work::Undo(undo) = work {
                             if undo.available()
                                 && queue.undo.is_none()
@@ -265,7 +270,8 @@ impl FileOpsQueue {
                                 queue.replace_undo(Some(UndoRecord::Files(undo)));
                             }
                         } else if matches!(work, Work::Empty(_)) {
-                            if trash_changed && queue.undo_revision == revision {
+                            if !trash_changed.is_empty() && queue.undo_revision == revision
+                                && matches!(&queue.undo, Some(UndoRecord::Files(undo)) if undo.depends_on_trash(&trash_changed)) {
                                 queue.replace_undo(None);
                             }
                         } else if queue.undo_revision == revision

@@ -9,7 +9,7 @@ use rustix::fs::{Mode, OFlags, mkdirat, openat};
 use rustix::io::Errno;
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 const DIRECTORY: OFlags = OFlags::PATH
@@ -28,20 +28,28 @@ pub(super) fn directory(path: &Path, create: bool) -> io::Result<File> {
         let Component::Normal(name) = part else {
             return Err(io::Error::other("unexpected parent directory"));
         };
-        let open = || openat(&dir, name, DIRECTORY, Mode::empty());
-        let next = match open() {
-            Err(Errno::NOENT) if create => {
-                match mkdirat(&dir, name, Mode::RWXU) {
-                    Ok(()) | Err(Errno::EXIST) => {}
-                    Err(e) => return Err(e.into()),
-                }
-                open()?
-            }
-            other => other?,
-        };
-        dir = File::from(next);
+        dir = child_directory(&dir, name, create)?;
     }
     Ok(dir)
+}
+
+pub(super) fn child_directory(
+    dir: &File,
+    name: &std::ffi::OsStr,
+    create: bool,
+) -> io::Result<File> {
+    let open = || openat(dir, name, DIRECTORY, Mode::empty());
+    let next = match open() {
+        Err(Errno::NOENT) if create => {
+            match mkdirat(dir, name, Mode::RWXU) {
+                Ok(()) | Err(Errno::EXIST) => {}
+                Err(e) => return Err(e.into()),
+            }
+            open()?
+        }
+        other => other?,
+    };
+    Ok(File::from(next))
 }
 
 pub(crate) fn target(path: &Path, create: bool) -> io::Result<(File, PathBuf)> {
@@ -56,7 +64,7 @@ pub(crate) fn target(path: &Path, create: bool) -> io::Result<(File, PathBuf)> {
     Ok((dir, target))
 }
 
-struct Holding {
+pub(super) struct Holding {
     path: PathBuf,
     dir: File,
 }
@@ -76,15 +84,74 @@ impl Drop for Holding {
 }
 
 impl Holding {
-    fn new(parent: &File) -> io::Result<Self> {
+    pub(super) fn new(parent: &File) -> io::Result<Self> {
+        let parent_meta = parent.metadata()?;
+        // A non-sticky shared parent does not protect the name between mkdir
+        // and open. Prefer a trusted temporary parent on the same mount.
+        let base = fd_path(parent);
+        if !protected_parent(&parent_meta) {
+            let temporary = directory(&std::env::temp_dir().canonicalize()?, false)?;
+            if !protected_parent(&temporary.metadata()?)
+                || super::mount_id(&fd_path(&temporary), rustix::fs::AtFlags::empty())?
+                    != super::mount_id(&base, rustix::fs::AtFlags::empty())?
+            {
+                return Err(io::Error::other(
+                    "no protected staging folder on this drive",
+                ));
+            }
+            return Self::create(&temporary);
+        }
+        Self::create(parent)
+    }
+
+    fn create(parent: &File) -> io::Result<Self> {
         let path = tempfile::Builder::new()
             .prefix(".file-explorer-hold-")
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(fd_path(parent))?
             .keep();
-        let dir = File::from(rustix::fs::open(&path, DIRECTORY, Mode::empty())?);
-        Ok(Self { path, dir })
+        let dir = rustix::fs::open(&path, DIRECTORY, Mode::empty())
+            .map(File::from)
+            .map_err(|error| {
+                let retained = durable_path(&path);
+                io::Error::other(format!(
+                    "Cannot open staging folder {}. {error}",
+                    retained.display()
+                ))
+            })?;
+        let meta = dir.metadata()?;
+        if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+            return Err(io::Error::other(format!(
+                "Unexpected staging folder {}",
+                durable_path(&path).display()
+            )));
+        }
+        let holding = Self {
+            path: durable_path(&path),
+            dir,
+        };
+        if meta.mode() & 0o700 != 0o700 {
+            fs::set_permissions(fd_path(&holding.dir), fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(holding)
     }
+
+    pub(super) fn slot(&self) -> PathBuf {
+        fd_path(&self.dir).join("item")
+    }
+}
+
+fn protected_parent(meta: &fs::Metadata) -> bool {
+    (meta.uid() == rustix::process::geteuid().as_raw() || meta.uid() == 0)
+        && (meta.mode() & 0o022 == 0 || meta.mode() & 0o1000 != 0)
+}
+
+pub(super) fn durable_path(path: &Path) -> PathBuf {
+    path.parent()
+        .and_then(|dir| fs::read_link(dir).ok())
+        .zip(path.file_name())
+        .map(|(dir, name)| dir.join(name))
+        .unwrap_or_else(|| path.to_owned())
 }
 
 pub(crate) fn take<T>(
@@ -98,7 +165,7 @@ pub(crate) fn take<T>(
 
 /// A rollback changes ctime twice. Only the pinned, unmodified entry may
 /// supply a replacement stamp for the next Undo attempt.
-pub(super) fn take_retryable<T>(
+pub(crate) fn take_retryable<T>(
     source: &Path,
     retry: &mut Stamp,
     commit: impl FnOnce(&Path) -> Result<T, FsError>,
@@ -132,7 +199,7 @@ pub(super) fn take_retryable<T>(
         return Err(io::Error::other(format!("{} changed", source.display())).into());
     }
     let holding = Holding::new(&parent)?;
-    let slot = fd_path(&holding.dir).join("item");
+    let slot = holding.slot();
     let original = fd_path(&parent).join(name);
     expected.check(&original)?;
     rename_noreplace(&original, &slot)?;
@@ -152,12 +219,11 @@ pub(super) fn take_retryable<T>(
             let location = fs::read_link(fd_path(&holding.dir))
                 .unwrap_or_else(|_| holding.path.clone())
                 .join("item");
-            return Err(io::Error::other(format!(
-                "{error}. Cannot restore {}. {rollback}. Check {}",
-                source.display(),
+            return Err(FsError::InHolding(format!(
+                "{error}. Cannot restore {}. {rollback}. Recover the held item at {}",
+                durable_path(source).display(),
                 location.display()
-            ))
-            .into());
+            )));
         }
         if let Ok(meta) = pinned.metadata() {
             let restored = Stamp::from(&meta);
@@ -170,27 +236,28 @@ pub(super) fn take_retryable<T>(
     result
 }
 
-pub(super) fn recreate(path: &Path, mode: u32) -> Result<(), FsError> {
+pub(super) fn recreate(path: &Path, mode: u32) -> Result<(u64, u64), FsError> {
     let (parent, dest) = target(path, false)?;
     let holding = Holding::new(&parent)?;
-    let slot = fd_path(&holding.dir).join("item");
+    let slot = holding.slot();
     fs::create_dir(&slot)?;
-    let publish = || -> io::Result<()> {
-        let folder = File::open(&slot)?;
+    let publish = || -> io::Result<(u64, u64)> {
+        let folder = File::from(rustix::fs::open(&slot, DIRECTORY, Mode::empty())?);
         let mode = mode & 0o7777;
-        folder.set_permissions(fs::Permissions::from_mode(mode))?;
+        fs::set_permissions(fd_path(&folder), fs::Permissions::from_mode(mode))?;
         if folder.metadata()?.permissions().mode() & 0o7777 != mode {
             return Err(io::Error::other(
                 "cannot restore the original directory permissions",
             ));
         }
-        rename_noreplace(&slot, &dest)
+        let id = Stamp::from(&folder.metadata()?).id;
+        rename_noreplace(&slot, &dest)?;
+        Ok(id)
     };
-    if let Err(error) = publish() {
+    publish().map_err(|error| {
         let _ = fs::remove_dir(&slot);
-        return Err(error.into());
-    }
-    Ok(())
+        error.into()
+    })
 }
 
 /// Resolve each descendant beneath the staged tree, pin its immediate parent,
@@ -200,9 +267,10 @@ pub(super) fn remove_descendant(
     root: &File,
     relative: &Path,
     expected: Stamp,
+    tree: &std::collections::BTreeMap<PathBuf, Stamp>,
     removed: impl FnOnce(),
 ) -> Result<Option<Stamp>, FsError> {
-    let dir = descendant_parent(root, relative)?;
+    let dir = verified_parent(root, relative, tree)?;
     let name = relative
         .file_name()
         .ok_or(FsError::InvalidName("missing entry name"))?;
@@ -248,19 +316,55 @@ pub(super) fn remove_descendant(
     Ok(Some(now))
 }
 
+fn verified_parent(
+    root: &File,
+    relative: &Path,
+    tree: &std::collections::BTreeMap<PathBuf, Stamp>,
+) -> io::Result<File> {
+    use rustix::fs::{ResolveFlags, openat2};
+    let mut parent = root.try_clone()?;
+    let mut walked = PathBuf::new();
+    for part in relative.parent().into_iter().flat_map(Path::components) {
+        let Component::Normal(name) = part else {
+            return Err(io::Error::other("unexpected parent in Trash"));
+        };
+        parent = File::from(
+            openat2(
+                &parent,
+                name,
+                DIRECTORY,
+                Mode::empty(),
+                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+            )
+            .map_err(crate::openat2_error)?,
+        );
+        walked.push(name);
+        if tree.get(&walked).map(|s| s.id) != Some(Stamp::from(&parent.metadata()?).id) {
+            return Err(io::Error::other(format!(
+                "{} changed in Trash",
+                walked.display()
+            )));
+        }
+    }
+    Ok(parent)
+}
+
 pub(super) fn descendant_parent(root: &File, relative: &Path) -> io::Result<File> {
     use rustix::fs::{ResolveFlags, openat2};
     let parent = relative
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    Ok(File::from(openat2(
-        root,
-        parent,
-        DIRECTORY,
-        Mode::empty(),
-        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
-    )?))
+    Ok(File::from(
+        openat2(
+            root,
+            parent,
+            DIRECTORY,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+        )
+        .map_err(crate::openat2_error)?,
+    ))
 }
 
 #[cfg(test)]
@@ -314,6 +418,23 @@ mod tests {
     }
 
     #[test]
+    fn recreate_with_restrictive_umask() {
+        use crate::transfer::fixture;
+        const TEST: &str = "recovery::guarded::tests::recreate_with_restrictive_umask";
+        let Some(base) = fixture::child(TEST) else {
+            let temp = tempfile::tempdir().unwrap();
+            fixture::run(&mut fixture::command(TEST, temp.path()));
+            return;
+        };
+        let path = base.join("folder");
+        let prior = rustix::process::umask(Mode::RWXU);
+        let result = recreate(&path, 0o751);
+        rustix::process::umask(prior);
+        result.unwrap();
+        assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o751);
+    }
+
+    #[test]
     fn recreated_folders_retain_exact_mode_and_cannot_replace_arrivals() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("folder");
@@ -327,6 +448,28 @@ mod tests {
             path.metadata().unwrap().permissions().mode() & 0o7777,
             0o3775
         );
+    }
+
+    #[test]
+    fn purge_refuses_a_confirmed_leaf_in_a_replaced_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        fs::create_dir_all(base.join("parent/item")).unwrap();
+        let snapshot = super::super::snapshot(base, 8, &Default::default()).unwrap();
+        fs::rename(base.join("parent"), base.join("away")).unwrap();
+        fs::create_dir(base.join("parent")).unwrap();
+        fs::rename(base.join("away/item"), base.join("parent/item")).unwrap();
+        let leaf = Path::new("parent/item");
+        let failure = remove_descendant(
+            &File::open(base).unwrap(),
+            leaf,
+            snapshot[leaf],
+            &snapshot,
+            || panic!("removed a leaf from a replacement parent"),
+        )
+        .unwrap_err();
+        assert!(failure.to_string().contains("parent changed"));
+        assert!(base.join(leaf).is_dir());
     }
 
     #[test]

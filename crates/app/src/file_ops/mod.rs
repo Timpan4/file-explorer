@@ -304,6 +304,10 @@ impl FileOpsQueue {
                 )
             });
             this.update(cx, |queue, cx| {
+                if let Some(message) = undo.warning() {
+                    queue.issues.push(message.to_owned());
+                    queue.show_details = true;
+                }
                 if (undo.available() || undo.incomplete()) && queue.undo_revision == revision {
                     queue.replace_undo(undo.available().then_some(UndoRecord::Files(undo)));
                 }

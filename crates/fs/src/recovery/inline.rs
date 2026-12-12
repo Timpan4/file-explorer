@@ -1,10 +1,10 @@
+use super::guarded::Holding;
 use super::{EntryEdit, Stamp, fd_path, rename_noreplace};
 use crate::FsError;
 use rustix::fs::{Mode, OFlags, open};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 fn pin(path: &Path) -> io::Result<File> {
@@ -48,26 +48,37 @@ impl EntryEdit {
             .map_err(io::Error::from)?,
         );
         let root = fd_path(&parent);
-        let stage = tempfile::Builder::new()
-            .prefix(".file-explorer-create-")
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(&root)?;
-        let folder = stage.path().join("folder");
-        fs::create_dir(&folder)?;
-        let file = pin(&folder)?;
-        let name =
-            match crate::ops::create_folder_with(&root, |path| rename_noreplace(&folder, path)) {
-                Ok(name) => name,
-                Err(FsError::Io(e))
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
-                    ) =>
-                {
-                    return crate::create_folder(&root).map(|name| (name, None));
-                }
-                Err(error) => return Err(error),
-            };
+        let direct = || crate::create_folder(&root).map(|name| (name, None));
+        let Ok(stage) = Holding::new(&parent) else {
+            return direct();
+        };
+        let folder = stage.slot();
+        if fs::create_dir(&folder).is_err() {
+            drop(stage);
+            return direct();
+        }
+        let created = pin(&folder).map_err(FsError::from).and_then(|file| {
+            crate::ops::create_folder_with(&root, |path| rename_noreplace(&folder, path))
+                .map(|name| (file, name))
+        });
+        let (file, name) = match created {
+            Ok(pair) => pair,
+            Err(error) => {
+                fs::remove_dir(&folder)?;
+                drop(stage);
+                return match error {
+                    FsError::Io(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+                        ) =>
+                    {
+                        direct()
+                    }
+                    other => Err(other),
+                };
+            }
+        };
         let edit = Self::verified(&file, dir.join(&name), None);
         Ok((name, edit))
     }

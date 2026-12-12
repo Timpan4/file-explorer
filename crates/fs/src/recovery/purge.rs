@@ -8,12 +8,20 @@ pub fn purge_entries(
     cancel: &CancelFlag,
     mut removed: impl FnMut(),
 ) -> Result<(), FsError> {
+    purge_entries_tracked(entries, cancel, |_| removed())
+}
+
+pub fn purge_entries_tracked(
+    entries: &[TrashEntry],
+    cancel: &CancelFlag,
+    mut removed: impl FnMut(&Path),
+) -> Result<(), FsError> {
     let mut links = LinkUpdates::default();
     for entry in entries {
         check(cancel)?;
         entry
             .with_links(&links)
-            .purge_batch(cancel, &mut removed, &mut links)
+            .purge_batch(cancel, &mut || removed(entry.id()), &mut links)
             .map_err(|error| match error {
                 FsError::Cancelled | FsError::TrashCleanup(_) => error,
                 _ => FsError::Trash(format!(
@@ -47,6 +55,8 @@ fn preflight(root: &File, tree: &BTreeMap<PathBuf, Stamp>, cancel: &CancelFlag) 
     // Every child is staged inside its own parent. Check all of them before
     // permanently removing even the first writable sibling.
     let mut checked = HashSet::new();
+    let mut sticky = HashSet::new();
+    let uid = rustix::process::geteuid().as_raw();
     for relative in tree.keys() {
         if cancel.load(Ordering::Relaxed) {
             return Err(io::Error::other("verification cancelled"));
@@ -59,7 +69,11 @@ fn preflight(root: &File, tree: &BTreeMap<PathBuf, Stamp>, cancel: &CancelFlag) 
             let stamp = tree
                 .get(parent)
                 .ok_or_else(|| io::Error::other("missing parent in Trash"))?;
-            if stamp.id != Stamp::from(&dir.metadata()?).id {
+            let meta = dir.metadata()?;
+            if uid != 0 && meta.uid() != uid && meta.mode() & 0o1000 != 0 {
+                sticky.insert(parent);
+            }
+            if stamp.id != Stamp::from(&meta).id {
                 return Err(io::Error::other("folder changed in Trash"));
             }
             accessat(
@@ -69,6 +83,12 @@ fn preflight(root: &File, tree: &BTreeMap<PathBuf, Stamp>, cancel: &CancelFlag) 
                 AtFlags::EACCESS,
             )
             .map_err(|_| io::Error::other("folder is not writable"))?;
+        }
+        if sticky.contains(parent) && fd_path(root).join(relative).symlink_metadata()?.uid() != uid
+        {
+            return Err(io::Error::other(
+                "a sticky folder contains an entry owned by another user",
+            ));
         }
     }
     Ok(())
@@ -83,12 +103,11 @@ impl TrashEntry {
             }
             let cancel = CancelFlag::default();
             let root = File::open(&self.file)?;
-            let tree = snapshot_pinned(&root, *remaining, &cancel)?;
+            let tree = snapshot_pinned(&root, remaining, &cancel)?;
             if tree.get(Path::new("")) != Some(&self.stamp) {
                 return Err(io::Error::other("folder changed in Trash"));
             }
             preflight(&root, &tree, &cancel)?;
-            *remaining -= tree.len();
             self.tree = Some(Arc::new(tree));
         }
         Ok(())
@@ -155,7 +174,7 @@ impl TrashEntry {
                     check(cancel)?;
                     let expected = *aliases.get(&stamp.id).unwrap_or(stamp);
                     if let Some(updated) =
-                        guarded::remove_descendant(&root, relative, expected, || {
+                        guarded::remove_descendant(&root, relative, expected, tree, || {
                             count += 1;
                             removed();
                         })?
@@ -291,6 +310,7 @@ mod tests {
         };
         let mut remaining = 1;
         assert!(entry.prepare_purge(&mut remaining).is_err());
+        assert_eq!(remaining, 0);
         let mut remaining = MAX_STAMPS;
         entry.prepare_purge(&mut remaining).unwrap();
         let cancel = CancelFlag::new(true);

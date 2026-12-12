@@ -531,3 +531,163 @@ fn linked_trash_entries_undo_and_purge_as_a_batch() {
     assert_eq!(fs::read(&external).unwrap(), b"original");
     assert_eq!(fs::metadata(&external).unwrap().nlink(), 1);
 }
+
+#[test]
+fn moves_recheck_parents_and_follow_hard_links_through_undo() {
+    const TEST: &str = "moves_recheck_parents_and_follow_hard_links_through_undo";
+    let Some(base) = fixture::child(TEST) else {
+        let temp = tempfile::tempdir().unwrap();
+        fixture::run(&mut fixture::command(TEST, temp.path()));
+        return;
+    };
+    fs::create_dir("from").unwrap();
+    fs::create_dir("to").unwrap();
+    fs::write("from/one", "original").unwrap();
+    fs::hard_link("from/one", "from/two").unwrap();
+    let cancel = CancelFlag::default();
+    let request = TransferRequest {
+        id: 1,
+        kind: TransferKind::Move,
+        sources: vec!["from/one".into(), "from/two".into()],
+        destination: Some(base.join("to")),
+    };
+    let (reports, mut undo) =
+        execute_recoverable(&request, &cancel, |_| {}, |_, _, _| ConflictChoice::Skip);
+    assert!(
+        reports
+            .iter()
+            .all(|r| matches!(r.outcome, ItemOutcome::Completed { .. })),
+        "{reports:?}"
+    );
+    fs::rename("from", "renamed").unwrap();
+    fs::create_dir("from").unwrap();
+    let failure = undo.execute(&cancel).unwrap_err();
+    assert!(failure.to_string().contains("folder changed"), "{failure}");
+    assert_eq!(fs::read_dir("from").unwrap().count(), 0);
+    fs::remove_dir("from").unwrap();
+    fs::rename("renamed", "from").unwrap();
+    undo.execute(&cancel).unwrap();
+    for path in &request.sources {
+        assert_eq!(fs::read(path).unwrap(), b"original");
+    }
+    assert_eq!(fs::read_dir("to").unwrap().count(), 0);
+}
+
+#[test]
+fn trash_undo_refuses_edited_payloads_and_rewritten_records() {
+    const TEST: &str = "trash_undo_refuses_edited_payloads_and_rewritten_records";
+    let Some(base) = fixture::child(TEST) else {
+        let temp = tempfile::tempdir().unwrap();
+        fixture::run(&mut fixture::command(TEST, temp.path()));
+        return;
+    };
+    for name in ["payload", "record"] {
+        let source = base.join(name);
+        fs::write(&source, b"before").unwrap();
+        let cancel = CancelFlag::default();
+        let request = TransferRequest {
+            id: 1,
+            kind: TransferKind::Trash,
+            sources: vec![source.clone()],
+            destination: None,
+        };
+        let (_, mut undo) =
+            execute_recoverable(&request, &cancel, |_| {}, |_, _, _| ConflictChoice::Skip);
+        assert!(undo.available());
+        let target = base.join("Trash/files").join(name);
+        if name == "payload" {
+            fs::write(&target, b"after").unwrap();
+        } else {
+            let record = base.join("Trash/info/record.trashinfo");
+            fs::rename(&record, base.join("old-record")).unwrap();
+            fs::copy(base.join("old-record"), record).unwrap();
+        }
+        assert!(undo.execute(&cancel).is_err());
+        assert!(!source.exists());
+        assert!(target.exists());
+    }
+}
+
+#[test]
+fn cancelled_merge_keeps_undo_for_the_published_child() {
+    const TEST: &str = "cancelled_merge_keeps_undo_for_the_published_child";
+    let Some(base) = fixture::child(TEST) else {
+        let temp = tempfile::tempdir().unwrap();
+        fixture::run(&mut fixture::command(TEST, temp.path()));
+        return;
+    };
+    let from = base.join("from/tree");
+    let to = base.join("to/tree");
+    for folder in [&from, &to] {
+        fs::create_dir_all(folder).unwrap();
+        for name in ["a", "b"] {
+            fs::write(folder.join(name), name).unwrap();
+        }
+    }
+    let cancel = CancelFlag::default();
+    let mut first = None;
+    let request = TransferRequest {
+        id: 1,
+        kind: TransferKind::Copy,
+        sources: vec![from],
+        destination: Some(base.join("to")),
+    };
+    let (reports, mut undo) = execute_recoverable(
+        &request,
+        &cancel,
+        |_| {},
+        |_, dest, extra| {
+            if extra == Some(ConflictChoice::Merge) {
+                return ConflictChoice::Merge;
+            }
+            if first.is_none() {
+                first = Some(to.join(format!(
+                    "{} (2)",
+                    dest.file_name().unwrap().to_string_lossy()
+                )));
+                return ConflictChoice::KeepBoth;
+            }
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+            ConflictChoice::KeepBoth
+        },
+    );
+    let published = first.unwrap();
+    assert!(published.exists());
+    assert!(matches!(
+        reports[0].outcome,
+        ItemOutcome::PartialMerge { .. }
+    ));
+    assert!(reports[0].changed_directories.contains(&to));
+    assert!(undo.available());
+    undo.execute(&CancelFlag::default()).unwrap();
+    assert!(!published.exists());
+    assert_eq!(fs::read_dir(to).unwrap().count(), 2);
+}
+
+#[test]
+fn creation_undo_rejects_replacements_of_the_same_kind() {
+    use file_explorer_fs::recovery::{EntryEdit, Undo};
+    const TEST: &str = "creation_undo_rejects_replacements_of_the_same_kind";
+    let Some(base) = fixture::child(TEST) else {
+        let temp = tempfile::tempdir().unwrap();
+        fixture::run(&mut fixture::command(TEST, temp.path()));
+        return;
+    };
+    for create in [EntryEdit::create_file, EntryEdit::create_folder] {
+        let (name, edit) = create(&base).unwrap();
+        Undo::inline(edit.unwrap())
+            .execute(&CancelFlag::default())
+            .unwrap();
+        assert!(!base.join(name).exists());
+        let (name, edit) = create(&base).unwrap();
+        fs::rename(base.join(&name), base.join(format!("kept-{name}"))).unwrap();
+        let (arrival, _) = create(&base).unwrap();
+        assert_eq!(arrival, name);
+        assert!(
+            Undo::inline(edit.unwrap())
+                .execute(&CancelFlag::default())
+                .is_err()
+        );
+        assert!(base.join(arrival).exists());
+    }
+}

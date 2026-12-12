@@ -3,23 +3,25 @@ use super::*;
 #[derive(Debug)]
 pub(super) struct Replacement {
     pub(super) destination: PathBuf,
-    pub(super) previous: Stamp,
+    pub(super) previous: Box<TrashEntry>,
     current: Stamp,
-    pub(super) back: Option<PathBuf>,
+    pub(super) back: Option<ReturnPath>,
 }
 
 impl Undo {
     pub(crate) fn replaced(
         &mut self,
         destination: &Path,
-        previous: Stamp,
+        previous: Box<TrashEntry>,
+        previous_stamp: Stamp,
         current: Stamp,
-        back: Option<PathBuf>,
+        back: Option<ReturnPath>,
     ) {
         if current.check(destination).is_err() {
             self.invalidate();
             return;
         }
+        self.note_move(previous_stamp, previous.stamp);
         self.steps.push(Step::Replace(Box::new(Replacement {
             destination: destination.to_owned(),
             previous,
@@ -39,16 +41,16 @@ impl Replacement {
     ) -> Result<Option<String>, FsError> {
         let (parent, target) = guarded::target(&self.destination, false)?;
         self.current.check(&target)?;
-        let back = self
-            .back
-            .as_deref()
-            .map(|path| guarded::target(path, false))
-            .transpose()?;
+        let back = self.back.as_ref().map(ReturnPath::target).transpose()?;
         if let Some((_, path)) = &back
-            && path.symlink_metadata().is_ok()
+            && super::exists(path)?
         {
             return Err(FsError::AlreadyExists(
-                self.back.as_deref().unwrap_or(path).display().to_string(),
+                self.back
+                    .as_ref()
+                    .map_or(path.as_path(), |b| b.path.as_path())
+                    .display()
+                    .to_string(),
             ));
         }
         let bin = if back.is_none() {
@@ -65,11 +67,14 @@ impl Replacement {
             // even if cancellation arrives. Never erase it on a late failure.
             let retirement = match (&back, &bin) {
                 (Some((_, path)), _) => rename_noreplace(held, path).map_err(FsError::from),
-                (_, Some(bin)) => bin.store(held),
+                (_, Some(bin)) => match bin.store(held) {
+                    Ok(stored) => return Ok(stored.warning),
+                    Err(error) => Err(error),
+                },
                 _ => unreachable!(),
             };
             Ok(retirement.err().map(|error| {
-                let retained = held.canonicalize().unwrap_or_else(|_| held.to_owned());
+                let retained = guarded::durable_path(held);
                 format!(
                     "Restored {}. The replacement remains at {}. {error}",
                     self.destination.display(),
@@ -106,9 +111,15 @@ mod tests {
         };
         let mut step = Replacement {
             destination: target.clone(),
-            previous: prior.stamp,
+            previous: Box::new(prior.clone()),
             current: Stamp::read(&target).unwrap(),
-            back: Some(back.clone()),
+            back: Some(
+                ReturnPath::new(
+                    &fs::File::open(dir.path()).unwrap(),
+                    back.file_name().unwrap(),
+                )
+                .unwrap(),
+            ),
         };
         prior.verify().unwrap();
         let cancel = CancelFlag::new(true);

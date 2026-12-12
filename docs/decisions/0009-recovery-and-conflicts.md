@@ -20,6 +20,10 @@ Permission changes require an explicit owner execute toggle or three octal digit
 
 Resolve the configured home data directory before entering its Trash subtree. Keep rejecting symlinks inside Trash. When several confirmed names share an inode, carry forward only the changes verified after our own rename or unlink, including link count and change time. Check the full source stamp immediately before an ordinary move. A cross-mount replacement verifies the published file again after syncing the destination directory and before retiring the source.
 
+Retain the exact Trash record and payload stamps returned by a successful move. Resolve both Trash children from one validated root and sync the directories after publishing the payload. Report a durability failure after commit separately from a failed move. If only a cross-mount destination changes, retain the independent source restore. Revalidate original parent identities on Undo, including the new identities of folders recreated by the same Undo. For shared inodes, advance recorded stamps only across changes made by this job.
+
+Use a verified private holding directory for same-mount moves and folder creation. Refuse unsafe staging or use the existing direct creation fallback without Undo. Recheck all ancestors of a confirmed deletion beneath the pinned root. Distinguish files kept in holding from files still at the source. When displaying Trash, compare each original path with the record read from the same descriptor used for its stamp.
+
 ## Consequences
 
 Undo can refuse when files have changed. Partial work remains visible and recoverable. Folder merges are per-item operations, not an atomic replacement of a directory tree.

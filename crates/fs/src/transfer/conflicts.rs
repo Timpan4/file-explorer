@@ -6,7 +6,7 @@ mod tests;
 use super::{check_cancel, publish::rename_noreplace, transfer_item, trash};
 use crate::{
     CancelFlag, FsError,
-    recovery::{Bin, Stamp, Undo, guarded},
+    recovery::{Bin, ReturnPath, Stamp, TrashEntry, Undo, guarded},
     transfer::publish::fd_path,
 };
 use file_explorer_core::{ConflictChoice, ItemOutcome, TransferKind};
@@ -117,8 +117,11 @@ impl Job<'_> {
         let source_meta = selected.symlink_metadata()?;
         let source_stamp = Stamp::from(&source_meta);
         if self.kind == TransferKind::Trash {
-            let original = trash::retire_checked(selected, source, source_stamp, self.cancel)?;
-            self.undo.trashed(original, source_stamp);
+            let stored = trash::retire_checked(selected, source, source_stamp, self.cancel)?;
+            self.undo.trashed(stored.entry, source_stamp);
+            if let Some(message) = stored.warning {
+                return Err(FsError::TrashCleanup(message));
+            }
             return Ok(ItemOutcome::Completed { dest: None });
         }
         let mut keep_both = None;
@@ -259,6 +262,9 @@ impl Job<'_> {
         let mount =
             |path: &Path| crate::recovery::mount_id(path, rustix::fs::AtFlags::SYMLINK_NOFOLLOW);
         let direct = self.kind == TransferKind::Move && mount(&selected)? == mount(&target)?;
+        let back = direct
+            .then(|| ReturnPath::new(&from.directory, source_name))
+            .transpose()?;
         let staged = if direct {
             None
         } else {
@@ -298,14 +304,22 @@ impl Job<'_> {
                 (path.as_path(), *stamp)
             });
         let published = pin(replacement, expected)?;
-        let folder_id = Stamp::from(&guard.directory.metadata()?).id;
         let bin = Bin::for_entry(&original, old)?;
-        guarded::take(&target, old, |slot| {
+        bin.check_parent(&folder)?;
+        let stored = guarded::take(&target, old, |slot| {
             guard.verify()?;
             from.verify()?;
             source_stamp.check(&selected)?;
             bin.store(slot)
         })?;
+        if let Some(warning) = stored.warning {
+            return Err(self.rollback_replacement(
+                guard.path,
+                stored.entry,
+                old,
+                FsError::TrashCleanup(warning),
+            ));
+        }
         let publish = || -> Result<(), FsError> {
             guard.verify()?;
             from.verify()?;
@@ -318,7 +332,7 @@ impl Job<'_> {
             })
         };
         if let Err(error) = publish() {
-            return Err(self.rollback_replacement(&original, guard.path, folder_id, old, error));
+            return Err(self.rollback_replacement(guard.path, stored.entry, old, error));
         }
         // The holding rename changes ctime. Capture the new stamp before
         // syncing, and never adopt a later edit as the replacement to undo.
@@ -328,7 +342,7 @@ impl Job<'_> {
             return Err(FsError::PublishedElsewhere(original));
         }
         if self.kind == TransferKind::Move && !direct {
-            let retire = || -> Result<std::path::PathBuf, FsError> {
+            let retire = || -> Result<crate::recovery::Stored, FsError> {
                 fs::File::open(&folder)?.sync_all()?;
                 guard.verify()?;
                 from.verify()?;
@@ -339,9 +353,23 @@ impl Job<'_> {
                 trash::retire_checked(&selected, source, source_stamp, self.cancel)
             };
             match retire() {
-                Ok(path) => self.undo.trashed(path, source_stamp),
+                Ok(retired) => {
+                    self.undo.trashed(retired.entry, source_stamp);
+                    if let Some(warning) = retired.warning {
+                        self.undo
+                            .replaced(&original, stored.entry, old, current, None);
+                        return Err(FsError::TrashCleanup(warning));
+                    }
+                }
+                Err(FsError::InHolding(reason)) => {
+                    return Err(FsError::InHolding(format!(
+                        "Replaced {}. {reason}",
+                        dest.display()
+                    )));
+                }
                 Err(error) => {
-                    self.undo.replaced(&original, old, current, None);
+                    self.undo
+                        .replaced(&original, stored.entry, old, current, None);
                     return Ok(ItemOutcome::CopiedSourceRetained {
                         source: source.into(),
                         dest: dest.into(),
@@ -351,7 +379,7 @@ impl Job<'_> {
             }
         }
         self.undo
-            .replaced(&original, old, current, direct.then(|| source.to_owned()));
+            .replaced(&original, stored.entry, old, current, back);
         Ok(ItemOutcome::Completed {
             dest: Some(original),
         })
@@ -359,19 +387,18 @@ impl Job<'_> {
 
     fn rollback_replacement(
         &mut self,
-        original: &Path,
         folder: &Path,
-        folder_id: (u64, u64),
+        stored: Box<TrashEntry>,
         old: Stamp,
         error: FsError,
     ) -> FsError {
         let mut restore = Undo::default();
-        restore.trashed_in(original.to_owned(), old, Some(folder_id));
+        let original = stored.original().to_owned();
+        restore.trashed(stored.clone(), old);
         if let Err(reason) = restore.execute(&CancelFlag::default()) {
             self.changed.insert(folder.to_owned());
             let prior = if restore.available() {
-                self.undo
-                    .trashed_in(original.to_owned(), old, Some(folder_id));
+                self.undo.trashed(stored, old);
                 "Prior version in Trash"
             } else {
                 "Prior version restored"
@@ -447,7 +474,7 @@ impl Job<'_> {
                 fs::remove_dir(slot)?;
                 Ok(())
             })?;
-            self.undo.removed_dir(source.into(), mode);
+            self.undo.removed_dir(src, mode, stamp.id);
         } else if partial {
             return Ok(ItemOutcome::Skipped);
         }

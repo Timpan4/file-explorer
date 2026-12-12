@@ -60,7 +60,7 @@ fn a_blocked_rollback_keeps_the_restore_step_and_reports_the_changed_parent() {
     fs::write(&target, b"old").unwrap();
     let old = Stamp::read(&target).unwrap();
     let bin = Bin::for_entry(&target, old).unwrap();
-    guarded::take(&target, old, |slot| bin.store(slot)).unwrap();
+    let stored = guarded::take(&target, old, |slot| bin.store(slot)).unwrap();
     fs::write(&target, b"unrelated arrival").unwrap();
     let mut undo = Undo::default();
     let mut changed = Default::default();
@@ -76,9 +76,8 @@ fn a_blocked_rollback_keeps_the_restore_step_and_reports_the_changed_parent() {
         merged_children: &mut merged_children,
     };
     let error = job.rollback_replacement(
-        &target,
         folder,
-        Stamp::read(folder).unwrap().id,
+        stored.entry,
         old,
         io::Error::other("publication failed").into(),
     );
@@ -104,9 +103,8 @@ fn a_blocked_rollback_keeps_the_restore_step_and_reports_the_changed_parent() {
     let original = parent.join("old-file");
     fs::write(&original, b"prior").unwrap();
     let prior = Stamp::read(&original).unwrap();
-    let approved = Stamp::read(&parent).unwrap().id;
     let bin = Bin::for_entry(&original, prior).unwrap();
-    guarded::take(&original, prior, |slot| bin.store(slot)).unwrap();
+    let stored = guarded::take(&original, prior, |slot| bin.store(slot)).unwrap();
     fs::rename(&parent, &away).unwrap();
     fs::create_dir(&parent).unwrap();
     let mut job = Job {
@@ -119,9 +117,8 @@ fn a_blocked_rollback_keeps_the_restore_step_and_reports_the_changed_parent() {
         merged_children: &mut merged_children,
     };
     let error = job.rollback_replacement(
-        &original,
         &parent,
-        approved,
+        stored.entry,
         prior,
         io::Error::other("folder moved").into(),
     );
@@ -134,7 +131,7 @@ fn a_blocked_rollback_keeps_the_restore_step_and_reports_the_changed_parent() {
         undo.execute(&cancel)
             .unwrap_err()
             .to_string()
-            .contains("original destination directory changed")
+            .contains("original folder changed")
     );
     assert!(undo.available());
     assert!(!original.exists());

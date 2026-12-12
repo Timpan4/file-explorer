@@ -46,36 +46,31 @@ pub(super) fn resolve_data_home() -> io::Result<(PathBuf, PathBuf)> {
     Err(io::Error::other("cannot resolve the home data directory"))
 }
 
-fn trash_root(original: &Path, mount: u64) -> io::Result<PathBuf> {
+fn home_root(mount: u64) -> io::Result<Option<PathBuf>> {
     let home = resolve_data_home()?.1.join("Trash");
     for parent in home.ancestors() {
         match mount_id(parent, AtFlags::empty()) {
-            Ok(id) if id == mount => return Ok(home),
-            Ok(_) => break,
+            Ok(id) => return Ok((id == mount).then_some(home)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         }
     }
-    let top = original
-        .ancestors()
-        .skip(1)
-        .take_while(|dir| mount_id(dir, AtFlags::empty()).is_ok_and(|id| id == mount))
-        .last()
-        .ok_or_else(|| io::Error::other("cannot locate the drive Trash"))?;
-    let uid = rustix::process::geteuid().as_raw();
-    let shared = top.join(".Trash");
-    if shared
-        .symlink_metadata()
-        .is_ok_and(|m| m.is_dir() && m.mode() & 0o1000 != 0)
-    {
-        Ok(shared.join(uid.to_string()))
-    } else {
-        Ok(top.join(format!(".Trash-{uid}")))
-    }
+    Ok(None)
 }
 
-fn open_bin(path: &Path, mount: u64) -> io::Result<File> {
-    let dir = guarded::directory(path, true)?;
+fn drive_root(original: &Path, mount: u64) -> io::Result<PathBuf> {
+    let mut top = None;
+    for dir in original.ancestors().skip(1) {
+        if mount_id(dir, AtFlags::empty())? != mount {
+            break;
+        }
+        top = Some(dir);
+    }
+    top.map(Path::to_owned)
+        .ok_or_else(|| io::Error::other("cannot locate the drive Trash"))
+}
+
+fn validate(dir: File, path: &Path, mount: u64) -> io::Result<File> {
     let stat = dir.metadata()?;
     if stat.uid() != rustix::process::geteuid().as_raw()
         || stat.mode() & 0o022 != 0
@@ -90,9 +85,17 @@ fn open_bin(path: &Path, mount: u64) -> io::Result<File> {
 }
 
 pub(crate) struct Bin {
-    pub(crate) original: PathBuf,
+    original: PathBuf,
+    parent_id: (u64, u64),
+    selected: Stamp,
+    path: PathBuf,
     files: File,
     info: File,
+}
+
+pub(crate) struct Stored {
+    pub(crate) entry: Box<super::TrashEntry>,
+    pub(crate) warning: Option<String>,
 }
 
 impl Bin {
@@ -105,23 +108,94 @@ impl Bin {
             path.file_name()
                 .ok_or_else(|| io::Error::other("missing file name"))?,
         );
+        let parent_id = Stamp::from(&parent.metadata()?).id;
         stamp.check(&original)?;
         let mount = mount_id(&original, AtFlags::SYMLINK_NOFOLLOW)?;
-        let root = trash_root(&original, mount)?;
-        if original.starts_with(&root) || root.starts_with(&original) {
-            return Err(io::Error::other("cannot put Trash inside itself"));
-        }
-        let _root = open_bin(&root, mount)?;
-        let files = open_bin(&root.join("files"), mount)?;
-        let info = open_bin(&root.join("info"), mount)?;
-        Ok(Self {
-            original,
-            files,
-            info,
+        let open = |root: PathBuf| {
+            if original.starts_with(&root) || root.starts_with(&original) {
+                return Err(io::Error::other("cannot put Trash inside itself"));
+            }
+            let dir = validate(guarded::directory(&root, true)?, &root, mount)?;
+            let child = |name: &str| {
+                validate(
+                    guarded::child_directory(&dir, name.as_ref(), true)?,
+                    &root.join(name),
+                    mount,
+                )
+            };
+            let files = child("files")?;
+            let info = child("info")?;
+            let bin = Self {
+                original: original.clone(),
+                parent_id,
+                selected: stamp,
+                path: root,
+                files,
+                info,
+            };
+            bin.check_dirs()?;
+            Ok(bin)
+        };
+        let home_error = match home_root(mount) {
+            Ok(Some(root)) => return open(root),
+            Ok(None) => None,
+            Err(error) => Some(error),
+        };
+        let drive = || {
+            let top = drive_root(&original, mount)?;
+            let uid = rustix::process::geteuid().as_raw();
+            let shared = top.join(".Trash");
+            if shared
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir() && m.mode() & 0o1000 != 0)
+                && let Ok(bin) = open(shared.join(uid.to_string()))
+            {
+                return Ok(bin);
+            }
+            open(top.join(format!(".Trash-{uid}")))
+        };
+        drive().map_err(|why| match home_error {
+            Some(home) => io::Error::other(format!("Home Trash: {home}. Drive Trash: {why}")),
+            None => why,
         })
     }
 
-    pub(crate) fn store(&self, staged: &Path) -> Result<(), FsError> {
+    pub(crate) fn check_parent(&self, parent: &Path) -> io::Result<()> {
+        if Stamp::from(&parent.metadata()?).id != self.parent_id {
+            return Err(io::Error::other("original folder changed"));
+        }
+        Ok(())
+    }
+
+    fn check_dirs(&self) -> io::Result<()> {
+        for (dir, name) in [(&self.files, "files"), (&self.info, "info")] {
+            if Stamp::from(&dir.metadata()?).id != Stamp::read(&self.path.join(name))?.id {
+                return Err(io::Error::other("Trash folder changed"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn store(&self, staged: &Path) -> Result<Stored, FsError> {
+        use rustix::fs::{Mode, OFlags, open};
+        let payload = File::from(
+            open(
+                staged,
+                OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(io::Error::from)?,
+        );
+        let before = Stamp::from(&payload.metadata()?);
+        if !before.same_after_move(self.selected) {
+            return Err(io::Error::other("entry changed before Trash publication").into());
+        }
+        let staging = File::open(
+            staged
+                .parent()
+                .ok_or_else(|| io::Error::other("missing staging directory"))?,
+        )?;
+        let files = File::open(fd_path(&self.files))?;
         let uri = file_uri(&self.original).map_err(FsError::InvalidName)?;
         let encoded = uri
             .strip_prefix("file://")
@@ -156,10 +230,59 @@ impl Bin {
                 writeln!(record, "[Trash Info]\nPath={encoded}\nDeletionDate={date}")?;
                 record.sync_all()?;
                 File::open(fd_path(&self.info))?.sync_all()?;
-                rename_noreplace(staged, &target)
+                let info_stamp = Stamp::from(&record.metadata()?);
+                self.check_dirs()?;
+                self.check_parent(
+                    self.original
+                        .parent()
+                        .ok_or_else(|| io::Error::other("missing original parent"))?,
+                )?;
+                info_stamp.check(&info)?;
+                before.check(staged)?;
+                rename_noreplace(staged, &target)?;
+                Ok::<_, io::Error>(info_stamp)
             })();
             match publish {
-                Ok(()) => return Ok(()),
+                Ok(info_stamp) => {
+                    // The move is committed. A later error must never cause the
+                    // holding guard to try to roll back an empty staging slot.
+                    let mut entry = Box::new(super::TrashEntry {
+                        original: self.original.clone(),
+                        original_parent: Some(self.parent_id),
+                        info: self.path.join("info").join(&name),
+                        file: self
+                            .path
+                            .join("files")
+                            .join(target.file_name().expect("named target")),
+                        info_stamp,
+                        stamp: before,
+                        deleted: 0,
+                        tree: None,
+                        purge_blocked: None,
+                    });
+                    let mut finish = || -> io::Result<()> {
+                        let after = Stamp::from(&payload.metadata()?);
+                        if after.same_after_move(before) {
+                            entry.stamp = after;
+                        }
+                        let synced = files.sync_all();
+                        let removed = staging.sync_all();
+                        synced?;
+                        removed?;
+                        if !after.same_after_move(before) {
+                            return Err(io::Error::other("payload changed after the move"));
+                        }
+                        entry.verify()
+                    };
+                    let warning = finish().err().map(|error| {
+                        format!(
+                            "Moved {} to Trash. Could not confirm the stored item at {}. {error}",
+                            self.original.display(),
+                            entry.file.display()
+                        )
+                    });
+                    return Ok(Stored { entry, warning });
+                }
                 Err(error) => {
                     if let Ok(meta) = record.metadata()
                         && Stamp::from(&meta).check(&info).is_ok()

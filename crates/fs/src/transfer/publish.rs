@@ -147,27 +147,43 @@ pub(super) mod linux {
             Ok(true)
         }
 
-        /// Renames `source` into the first free name. `still_source` runs before every
-        /// attempt, including after a conflict prompt returns.
+        /// Prompt before staging a user entry. Only the no-replace rename
+        /// decides whether the final name is free.
         pub(crate) fn claim(
             &mut self,
             source: &Path,
             cancel: &CancelFlag,
             prompt: &mut impl FnMut(&Path) -> ConflictChoice,
-            mut still_source: impl FnMut() -> io::Result<()>,
+            mut moving: Option<&mut crate::recovery::Stamp>,
         ) -> Result<Option<PathBuf>, FsError> {
             loop {
                 check_cancel(cancel)?;
-                still_source()?;
-                let result = rename_to(source, &self.directory.dir, &self.name);
+                let result = if let Some(expected) = moving.as_deref_mut() {
+                    if self.exists()? {
+                        if !self.resolve_collision(cancel, prompt)? {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                    expected.check(source).map_err(|_| {
+                        io::Error::other("source changed while waiting; it was not moved")
+                    })?;
+                    crate::recovery::guarded::take_retryable(source, expected, |slot| {
+                        check_cancel(cancel)?;
+                        rename_to(slot, &self.directory.dir, &self.name)?;
+                        Ok(())
+                    })
+                } else {
+                    rename_to(source, &self.directory.dir, &self.name).map_err(FsError::from)
+                };
                 match result {
                     Ok(()) => return Ok(Some(self.path())),
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    Err(FsError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists => {
                         if !self.resolve_collision(cancel, prompt)? {
                             return Ok(None);
                         }
                     }
-                    Err(error) => return Err(error.into()),
+                    Err(error) => return Err(error),
                 }
             }
         }

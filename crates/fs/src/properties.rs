@@ -143,9 +143,21 @@ impl Permissions {
         }
         #[cfg(not(target_os = "linux"))]
         file.set_permissions(permissions)?;
+        let id = Identity::from_metadata(&file.metadata()?);
+        if self
+            .path
+            .symlink_metadata()
+            .and_then(|meta| id.verify(&meta))
+            .is_err()
+        {
+            return Err(io::Error::other(format!(
+                "Permissions were changed, but {} moved or changed. Refresh before editing again.",
+                self.path.display()
+            )));
+        }
         Ok(Self {
             path: self.path.clone(),
-            id: Identity::from_metadata(&file.metadata()?),
+            id,
             directory: self.directory,
         })
     }
