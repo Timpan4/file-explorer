@@ -3,6 +3,7 @@
 # Keep the entire portal stack, preferences, files, runtime and bus private.
 set -euo pipefail
 unset PYTHONOPTIMIZE
+export PYTHONDONTWRITEBYTECODE=1
 if [[ ${1:-} != --inside ]]; then
     if [[ ${1:-} != --package ]]; then binary=$(realpath "${1:-target/debug/file-explorer}"); fi
     fixture=$(mktemp -d /tmp/explorer-portal.XXXXXXXX)

@@ -23,7 +23,7 @@ file-explorer-fs.workspace = true
 gpui-kit.workspace = true
 gio = "0.22.11"
 globset = "0.4.22"
-serde = { version = "1.0.230", features = ["derive"] }
+serde.workspace = true
 serde_json = "1.0.157"
 zbus = "6.6.0"
 async-channel = "2.5.0"
@@ -45,4 +45,6 @@ wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 gpui-kit = { workspace = true, features = ["test-support"] }
 tempfile = "3"
 anyhow = "1"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
 wl-clipboard-rs = "0.9.5"
