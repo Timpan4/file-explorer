@@ -265,6 +265,35 @@ impl Workspace {
         panes
     }
 
+    pub(crate) fn update_enrichment(git: bool, media: bool, cx: &mut App) {
+        let Some(windows) = cx.try_global::<Windows>() else {
+            return;
+        };
+        let enabled = crate::preferences::current(cx).is_some_and(|p| p.git);
+        for member in windows.members.clone() {
+            let _ = member.view.update(cx, |workspace, cx| {
+                if git {
+                    for slot in &workspace.panels {
+                        let panel = slot.panel.read(cx);
+                        // Clear every tab on disable. On enable, tabs out of
+                        // sight defer the repository read until activation.
+                        let panes = panel
+                            .panes()
+                            .filter(|pane| !enabled || *pane == panel.active_pane())
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        for pane in panes {
+                            pane.update(cx, Pane::sync_git);
+                        }
+                    }
+                }
+                if media {
+                    workspace.sync_inspector(cx);
+                }
+            });
+        }
+    }
+
     pub(super) fn sync_window_bookmarks(&self, cx: &mut Context<Self>) {
         let members = cx.global::<Windows>().members.clone();
         for other in members {

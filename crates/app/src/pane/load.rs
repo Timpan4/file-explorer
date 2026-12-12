@@ -289,11 +289,20 @@ impl Pane {
         self.changed(cx);
     }
 
+    pub(crate) fn sync_git(&mut self, cx: &mut Context<Self>) {
+        if self.has_complete_listing()
+            && self.git_enabled != crate::preferences::current(cx).is_some_and(|p| p.git)
+        {
+            self.load_git(cx);
+            cx.notify();
+        }
+    }
+
     fn load_git(&mut self, cx: &mut Context<Self>) {
         self._git = None;
         self.git_status.clear();
-        if self.listing.archive.is_some() || !crate::preferences::current(cx).is_some_and(|p| p.git)
-        {
+        self.git_enabled = crate::preferences::current(cx).is_some_and(|p| p.git);
+        if self.listing.archive.is_some() || !self.git_enabled {
             return;
         }
         let dir = self.listing.dir.clone();
@@ -305,7 +314,7 @@ impl Pane {
         self._git = Some(cx.spawn(async move |this, cx| {
             let Ok(changes) = work.await else { return };
             this.update(cx, |this, cx| {
-                if this.generation == generation && !changes.is_empty() {
+                if this.generation == generation && this.git_enabled && !changes.is_empty() {
                     this.git_status = changes;
                     cx.notify();
                 }

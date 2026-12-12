@@ -64,13 +64,6 @@ impl Workspace {
                             5 => prefs.disk_thumbnails = !prefs.disk_thumbnails,
                             _ => {}
                         });
-                        for slot in &this.panels {
-                            slot.panel
-                                .read(cx)
-                                .active_pane()
-                                .clone()
-                                .update(cx, |pane, cx| pane.refresh(cx));
-                        }
                         this.open_settings(w, cx);
                     }
                 }

@@ -325,3 +325,91 @@ fn grid_resize_and_tab_switch_preserve_a_viewport_scrolled_away_from_the_cursor(
     assert!(cx.debug_bounds("grid-tile-entry-0000").is_some());
     cx.update(|_, cx| assert_eq!(pane.read(cx).first_visible(), 0));
 }
+
+#[gpui_kit::test]
+fn separate_panel_edits_preserve_the_other_folder_preferences(cx: &mut TestAppContext) {
+    use file_explorer_core::{GridDensity, SavedViewMode, SortField, ViewMode};
+    let root = tempfile::tempdir().unwrap();
+    cx.update(|cx| {
+        crate::init(cx);
+        cx.set_global(crate::pane::LiveRefresh(false));
+    });
+    let (ws, cx) = cx.add_window_view(|w, cx| Workspace::new(root.path().to_owned(), w, cx));
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-\\");
+    cx.run_until_parked();
+    let (one, two) = cx.update(|_, cx| {
+        let slots = &ws.read(cx).panels;
+        (slots[0].panel.clone(), slots[1].panel.clone())
+    });
+    let first = cx.update(|_, cx| one.read(cx).active_pane().clone());
+    cx.update(|_, cx| first.update(cx, |p, cx| p.toggle_hidden(cx)));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert!(!two.read(cx).active_pane().read(cx).show_hidden());
+        two.update(cx, |p, cx| {
+            p.set_view_mode(ViewMode::Grid(GridDensity::default()), cx)
+        });
+        first.update(cx, |p, cx| p.sort_by(SortField::Size, cx));
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let saved = crate::preferences::folder(root.path(), cx).unwrap();
+        assert!(saved.hidden);
+        assert!(matches!(saved.mode, SavedViewMode::Grid { .. }));
+        assert_eq!(saved.sort.field, SortField::Size);
+    });
+}
+
+#[gpui_kit::test]
+fn git_preference_reaches_other_windows_and_inactive_tabs(cx: &mut TestAppContext) {
+    use std::{ffi::OsStr, fs};
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join(".git");
+    fs::create_dir_all(repo.join("objects")).unwrap();
+    fs::create_dir_all(repo.join("refs/heads")).unwrap();
+    fs::write(repo.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(dir.path().join("untracked"), "new").unwrap();
+    cx.update(|cx| {
+        crate::init(cx);
+        cx.set_global(crate::pane::LiveRefresh(false));
+    });
+    let make = |cx: &mut TestAppContext| {
+        let mut ws = None;
+        let handle = cx.open_window(size(px(1000.), px(670.)), |w, cx| {
+            let view = cx.new(|cx| Workspace::new(dir.path().to_owned(), w, cx));
+            ws = Some(view.clone());
+            gpui_kit::base::Root::new(view, w, cx)
+        });
+        (
+            ws.unwrap(),
+            VisualTestContext::from_window(handle.into(), cx),
+        )
+    };
+    let (_first, mut origin) = make(cx);
+    let (ws, mut other) = make(cx);
+    other.run_until_parked();
+    let hidden = cx.update(|cx| ws.read(cx).active_pane(cx));
+    let marked = |pane: &Entity<Pane>, cx: &mut TestAppContext| {
+        cx.update(|cx| pane.read(cx).git_change(OsStr::new("untracked")).is_some())
+    };
+    assert!(marked(&hidden, cx));
+    other.update(|w, _| w.activate_window());
+    other.simulate_keystrokes("ctrl-t");
+    other.run_until_parked();
+    let visible = cx.update(|cx| ws.read(cx).active_pane(cx));
+    assert_ne!(hidden, visible);
+    assert!(marked(&visible, cx));
+    origin.update(|w, _| w.activate_window());
+    for enabled in [false, true] {
+        origin.simulate_keystrokes("ctrl-, down down down enter escape");
+        origin.run_until_parked();
+        assert_eq!(marked(&visible, cx), enabled);
+        assert!(!marked(&hidden, cx));
+    }
+    other.update(|w, _| w.activate_window());
+    other.simulate_keystrokes("ctrl-shift-tab");
+    other.run_until_parked();
+    assert!(marked(&hidden, cx));
+}

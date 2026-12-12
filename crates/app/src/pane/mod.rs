@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 pub enum PaneEvent {
     /// The pane's folder changed; the address bar follows it.
     Navigated,
-    ViewChanged,
+    SortChanged,
+    VisibilityChanged,
     Scrolled,
     /// A filesystem action failed; the workspace shows the message.
     Failed(String),
@@ -58,6 +59,7 @@ mod viewport;
 
 pub struct Pane {
     git_status: file_explorer_fs::git::Changes,
+    git_enabled: bool,
     _git: Option<Task<()>>,
     history: History,
     listing: Listing,
@@ -157,6 +159,7 @@ impl Pane {
             .unwrap_or_default();
         Self {
             git_status: Default::default(),
+            git_enabled: false,
             _git: None,
             history: History::new(dir.clone()),
             stale: false,
@@ -551,14 +554,14 @@ impl Pane {
 
     pub fn sort_by(&mut self, field: SortField, cx: &mut Context<Self>) {
         self.view.sort = self.view.sort.clicked(field);
-        cx.emit(PaneEvent::ViewChanged);
+        cx.emit(PaneEvent::SortChanged);
         self.request_reprojection(true, cx);
         self.changed(cx);
     }
 
     pub fn toggle_hidden(&mut self, cx: &mut Context<Self>) {
         self.view.show_hidden = !self.view.show_hidden;
-        cx.emit(PaneEvent::ViewChanged);
+        cx.emit(PaneEvent::VisibilityChanged);
         self.selection_revision += 1;
         self.request_reprojection(false, cx);
         self.changed(cx);

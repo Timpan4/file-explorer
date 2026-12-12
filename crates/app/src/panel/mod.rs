@@ -206,17 +206,25 @@ impl Panel {
     /// Switches between details and grid. A grid mode also sets the remembered density.
     pub fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
         self.apply_mode(mode, cx);
-        self.save_view(cx);
+        self.save_view(cx, |view, _| view.mode = mode.into());
     }
 
-    fn save_view(&self, cx: &mut Context<Self>) {
+    fn save_view(
+        &self,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut file_explorer_core::state::FolderView, &Pane),
+    ) {
         let pane = self.active_pane().read(cx);
-        let view = file_explorer_core::state::FolderView {
-            path: pane.dir().to_owned(),
-            mode: self.view_mode.into(),
-            sort: pane.sort(),
-            hidden: pane.show_hidden(),
-        };
+        // Another panel may already have changed one of the other fields.
+        let mut view = crate::preferences::folder(pane.dir(), cx)
+            .cloned()
+            .unwrap_or_else(|| file_explorer_core::state::FolderView {
+                path: pane.dir().to_owned(),
+                mode: self.view_mode.into(),
+                sort: pane.sort(),
+                hidden: pane.show_hidden(),
+            });
+        change(&mut view, pane);
         crate::preferences::remember(view, cx);
     }
 
@@ -368,9 +376,15 @@ impl Panel {
             }
             // Prepaint already showed the new viewport. Saving it needs no redraw.
             PaneEvent::Scrolled => return cx.emit(PanelEvent::Scrolled(pane.entity_id())),
-            PaneEvent::ViewChanged => {
+            PaneEvent::SortChanged | PaneEvent::VisibilityChanged => {
                 if pane == self.active_pane() {
-                    self.save_view(cx);
+                    self.save_view(cx, |view, pane| {
+                        if matches!(event, PaneEvent::SortChanged) {
+                            view.sort = pane.sort();
+                        } else {
+                            view.hidden = pane.show_hidden();
+                        }
+                    });
                 }
             }
             PaneEvent::Failed(message) => {

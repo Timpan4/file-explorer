@@ -44,12 +44,17 @@ pub fn change(cx: &mut App, edit: impl FnOnce(&mut Preferences)) {
     let global = cx.global_mut::<Settings>();
     let shortcuts = global.value.shortcuts.clone();
     let was_caching = global.value.disk_thumbnails;
+    let (git, media) = (global.value.git, global.value.media);
     edit(&mut global.value);
     let rebind = global.value.shortcuts != shortcuts;
     let caching = global.value.disk_thumbnails;
+    let (git_changed, media_changed) = (git != global.value.git, media != global.value.media);
     if let Some(writer) = global.writer.clone() {
         let value = global.value.clone();
         writer.update(cx, |p, cx| p.write_preferences(value, cx));
+    }
+    if git_changed || media_changed {
+        cx.defer(move |cx| crate::Workspace::update_enrichment(git_changed, media_changed, cx));
     }
     if caching != was_caching {
         crate::thumbnails::DiskCache::configure(caching, cx);
