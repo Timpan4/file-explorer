@@ -17,6 +17,16 @@ impl Pane {
         self.first_visible
     }
 
+    pub(crate) fn restore_viewport(&self, scroll: &UniformListScrollHandle, columns: usize) {
+        let first = if self.filter().is_empty() {
+            self.first_visible
+        } else {
+            0
+        };
+        self.viewport_restore.set(Some((first, columns)));
+        scroll.scroll_to_item_strict(first / columns, gpui_kit::ScrollStrategy::Top);
+    }
+
     pub(crate) fn viewport(
         pane: &Entity<Self>,
         scroll: &UniformListScrollHandle,
@@ -54,9 +64,14 @@ impl UniformListDecoration for Viewport {
                 .min(state.rows.len().saturating_sub(1));
             // Preserve a restored entry within the top row, or if the end
             // of the list prevented it from reaching the top.
-            let keep = state.first_visible >= first
-                && (state.first_visible < first.saturating_add(self.columns)
-                    || -offset.y >= self.scroll.0.borrow().base_handle.max_offset().y);
+            let clamped = state.viewport_restore.get() == Some((state.first_visible, self.columns))
+                && state.first_visible > first
+                && -offset.y >= self.scroll.0.borrow().base_handle.max_offset().y;
+            if !clamped {
+                state.viewport_restore.set(None);
+            }
+            let keep = clamped
+                || (first..first.saturating_add(self.columns)).contains(&state.first_visible);
             if !keep
                 && state.has_complete_listing()
                 && matches!(state.load_state(), super::LoadState::Ready { .. })

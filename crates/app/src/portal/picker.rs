@@ -305,7 +305,7 @@ impl Picker {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.updating() {
+        if self.validating || self.updating() {
             return;
         }
         if let Some(pos) =

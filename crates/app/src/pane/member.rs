@@ -15,7 +15,15 @@ struct Retained {
 }
 
 #[derive(Default)]
-struct Copies(VecDeque<Retained>);
+struct Copies(VecDeque<Retained>, Arc<std::sync::atomic::AtomicUsize>);
+
+struct Extraction(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for Extraction {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
 impl gpui_kit::Global for Copies {}
 
 impl Copies {
@@ -28,8 +36,20 @@ impl Copies {
         })
     }
 
-    fn full(&self) -> bool {
-        self.0.len() >= MAX_COPIES && self.evictable().is_none()
+    fn make_room(&mut self) -> Result<Option<Arc<OpenCopy>>, &'static str> {
+        if self.0.len() + self.1.load(std::sync::atomic::Ordering::Acquire) < MAX_COPIES {
+            return Ok(None);
+        }
+        Ok(self
+            .0
+            .remove(self.evictable().ok_or(FULL)?)
+            .map(|entry| entry.copy))
+    }
+
+    fn begin(&mut self) -> Result<(Extraction, Option<Arc<OpenCopy>>), &'static str> {
+        let stale = self.make_room()?;
+        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok((Extraction(self.1.clone()), stale))
     }
 
     fn reserve(&mut self, copy: Arc<OpenCopy>) -> Result<Option<Arc<OpenCopy>>, &'static str> {
@@ -37,13 +57,7 @@ impl Copies {
             entry.pending += 1;
             return Ok(None);
         }
-        let evicted = if self.0.len() >= MAX_COPIES {
-            self.0
-                .remove(self.evictable().ok_or(FULL)?)
-                .map(|entry| entry.copy)
-        } else {
-            None
-        };
+        let evicted = self.make_room()?;
         self.0.push_back(Retained {
             copy,
             launched: None,
@@ -90,38 +104,46 @@ impl Pane {
             .rev()
             .find(|entry| entry.copy.source == path)
             .map(|entry| entry.copy.clone());
-        let full = copies.full();
         let cancel = self.cancel.clone();
         let generation = self.generation;
         let isolated = self.isolate_reads(cx);
         #[cfg(test)]
         let gate = cx.default_global::<ExtractionGate>().0.take();
-        let task = cx.background_spawn(async move {
-            #[cfg(test)]
-            if let Some(gate) = gate {
-                let _ = gate.await;
-            }
-            read_location(isolated, move || {
-                if let Some(prior) = prior
-                    && prior.current()
-                {
-                    return Ok(prior);
-                }
-                if full {
-                    return Err(file_explorer_fs::FsError::InvalidName(FULL));
-                }
-                file_explorer_fs::archive::open_member(&path, &cancel).map(Arc::new)
-            })
-            .await
-        });
         self.member_task = Some(cx.spawn(async move |this, cx| {
-            let result = task.await;
+            let result = async {
+                if let Some(prior) = prior
+                    && let Some(copy) = cx
+                        .background_spawn(read_location(isolated, move || {
+                            Ok(prior.current().then_some(prior))
+                        }))
+                        .await?
+                {
+                    return Ok((copy, None));
+                }
+                let (ticket, evicted) = cx
+                    .update(|cx| cx.default_global::<Copies>().begin())
+                    .map_err(file_explorer_fs::FsError::InvalidName)?;
+                cx.background_spawn(async move {
+                    drop(evicted);
+                    #[cfg(test)]
+                    if let Some(gate) = gate {
+                        let _ = gate.await;
+                    }
+                    read_location(isolated, move || {
+                        file_explorer_fs::archive::open_member(&path, &cancel)
+                            .map(|copy| (Arc::new(copy), Some(ticket)))
+                    })
+                    .await
+                })
+                .await
+            }
+            .await;
             this.update(cx, |pane, cx| {
                 if generation != pane.generation {
                     return;
                 }
                 pane.member_task = None;
-                let copy = match result {
+                let (copy, ticket) = match result {
                     Ok(copy) => copy,
                     Err(error) => {
                         cx.emit(PaneEvent::Failed(format!(
@@ -130,7 +152,8 @@ impl Pane {
                         return;
                     }
                 };
-                // Another window may have launched a copy during extraction.
+                // Convert the reservation to a retained copy in this UI update.
+                drop(ticket);
                 match cx.default_global::<Copies>().reserve(copy.clone()) {
                     Ok(Some(stale)) => cx.background_spawn(async move { drop(stale) }).detach(),
                     Ok(None) => {}
@@ -174,6 +197,17 @@ mod tests {
     use super::{Copies, ExtractionGate, archive_fixture::Format};
     use crate::{LaunchRecorder, Workspace, pane::LiveRefresh};
     use gpui_kit::{AppContext as _, TestAppContext, base::Root};
+
+    #[test]
+    fn in_flight_extractions_use_capacity_until_cancelled() {
+        let mut copies = Copies::default();
+        let mut slots: Vec<_> = (0..super::MAX_COPIES)
+            .map(|_| copies.begin().unwrap())
+            .collect();
+        assert!(copies.begin().is_err());
+        slots.pop();
+        assert!(copies.begin().is_ok());
+    }
 
     #[gpui_kit::test]
     fn failed_dispatch_frees_the_copy_and_closing_a_tab_cancels_pending_extraction(

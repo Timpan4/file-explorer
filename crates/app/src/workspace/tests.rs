@@ -364,6 +364,15 @@ fn separate_panel_edits_preserve_the_other_folder_preferences(cx: &mut TestAppCo
         assert!(matches!(saved.mode, SavedViewMode::Grid { .. }));
         assert_eq!(saved.sort.field, SortField::Size);
     });
+    let child = root.path().join("child");
+    std::fs::create_dir(&child).unwrap();
+    cx.update(|_, cx| first.update(cx, |p, cx| p.navigate(child, cx)));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let pane = first.read(cx);
+        assert!(!pane.show_hidden());
+        assert_eq!(pane.sort(), file_explorer_core::View::default().sort);
+    });
 }
 
 #[gpui_kit::test]

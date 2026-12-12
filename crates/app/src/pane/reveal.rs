@@ -61,7 +61,7 @@ impl Pane {
             return;
         }
         self.pending_reveal = Some((name, self.selection_revision));
-        if self.is_showing_previous_folder() || !self.listing.resolved || self.provisional {
+        if self.in_flight || !self.has_complete_listing() {
             self.load(cx);
         } else {
             self.request_reprojection(true, cx);

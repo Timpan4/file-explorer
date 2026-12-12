@@ -94,6 +94,7 @@ impl GridState {
             match now.cursor {
                 _ if elsewhere
                     && now.ready
+                    && state.filter().is_empty()
                     && last.as_ref().is_some_and(|prev| {
                         prev.pane != now.pane
                             || (prev.cols != now.cols
@@ -101,18 +102,12 @@ impl GridState {
                                 && prev.cursor == now.cursor)
                     }) =>
                 {
-                    self.scroll.scroll_to_item_strict(
-                        state.first_visible() / layout.cols,
-                        ScrollStrategy::Top,
-                    )
+                    state.restore_viewport(&self.scroll, layout.cols)
                 }
                 Some(position) => self
                     .scroll
                     .scroll_to_item(position / layout.cols, ScrollStrategy::Nearest),
-                None if elsewhere && now.ready => self.scroll.scroll_to_item_strict(
-                    state.first_visible() / layout.cols,
-                    ScrollStrategy::Top,
-                ),
+                None if elsewhere && now.ready => state.restore_viewport(&self.scroll, layout.cols),
                 None if elsewhere => self.scroll.scroll_to_item(0, ScrollStrategy::Top),
                 None => {}
             }

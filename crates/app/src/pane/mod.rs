@@ -114,6 +114,7 @@ pub struct Pane {
     _load_task: Option<Task<()>>,
     member_task: Option<Task<()>>,
     first_visible: usize,
+    viewport_restore: std::cell::Cell<Option<(usize, usize)>>,
     pub scroll: UniformListScrollHandle,
     pub focus: FocusHandle,
 }
@@ -207,6 +208,7 @@ impl Pane {
             _load_task: None,
             member_task: None,
             first_visible: 0,
+            viewport_restore: Default::default(),
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
         }
@@ -356,7 +358,7 @@ impl Pane {
                 self.dir().display()
             ));
         }
-        if self.provisional {
+        if !self.has_complete_listing() {
             return Some(format!(
                 "{action} unavailable until {} has finished loading",
                 self.dir().display()
@@ -464,7 +466,11 @@ impl Pane {
         if let Some(view) = crate::preferences::folder(self.dir(), cx) {
             self.view.sort = view.sort;
             self.view.show_hidden = view.hidden;
+        } else if crate::preferences::folder(&self.listing.dir, cx).is_some() {
+            self.view.sort = View::default().sort;
+            self.view.show_hidden = View::default().show_hidden;
         }
+        self.viewport_restore.set(None);
         self.select_after_load = None;
         self.reveal_after_load = None;
         self.pending_reveal = None;

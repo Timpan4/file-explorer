@@ -255,13 +255,12 @@ impl Pane {
         }
         self.listing = listing;
         self.load_git(cx);
+        let single = self.select_after_load.take();
         let selected_by_name = if let Some((names, revision)) = self.reveal_after_load.take() {
             revision == self.selection_revision
                 && self.selection.select_names(&self.listing.entries, &names)
         } else {
-            self.select_after_load
-                .take()
-                .is_some_and(|name| self.selection.select_name(&self.listing.entries, &name))
+            single.is_some_and(|name| self.selection.select_name(&self.listing.entries, &name))
         };
         if let Some(rename) = &self.rename
             && !rename.committing
@@ -279,8 +278,7 @@ impl Pane {
             self.first_visible = self.first_visible.min(self.rows.len().saturating_sub(1));
         }
         if first {
-            self.scroll
-                .scroll_to_item_strict(self.first_visible, ScrollStrategy::Top);
+            self.restore_viewport(&self.scroll, 1);
         }
         // A background refresh must not yank the view back to the cursor.
         if !same_folder || selected_by_name || batch_selection.is_some() {

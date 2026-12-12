@@ -231,11 +231,15 @@ impl Panel {
 
     fn use_folder_view(&mut self, cx: &mut Context<Self>) {
         if let Some(view) = crate::preferences::folder(self.active_pane().read(cx).dir(), cx) {
-            self.apply_mode(view.mode.into(), cx);
+            self.apply_mode_with_anchor(view.mode.into(), true, cx);
         }
     }
 
     pub(crate) fn apply_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        self.apply_mode_with_anchor(mode, false, cx);
+    }
+
+    fn apply_mode_with_anchor(&mut self, mode: ViewMode, restore: bool, cx: &mut Context<Self>) {
         if let ViewMode::Grid(density) = mode {
             self.density = density;
         }
@@ -249,12 +253,13 @@ impl Panel {
                 // `Pane` keeps its own handle in step with the cursor only while
                 // details shows, so bring it back to the cursor.
                 let pane = self.active_pane().read(cx);
-                if let Some(position) = pane.selection().cursor_position(pane.rows()) {
+                if restore && pane.filter().is_empty() && pane.has_complete_listing() {
+                    pane.restore_viewport(&pane.scroll, 1);
+                } else if let Some(position) = pane.selection().cursor_position(pane.rows()) {
                     pane.scroll
                         .scroll_to_item(position, gpui_kit::ScrollStrategy::Nearest);
                 } else if pane.has_complete_listing() {
-                    pane.scroll
-                        .scroll_to_item_strict(pane.first_visible(), gpui_kit::ScrollStrategy::Top);
+                    pane.restore_viewport(&pane.scroll, 1);
                 }
             }
             ViewMode::Grid(_) if matches!(self.view_mode, ViewMode::Details) => self.grid.reset(),

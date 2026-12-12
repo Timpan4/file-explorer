@@ -459,7 +459,7 @@ impl Render for Picker {
             }))
             .on_action(cx.listener(|this, _: &PickAll, _, cx| {
                 if this.options.multiple {
-                    if this.updating() {
+                    if this.validating || this.updating() {
                         return;
                     }
                     if this.options.directory {
