@@ -1,7 +1,4 @@
-#[path = "common/archive_fixture.rs"]
-#[allow(dead_code)]
-mod archive_fixture;
-
+use crate::archive_fixture;
 use file_explorer::Workspace;
 use file_explorer::pane::LiveRefresh;
 use file_explorer::persistence::{AppLocations, SESSION_SAVE_DELAY, StartupState};
