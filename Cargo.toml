@@ -24,5 +24,13 @@ wayland-client = "0.31.15"
 serde_json = "1.0.157"
 serde = { version = "1.0.230", features = ["derive"] }
 
+# Every integration test links all of GPUI. Full debug info made each test binary about
+# 925 MB. Panics and backtraces keep file and line numbers for workspace crates.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 debug = "line-tables-only"
