@@ -46,10 +46,12 @@ cargo test --workspace
 cargo run --release -p file-explorer -- ~/some/folder
 ```
 
-Visual changes: render a screenshot offscreen and look at it.
+While iterating, run only the tests for the code you touched. Run the workspace commands above once, on the finished change. Run one Cargo build at a time.
+
+Visual changes: render a screenshot offscreen and look at it. Skip `--release`: dev builds optimize the dependencies and rebuild faster.
 
 ```sh
-cargo run --release -p file-explorer --example screenshot -- ~/dev /tmp/shot.png --select 3
+cargo run -p file-explorer --example screenshot -- ~/dev /tmp/shot.png --select 3
 ```
 
 System packages on Arch: `wayland libxkbcommon vulkan-icd-loader fontconfig glib2`. On Debian/Ubuntu: `libwayland-dev libxkbcommon-x11-dev libvulkan-dev libfontconfig-dev libxcb1-dev libglib2.0-dev`.
