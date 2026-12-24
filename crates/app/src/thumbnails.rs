@@ -80,6 +80,41 @@ pub const LIMITS: ThumbnailLimits = ThumbnailLimits {
 /// Entries kept when fewer tiles are visible. The Wave 5A brief sets 256.
 pub const CAPACITY: usize = 256;
 
+/// Admits half as many decodes as there are background workers. A 25 megapixel source
+/// takes about 100 MB while it decodes, and listings and searches share the workers.
+/// Waiting is asynchronous, so a dropped request also leaves the queue.
+#[derive(Clone)]
+struct DecodeSlots(async_channel::Sender<()>, async_channel::Receiver<()>);
+
+impl gpui_kit::Global for DecodeSlots {}
+
+impl Default for DecodeSlots {
+    fn default() -> Self {
+        let workers = std::thread::available_parallelism().map_or(2, |n| n.get());
+        Self::new((workers / 2).max(1))
+    }
+}
+
+impl DecodeSlots {
+    fn new(limit: usize) -> Self {
+        let (send, receive) = async_channel::bounded(limit);
+        Self(send, receive)
+    }
+
+    async fn acquire(&self) -> DecodeSlot {
+        self.0.send(()).await.expect("slot receiver stays open");
+        DecodeSlot(self.1.clone())
+    }
+}
+
+struct DecodeSlot(async_channel::Receiver<()>);
+
+impl Drop for DecodeSlot {
+    fn drop(&mut self) {
+        let _ = self.0.try_recv();
+    }
+}
+
 /// What a tile can show for one key.
 #[derive(Clone)]
 pub enum Thumbnail {
@@ -187,7 +222,9 @@ impl Thumbnails {
             .try_global::<DiskCache>()
             .filter(|_| crate::preferences::current(cx).is_some_and(|p| p.disk_thumbnails))
             .cloned();
+        let slots = cx.default_global::<DecodeSlots>().clone();
         let work = cx.background_spawn(async move {
+            let _slot = slots.acquire().await;
             let thumbnail = generate_cached_thumbnail(
                 cache.as_ref().map(|d| &d.store),
                 &path,
@@ -276,8 +313,9 @@ fn release_image(image: Arc<RenderImage>, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{CAPACITY, Thumbnails};
+    use super::{CAPACITY, DecodeSlots, Thumbnails};
     use file_explorer_fs::thumbnails::ThumbnailKey;
+    use futures::FutureExt as _;
     use gpui_kit::{AppContext as _, TestAppContext};
     use std::path::Path;
 
@@ -288,6 +326,19 @@ mod tests {
             size: 0,
             max_edge: 64,
         }
+    }
+
+    #[test]
+    fn decodes_past_the_limit_wait_and_leave_the_queue_when_dropped() {
+        let slots = DecodeSlots::new(1);
+        let first = slots.acquire().now_or_never().expect("a free slot");
+        let mut abandoned = Box::pin(slots.acquire());
+        assert!(abandoned.as_mut().now_or_never().is_none());
+        drop(abandoned);
+        drop(first);
+        let next = slots.acquire().now_or_never();
+        assert!(next.is_some(), "the dropped request kept a slot");
+        assert!(slots.acquire().now_or_never().is_none());
     }
 
     #[gpui_kit::test]
