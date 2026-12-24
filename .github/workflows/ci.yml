@@ -4,9 +4,12 @@ on:
   pull_request:
     branches:
       - main
+    paths-ignore: &docs
+      - "**/*.md"
   push:
     branches:
       - main
+    paths-ignore: *docs
 
 permissions:
   contents: read
@@ -52,8 +55,9 @@ jobs:
 
       - name: Cross-mount moves and Undo in a disposable namespace
         run: |
+          # --workspace keeps the feature set of the Test step, so nothing recompiles.
           if bwrap --unshare-all --ro-bind / / -- /usr/bin/true; then
-            cargo test -p file-explorer-fs --locked --test recovery -- --ignored --exact cross_device_replace_and_undo | tee "$RUNNER_TEMP/cross-mount.log"
+            cargo test --workspace --locked --test recovery -- --ignored --exact cross_device_replace_and_undo | tee "$RUNNER_TEMP/cross-mount.log"
             grep -Fq 'test result: ok. 1 passed' "$RUNNER_TEMP/cross-mount.log"
           else
             echo "::warning::Bubblewrap namespaces unavailable on this runner. Run cross_device_replace_and_undo on the release host."
