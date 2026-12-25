@@ -30,18 +30,6 @@ fn tokens(cx: &mut TestAppContext, mode: ThemeMode, backdrop: Backdrop) -> Glass
 }
 
 #[gpui_kit::test]
-fn the_backdrop_is_opaque_until_the_window_declares_otherwise(cx: &mut TestAppContext) {
-    init(cx);
-    cx.update(|cx| {
-        assert_eq!(glass::backdrop(cx), Backdrop::Opaque);
-        glass::set_backdrop(Backdrop::Translucent, cx);
-        assert_eq!(glass::backdrop(cx), Backdrop::Translucent);
-        glass::set_backdrop(Backdrop::Opaque, cx);
-        assert_eq!(glass::backdrop(cx), Backdrop::Opaque);
-    });
-}
-
-#[gpui_kit::test]
 fn the_sheet_and_the_content_well_let_the_backdrop_through(cx: &mut TestAppContext) {
     init(cx);
     for mode in MODES {

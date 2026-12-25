@@ -1,8 +1,7 @@
 //! Grid thumbnails: decodes images on the background executor and keeps the results,
 //! ready for the GPU, in a bounded least-recently-used cache.
 //!
-//! The cache holds `Arc<RenderImage>` rather than the decoded pixels that
-//! `file_explorer_fs::thumbnails::ThumbnailCache` stores. Each `RenderImage` carries
+//! The cache holds `Arc<RenderImage>` rather than decoded pixels. Each `RenderImage` carries
 //! its own atlas id, so a tile must get the same `Arc` on every frame, and an evicted
 //! image must be released from the atlas, which needs to know what was evicted.
 

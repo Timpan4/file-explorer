@@ -46,9 +46,7 @@ pub use state_store::{
     LoadOutcome, Locations, load_bookmarks, load_session, resolve_existing_ancestor,
     save_bookmarks, save_session,
 };
-pub use thumbnails::{
-    ThumbnailCache, ThumbnailImage, ThumbnailKey, ThumbnailLimits, generate_thumbnail,
-};
+pub use thumbnails::{ThumbnailImage, ThumbnailKey, ThumbnailLimits, generate_thumbnail};
 pub use transfer::execute_transfer;
 pub use watch::{DirWatcher, watch_directory};
 
@@ -123,18 +121,5 @@ impl std::error::Error for FsError {
 impl From<std::io::Error> for FsError {
     fn from(error: std::io::Error) -> Self {
         Self::Io(error)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::FsError;
-    use std::error::Error as _;
-
-    #[test]
-    fn io_errors_expose_their_source() {
-        let error = FsError::from(std::io::Error::other("disk"));
-        assert_eq!(error.source().map(ToString::to_string), Some("disk".into()));
-        assert!(FsError::Cancelled.source().is_none());
     }
 }

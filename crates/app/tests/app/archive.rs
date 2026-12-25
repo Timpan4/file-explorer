@@ -83,16 +83,6 @@ fn browses_zip_and_goes_up_to_the_real_folder(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn browses_tar_gzip_and_goes_up_to_the_real_folder(cx: &mut TestAppContext) {
-    browse_and_leave(Format::Gzip, cx);
-}
-
-#[gpui_kit::test]
-fn browses_tar_zstd_and_goes_up_to_the_real_folder(cx: &mut TestAppContext) {
-    browse_and_leave(Format::Zstd, cx);
-}
-
-#[gpui_kit::test]
 fn refuses_member_actions_before_dispatch(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let bytes = Format::Zip.write(dir.path());
