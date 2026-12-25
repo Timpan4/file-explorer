@@ -1,7 +1,4 @@
-#[path = "common/archive_fixture.rs"]
-mod archive_fixture;
-
-use archive_fixture::Format;
+use crate::archive_fixture::Format;
 use file_explorer::inspector::Status;
 use file_explorer::pane::{LiveRefresh, LoadState};
 use file_explorer::{LaunchRecorder, Workspace};

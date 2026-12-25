@@ -38,9 +38,9 @@ Before hand-off, run the three checks above. They match the Ubuntu job in CI. Fo
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` runs on pull requests to `main` and on pushes to `main`.
+`.github/workflows/ci.yml` runs on pull requests to `main` and on pushes to `main`. Changes that only touch Markdown skip it.
 
-- Ubuntu: installs the system libraries, then runs `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo test --workspace --locked`.
+- Ubuntu: installs the system libraries, then runs `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo test --workspace --locked`. A last step runs the ignored cross-mount test from that same build. It filters by test name only, because `-p` or `--test` can recompile the dependencies.
 - Windows: runs `cargo test -p file-explorer-core -p file-explorer-fs --locked`. The GPUI app is Linux-first, so the job only checks the portable crates.
 - Both jobs build against the committed `Cargo.lock`, restore a Cargo cache keyed by OS, toolchain, and lockfile, and stop at an explicit timeout.
 
@@ -58,6 +58,7 @@ If the latest stable version conflicts with a project constraint, choose the new
 Tests prove behavior, contracts, or invariants. Avoid tests that only mirror implementation branches.
 
 - Unit tests sit in `#[cfg(test)]` modules next to the code. `crates/fs` tests use `tempfile` for real directories.
+- `crates/app` integration tests are modules of one binary, `crates/app/tests/app/main.rs`. Add a module there instead of a new file in `tests/`, because each test target links its own copy of GPUI. Run one module with `cargo test -p file-explorer --test app rename::`.
 - `crates/core` tests cover projection order, selection math, history, and natural ordering. These are pure, so they run fast and need no fixtures.
 - `crates/fs` tests cover listing kinds, metadata, folder creation collisions, rename validation, and the user-dir and mount parsing in places.
 - Use focused examples for regressions and user-visible behavior.

@@ -8,7 +8,7 @@ artifact() {
 EXPLORER_TEST_PEER=$(cargo build -q -p file-explorer --example clipboard_peer --message-format=json | artifact clipboard_peer)
 test -x "$EXPLORER_TEST_PEER"
 export EXPLORER_TEST_PEER
-binary=$(cargo test -q -p file-explorer --test file_ops --no-run --message-format=json | artifact file_ops)
+binary=$(cargo test -q -p file-explorer --test app --no-run --message-format=json | artifact app)
 test -x "$binary"
 run_seat() (
     export EXPLORER_TEST_PROTOCOL="$1"
@@ -25,7 +25,7 @@ run_seat() (
     printf 'copied' > "$fixture/peer/new file"
     printf 'moved' > "$fixture/peer/move file"
     timeout -k 3 20 bwrap --die-with-parent --unshare-pid --ro-bind / / --proc /proc --dev /dev \
-        --bind "$fixture" "$fixture" -- "$binary" --exact wayland_clipboard_interoperability --ignored --nocapture | tee "$fixture/result"
+        --bind "$fixture" "$fixture" -- "$binary" --exact file_ops::wayland_clipboard_interoperability --ignored --nocapture | tee "$fixture/result"
     grep -q '1 passed' "$fixture/result"
 )
 run_seat ext
