@@ -123,12 +123,13 @@ Administrators can set `GTK_USE_PORTAL=1` in `/etc/environment` for all logins o
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-cargo build --release --locked -p file-explorer --bin file-explorer --example screenshot
 cargo test -p file-explorer-fs --lib inspector::media::tests -- --ignored
-bash scripts/test-install.sh target/release/file-explorer
-bash scripts/test-desktop.sh target/release/file-explorer
+bash scripts/test-install.sh target/debug/file-explorer
+bash scripts/test-desktop.sh target/debug/file-explorer
 bash scripts/test-clipboard.sh
-bash scripts/test-portal.sh target/release/file-explorer
+bash scripts/test-portal.sh target/debug/file-explorer
 ```
+
+`cargo test --workspace` also builds `target/debug/file-explorer`, so the harnesses need no extra build. They check behavior, not speed, so do not make a release build for them. While iterating, run only the harness for the area you changed. `EXPLORER_WINDOWS_ONLY=1` limits the portal harness to tab transfer and window restore. For a release, the [package checks](release.md#verify-both-packages) repeat the desktop and portal harnesses on the packaged release binary.
 
 The installer test verifies backups, user MIME defaults and portal preferences in a disposable home. The desktop harness checks real CLI, GIO and FileManager1 requests on a private D-Bus and Weston session, including replacement of the COSMIC applet's bus name when the applet is installed. The clipboard test builds a disposable wlroots 0.20 seat and an independent Wayland client. The portal harness runs the installed portal frontend and service activation with temporary XDG directories, Xvfb and Weston. Its separate headless wlroots 0.20 display checks the actual GTK 4 parent relationship, importer reuse, and cleanup when the frontend disconnects. It also exercises outbound dragging to GTK 4 and tab transfer between windows, quit and a real multi-window relaunch. These tests require the corresponding development packages, a C compiler, pkg-config, XTest, Bun, uv, system Python with PyGObject and Pillow, and a working GPU or software Vulkan driver. The portal script uses the Arch paths for the frontend and permission store. Tests leave the real file clipboard, portal selection and desktop services untouched.
