@@ -7,59 +7,108 @@
 /// change earn a bonus, consecutive matches earn more, and skipped characters cost a
 /// little so tighter matches win. An empty query matches everything with score 0.
 pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i64> {
-    let query: Vec<char> = query
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .map(fold)
-        .collect();
-    if query.is_empty() {
-        return Some(0);
-    }
-    let original: Vec<char> = candidate.chars().collect();
-    // Folding one char to one char keeps `lower[j]` aligned with `original[j]`.
-    let lower: Vec<char> = original.iter().copied().map(fold).collect();
-    if lower.len() < query.len() {
-        return None;
+    Matcher::new(query).score(candidate)
+}
+
+/// A query prepared for scoring many candidates. Reuses its buffers between calls.
+pub(crate) struct Matcher {
+    query: Vec<char>,
+    original: Vec<char>,
+    lower: Vec<char>,
+    best: Vec<Option<i64>>,
+    next: Vec<Option<i64>>,
+}
+
+impl Matcher {
+    pub(crate) fn new(query: &str) -> Self {
+        Self {
+            query: query
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .map(fold)
+                .collect(),
+            original: Vec::new(),
+            lower: Vec::new(),
+            best: Vec::new(),
+            next: Vec::new(),
+        }
     }
 
-    // best[j]: best score with the current query char matched exactly at candidate
-    // position j. Rolling over query chars keeps memory at O(candidate).
-    let mut best: Vec<Option<i64>> = vec![None; lower.len()];
-    for (i, &q) in query.iter().enumerate() {
-        let mut next: Vec<Option<i64>> = vec![None; lower.len()];
-        // Best previous-row score ending strictly before j, already charged for the
-        // gap up to j.
-        let mut carry: Option<i64> = None;
-        for j in 0..lower.len() {
-            if i > 0 && j > 0 {
-                carry = carry.map(|score| score - GAP);
-                if let Some(previous) = best[j - 1] {
-                    carry = Some(carry.map_or(previous, |c| c.max(previous)));
-                }
-            }
-            if lower[j] != q {
-                continue;
-            }
-            let bonus = position_bonus(&original, j);
-            next[j] = if i == 0 {
-                Some(bonus - LEADING_GAP * j as i64)
-            } else {
-                let consecutive = j
-                    .checked_sub(1)
-                    .and_then(|k| best[k])
-                    .map(|score| score + bonus + CONSECUTIVE);
-                let gapped = carry.map(|score| score + bonus);
-                consecutive.max(gapped)
-            };
+    /// Whether `score` returns a value. Much cheaper than scoring, and most candidates
+    /// in a large search do not match.
+    pub(crate) fn matches(&self, candidate: &str) -> bool {
+        if candidate.is_ascii() {
+            let mut bytes = candidate.bytes();
+            return self
+                .query
+                .iter()
+                .all(|&want| bytes.any(|b| char::from(b.to_ascii_lowercase()) == want));
         }
-        best = next;
+        let mut chars = candidate.chars().map(fold);
+        self.query.iter().all(|&want| chars.any(|c| c == want))
     }
-    let last = lower.len() - 1;
-    best.into_iter()
-        .enumerate()
-        .filter_map(|(j, score)| score.map(|s| s - TRAILING * (last - j) as i64))
-        .max()
-        .map(|score| score + MATCH)
+
+    pub(crate) fn score(&mut self, candidate: &str) -> Option<i64> {
+        if self.query.is_empty() {
+            return Some(0);
+        }
+        if !self.matches(candidate) {
+            return None;
+        }
+        let Self {
+            query,
+            original,
+            lower,
+            best,
+            next,
+        } = self;
+        original.clear();
+        original.extend(candidate.chars());
+        // Folding one char to one char keeps `lower[j]` aligned with `original[j]`.
+        lower.clear();
+        lower.extend(original.iter().copied().map(fold));
+
+        // best[j]: best score with the current query char matched exactly at candidate
+        // position j. Rolling over query chars keeps memory at O(candidate).
+        best.clear();
+        best.resize(lower.len(), None);
+        for (i, &q) in query.iter().enumerate() {
+            next.clear();
+            next.resize(lower.len(), None);
+            // Best previous-row score ending strictly before j, already charged for the
+            // gap up to j.
+            let mut carry: Option<i64> = None;
+            for j in 0..lower.len() {
+                if i > 0 && j > 0 {
+                    carry = carry.map(|score| score - GAP);
+                    if let Some(previous) = best[j - 1] {
+                        carry = Some(carry.map_or(previous, |c| c.max(previous)));
+                    }
+                }
+                if lower[j] != q {
+                    continue;
+                }
+                let bonus = position_bonus(original, j);
+                next[j] = if i == 0 {
+                    Some(bonus - LEADING_GAP * j as i64)
+                } else {
+                    let consecutive = j
+                        .checked_sub(1)
+                        .and_then(|k| best[k])
+                        .map(|score| score + bonus + CONSECUTIVE);
+                    let gapped = carry.map(|score| score + bonus);
+                    consecutive.max(gapped)
+                };
+            }
+            std::mem::swap(best, next);
+        }
+        let last = lower.len() - 1;
+        best.iter()
+            .enumerate()
+            .filter_map(|(j, score)| score.map(|s| s - TRAILING * (last - j) as i64))
+            .max()
+            .map(|score| score + MATCH)
+    }
 }
 
 /// Indices of `candidates` that match `query`, best first. Ties keep input order.
