@@ -29,8 +29,11 @@ serde = { version = "1.0.230", features = ["derive"] }
 [profile.dev]
 debug = "line-tables-only"
 
+# UI tests spend most of their time in unoptimized GPUI code. Debug assertions stay on,
+# because GPUI only exposes its test selectors with them.
 [profile.dev.package."*"]
 debug = false
+opt-level = 1
 
 [profile.release]
 debug = "line-tables-only"
