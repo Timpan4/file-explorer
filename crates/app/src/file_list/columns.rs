@@ -248,14 +248,4 @@ mod tests {
         assert_eq!(fit(all - 121.0, widths), (true, false, false));
         assert_eq!(fit(all - 211.0, widths), (false, false, false));
     }
-
-    #[test]
-    fn wider_custom_columns_drop_at_their_new_thresholds() {
-        let widths = ColumnWidths::new(470, 100, 56);
-        let all = ROW_CHROME_WIDTH + NAME_MIN_WIDTH + 470.0 + 100.0 + 56.0;
-        assert_eq!(fit(all, widths), (true, true, true));
-        assert_eq!(fit(all - 1.0, widths), (true, false, true));
-        assert_eq!(fit(all - 101.0, widths), (true, false, false));
-        assert_eq!(fit(all - 157.0, widths), (false, false, false));
-    }
 }

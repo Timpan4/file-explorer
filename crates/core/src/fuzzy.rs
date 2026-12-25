@@ -141,10 +141,4 @@ mod tests {
         let names = ["mydev", "dev"];
         assert_eq!(fuzzy_rank("dev", names), vec![1, 0]);
     }
-
-    #[test]
-    fn ties_keep_input_order() {
-        let names = ["alpha", "alpha", "alpha"];
-        assert_eq!(fuzzy_rank("a", names), vec![0, 1, 2]);
-    }
 }

@@ -4,7 +4,6 @@
 mod disk;
 use crate::{CancelFlag, FsError};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
-use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -314,45 +313,6 @@ fn check(cancel: &CancelFlag) -> Result<(), FsError> {
     }
 }
 
-/// Entry-bounded LRU cache for an owner that serializes access. Lookups scan the
-/// cached keys and borrow the image without copying its pixels.
-#[derive(Debug)]
-pub struct ThumbnailCache {
-    max_entries: usize,
-    entries: VecDeque<(ThumbnailKey, ThumbnailImage)>,
-}
-
-impl ThumbnailCache {
-    pub fn new(max_entries: usize) -> Self {
-        Self {
-            max_entries,
-            entries: VecDeque::new(),
-        }
-    }
-
-    /// Marks a hit as most recently used and returns the cached image.
-    pub fn get(&mut self, key: &ThumbnailKey) -> Option<&ThumbnailImage> {
-        let index = self.entries.iter().rposition(|(cached, _)| cached == key)?;
-        let entry = self.entries.remove(index)?;
-        self.entries.push_back(entry);
-        self.entries.back().map(|(_, image)| image)
-    }
-
-    /// Replaces the image for `key` or evicts the least recently used entry when full.
-    /// A zero-capacity cache discards insertions.
-    pub fn insert(&mut self, key: ThumbnailKey, image: ThumbnailImage) {
-        if self.max_entries == 0 {
-            return;
-        }
-        if let Some(index) = self.entries.iter().rposition(|(cached, _)| *cached == key) {
-            self.entries.remove(index);
-        } else if self.entries.len() == self.max_entries {
-            self.entries.pop_front();
-        }
-        self.entries.push_back((key, image));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,48 +466,5 @@ mod tests {
         let cancel = CancelFlag::new(false);
         let result = read_bounded(CancellingReader(&cancel), LIMITS.max_file_bytes, &cancel);
         assert!(matches!(result, Err(FsError::Cancelled)));
-    }
-
-    fn key(max_edge: u32) -> ThumbnailKey {
-        ThumbnailKey {
-            path: "test.png".into(),
-            modified: None,
-            size: 40,
-            max_edge,
-        }
-    }
-
-    fn thumbnail(blue: u8) -> ThumbnailImage {
-        ThumbnailImage {
-            width: 1,
-            height: 1,
-            bgra_pixels: vec![blue, 0, 0, 255],
-        }
-    }
-
-    #[test]
-    fn cache_hits_and_replacements_refresh_recency() {
-        let mut cache = ThumbnailCache::new(2);
-        let a = key(8);
-        let b = key(16);
-        let c = key(32);
-        cache.insert(a.clone(), thumbnail(10));
-        cache.insert(b.clone(), thumbnail(20));
-        assert_eq!(cache.get(&a), Some(&thumbnail(10)));
-        cache.insert(c.clone(), thumbnail(30));
-        assert_eq!(cache.get(&b), None);
-
-        cache.insert(a.clone(), thumbnail(40));
-        cache.insert(b.clone(), thumbnail(20));
-        assert_eq!(cache.get(&c), None);
-        assert_eq!(cache.get(&a), Some(&thumbnail(40)));
-        assert_eq!(cache.get(&b), Some(&thumbnail(20)));
-    }
-
-    #[test]
-    fn zero_capacity_never_retains_an_image() {
-        let mut cache = ThumbnailCache::new(0);
-        cache.insert(key(8), thumbnail(10));
-        assert_eq!(cache.get(&key(8)), None);
     }
 }

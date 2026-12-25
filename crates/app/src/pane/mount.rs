@@ -153,6 +153,9 @@ impl Pane {
 // number of those calls, and let unrelated panes keep the shared workers.
 static MOUNT_THREADS: AtomicUsize = AtomicUsize::new(0);
 const MAX_MOUNT_READS: usize = 6;
+/// How long a read waits for a stalled one to finish before it fails.
+const SLOT_WAIT: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 250 } else { 2_000 });
 static ACTIVE: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
 static FREE: std::sync::Condvar = std::sync::Condvar::new();
 struct ThreadSlot;
@@ -195,7 +198,7 @@ pub(crate) async fn read_location<T: Send + 'static>(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let (mut active, _) = FREE
-                .wait_timeout_while(active, std::time::Duration::from_secs(2), |n| {
+                .wait_timeout_while(active, SLOT_WAIT, |n| {
                     *n >= MAX_MOUNT_READS && !send.is_canceled()
                 })
                 .unwrap_or_else(std::sync::PoisonError::into_inner);

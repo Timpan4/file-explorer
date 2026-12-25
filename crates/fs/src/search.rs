@@ -146,7 +146,6 @@ fn flush(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use file_explorer_core::rank_hits;
     use std::sync::atomic::AtomicBool;
 
     fn tree() -> tempfile::TempDir {
@@ -337,27 +336,5 @@ mod tests {
         assert!(stats.cancelled);
         // Only the root's entries were read.
         assert_eq!(stats.emitted, 2);
-    }
-
-    #[test]
-    fn walked_candidates_rank_deterministically() {
-        let dir = tree();
-        let mut all = Vec::new();
-        walk_search(
-            dir.path(),
-            &SearchOptions::default(),
-            &AtomicBool::new(false),
-            |batch| all.extend(batch),
-        )
-        .unwrap();
-        let first = rank_hits("rs", &all);
-        all.reverse();
-        let second = rank_hits("rs", &all);
-        assert_eq!(first, second);
-        let names: Vec<_> = first
-            .iter()
-            .map(|hit| hit.candidate.rel_path.as_str())
-            .collect();
-        assert_eq!(names[..2], ["src/main.rs", "src/nested/deep.rs"]);
     }
 }

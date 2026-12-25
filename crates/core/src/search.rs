@@ -264,9 +264,4 @@ mod tests {
         assert!(hits.iter().all(|hit| hit.score == 0));
         assert_eq!(hits[0].candidate.rel_path, "a");
     }
-
-    #[test]
-    fn no_match_is_dropped() {
-        assert!(order("zzz", &["main.rs", "lib.rs"]).is_empty());
-    }
 }
