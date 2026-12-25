@@ -109,6 +109,9 @@ pub struct Pane {
     counts: Counts,
     /// A load (listing or metadata pass) is running.
     in_flight: bool,
+    load_started: Instant,
+    /// How long the last load took, including metadata. Paces watcher refreshes.
+    load_cost: Duration,
     /// The folder changed on disk while a load was running; refresh once it ends.
     refresh_pending: bool,
     /// Live updates for `listing.dir`. `None` when the folder cannot be watched;
@@ -210,6 +213,8 @@ impl Pane {
             batch_selection_revision: 0,
             counts: Counts::default(),
             in_flight: false,
+            load_started: Instant::now(),
+            load_cost: Duration::ZERO,
             refresh_pending: false,
             watcher: None,
             rename_after_load: None,

@@ -7,7 +7,13 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// Watcher refreshes are at least this far apart. The first change is not delayed.
+const MIN_REFRESH_PAUSE: Duration = Duration::from_millis(250);
+const MAX_REFRESH_PAUSE: Duration = Duration::from_secs(5);
+/// Folders that are slow to read wait longer, so refreshes use at most a fifth of the time.
+const REFRESH_PAUSE_FACTOR: u32 = 4;
 
 impl Pane {
     /// Reads the current folder in two passes: names first so rows paint
@@ -35,6 +41,7 @@ impl Pane {
             .then(|| (self.listing.entries.clone(), self.listing.archive.clone()));
         let view = self.view.clone();
         self.in_flight = true;
+        self.load_started = Instant::now();
         self.refresh_pending = false;
         if self.offline {
             self.disconnect(cx);
@@ -367,6 +374,7 @@ impl Pane {
 
     fn finish_load(&mut self, cx: &mut Context<Self>) {
         self.in_flight = false;
+        self.load_cost = self.load_started.elapsed();
         if self.refresh_pending {
             self.load(cx);
         } else {
@@ -377,7 +385,9 @@ impl Pane {
 
     /// Replaces the watcher with one for `dir`. Change signals coalesce: the watcher
     /// thread sends one wake-up and stays quiet until this side re-arms it, so an
-    /// event storm (an archive extracting) costs one refresh per completed load.
+    /// event storm (an archive extracting) costs one refresh per completed load. A pause
+    /// after each refresh keeps a file that grows for minutes (a download) from
+    /// reloading the folder back to back.
     ///
     /// Registering the watch blocks for longer in larger folders, so it runs on the
     /// background executor; the watcher then lives in this task.
@@ -412,10 +422,14 @@ impl Pane {
             };
             while receiver.next().await.is_some() {
                 armed.store(true, Ordering::Release);
-                let alive = this.update(cx, |pane, cx| pane.on_disk_change(cx));
-                if alive.is_err() {
-                    break;
-                }
+                let pause = this.update(cx, |pane, cx| {
+                    pane.on_disk_change(cx);
+                    (pane.load_cost * REFRESH_PAUSE_FACTOR)
+                        .clamp(MIN_REFRESH_PAUSE, MAX_REFRESH_PAUSE)
+                });
+                let Ok(pause) = pause else { break };
+                // A change during the pause stays queued, so the last one is never lost.
+                cx.background_executor().timer(pause).await;
             }
         });
         self.watcher = Some(Watch {
@@ -486,6 +500,33 @@ pub(super) struct Watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui_kit::test]
+    fn constant_changes_refresh_at_a_bounded_rate_and_the_last_one_shows(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let root = tempfile::tempdir().unwrap();
+        let pane = cx.update(|cx| {
+            cx.set_global(LiveRefresh(true));
+            cx.new(|cx| Pane::new(root.path().into(), cx))
+        });
+        // The watcher reports from its own thread, so changes arrive in real time.
+        let settle = |cx: &mut gpui_kit::TestAppContext| {
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_millis(5));
+                cx.run_until_parked();
+            }
+            cx.update(|cx| pane.read(cx).entries().len())
+        };
+        settle(cx);
+        std::fs::write(root.path().join("first"), b"").unwrap();
+        assert_eq!(settle(cx), 1, "a single change is not delayed");
+        std::fs::write(root.path().join("second"), b"").unwrap();
+        assert_eq!(settle(cx), 1, "the next refresh waits for the pause");
+        cx.executor().advance_clock(MAX_REFRESH_PAUSE);
+        assert_eq!(settle(cx), 2, "the change made during the pause shows");
+    }
 
     #[gpui_kit::test]
     fn iteration_failure_discards_the_incomplete_preview(cx: &mut gpui_kit::TestAppContext) {
