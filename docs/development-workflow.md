@@ -27,7 +27,7 @@ cargo test --workspace
 Render the workspace offscreen and check it visually:
 
 ```sh
-cargo run --release -p file-explorer --example screenshot -- ~/dev /tmp/shot.png --select 3
+cargo run -p file-explorer --example screenshot -- ~/dev /tmp/shot.png --select 3
 ```
 
 The example takes `--size WxH`, `--scale F`, `--light`, `--select N`, and `--filter TEXT`.
@@ -69,10 +69,10 @@ Before adding a test, check whether an existing test already fails on the same b
 ## Verification by change
 
 - Docs-only: check links and headings. No cargo run is needed.
-- `crates/core` or `crates/fs` change: run `cargo test -p file-explorer-core -p file-explorer-fs`, then `cargo test --workspace`.
+- `crates/core` or `crates/fs` change: run `cargo test -p file-explorer-core -p file-explorer-fs`.
 - `crates/app` behavior change: run the app on a real folder and smoke test the affected flow.
 - `crates/app` visual change: render the screenshot example and look at the output.
-- Before hand-off: run the full verification bundle.
+- Before hand-off: run the full verification bundle once, on the finished change. Repeat only the checks that a later edit affects.
 
 If a check cannot run locally, report the blocker and what remains unverified.
 

@@ -72,7 +72,7 @@ The staging directory must be new. To install for the current desktop user, run 
 The screenshot example renders the workspace offscreen and writes a PNG. Use it to review visual changes.
 
 ```sh
-cargo run --release -p file-explorer --example screenshot -- ~/dev /tmp/shot.png --select 3
+cargo run -p file-explorer --example screenshot -- ~/dev /tmp/shot.png --select 3
 ```
 
 Options:
