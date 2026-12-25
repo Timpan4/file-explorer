@@ -20,9 +20,10 @@ Use `--source-only` to prepare a source archive and recipe for inspection. Run m
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
 bash scripts/test-arch.sh /path/to/older.pkg.tar.zst /path/to/newer.pkg.tar.zst
 ```
+
+Do not run `cargo test --workspace`, the media tests, `test-desktop.sh` or `test-portal.sh` separately on the same tree. `build-arch.sh` already ran both test commands before it produced the package, and `test-arch.sh` runs both harnesses on the packaged binary. Run `test-install.sh` and `test-clipboard.sh` separately, because the package checks do not cover them.
 
 Use the [COSMIC verification dependencies](cosmic.md#isolated-verification) plus fakeroot, pacman-contrib, bubblewrap with read-only overlays, Mesa and vulkan-swrast. The test runs normal pacman transactions against a temporary filesystem and a private copy of the host package database with Explorer removed. A separate empty root starts the installed CLI with only shared libraries from the declared dependencies. This verifies initial linking on the host distribution. It does not exercise dynamically loaded graphics drivers from a fresh Arch installation. It compares both installed binaries to the archives and checks the upgrade log. The upgraded package is overlaid on /usr in a private namespace for desktop, picker, drag, multi-window and user migration tests. Finally the test downgrades and removes the package in the disposable root. No desktop service or package manager on the running desktop is restarted.
 

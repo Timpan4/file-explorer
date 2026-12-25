@@ -54,6 +54,8 @@ Visual changes: render a screenshot offscreen and look at it. Skip `--release`: 
 cargo run -p file-explorer --example screenshot -- ~/dev /tmp/shot.png --select 3
 ```
 
+The [desktop, portal and install harnesses](docs/cosmic.md#isolated-verification) run on the dev binary that `cargo test` already built. Do not make a release build for them.
+
 System packages on Arch: `wayland libxkbcommon vulkan-icd-loader fontconfig glib2`. On Debian/Ubuntu: `libwayland-dev libxkbcommon-x11-dev libvulkan-dev libfontconfig-dev libxcb1-dev libglib2.0-dev`.
 
 ## Implementation style
