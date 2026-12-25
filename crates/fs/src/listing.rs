@@ -73,15 +73,15 @@ pub fn read_metadata(
     entries: &[Entry],
     cancel: &CancelFlag,
 ) -> Result<Vec<Option<Metadata>>, FsError> {
-    entries
-        .iter()
-        .map(|entry| match read_details(dir, entry, cancel) {
-            Ok((metadata, _)) => Ok(Some(metadata)),
-            Err(FsError::Io(_)) => Ok(None),
-            Err(error) => Err(error),
-        })
-        .collect()
+    let mut entries = entries.to_vec();
+    populate_metadata(dir, &mut entries, cancel)?;
+    Ok(entries.into_iter().map(|entry| entry.metadata).collect())
 }
+
+/// Below this many entries per thread, starting threads costs more than it saves.
+const MIN_STATS_PER_THREAD: usize = 512;
+/// Bounds how many threads a stalled drive can hold.
+const MAX_STAT_THREADS: usize = 8;
 
 pub(crate) fn populate_metadata(
     dir: &Path,
@@ -126,8 +126,44 @@ pub(crate) fn populate_with_report(
     entries: &mut [Entry],
     cancel: &CancelFlag,
 ) -> Result<Option<String>, FsError> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(MAX_STAT_THREADS)
+        .min(entries.len() / MIN_STATS_PER_THREAD)
+        .max(1);
+    let mut chunks = entries.chunks_mut(entries.len().div_ceil(threads).max(1));
+    let own = chunks.next().unwrap_or_default();
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let others: Vec<_> = chunks
+            .map(|chunk| scope.spawn(move || populate_chunk(dir, chunk, cancel)))
+            .collect();
+        std::iter::once(populate_chunk(dir, own, cancel))
+            .chain(others.into_iter().map(|thread| {
+                thread
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            }))
+            .collect()
+    });
+    // Chunks are merged in listing order, so the reported entry is the first failure.
     let mut first = None;
-    let mut failures = 0usize;
+    let mut failures = 0;
+    for result in results {
+        let (count, message) = result?;
+        failures += count;
+        first = first.or(message);
+    }
+    Ok(first.map(|message| format!("Could not read details for {failures} entries. {message}")))
+}
+
+/// Returns how many entries failed and the first failure.
+fn populate_chunk(
+    dir: &Path,
+    entries: &mut [Entry],
+    cancel: &CancelFlag,
+) -> Result<(usize, Option<String>), FsError> {
+    let mut first = None;
+    let mut failures = 0;
     for entry in entries {
         match read_details(dir, entry, cancel) {
             Ok((metadata, identity)) => {
@@ -149,7 +185,7 @@ pub(crate) fn populate_with_report(
             Err(error) => return Err(error),
         }
     }
-    Ok(first.map(|message| format!("Could not read details for {failures} entries. {message}")))
+    Ok((failures, first))
 }
 
 fn read_details(
@@ -270,6 +306,32 @@ mod tests {
         assert!(report.contains("gone"));
         assert!(entries[0].metadata.is_none());
         assert_eq!(entries[1].metadata.unwrap().size, 8);
+    }
+
+    #[test]
+    fn metadata_read_in_parallel_keeps_order_and_reports_the_first_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let count = 2 * MIN_STATS_PER_THREAD;
+        let mut entries: Vec<_> = (0..count)
+            .map(|n| Entry::new(format!("gone {n}"), EntryKind::File))
+            .collect();
+        for (index, name) in [(0, "first"), (count - 1, "last")] {
+            fs::write(dir.path().join(name), name).unwrap();
+            entries[index] = Entry::new(name, EntryKind::File);
+        }
+        let report = populate_with_report(dir.path(), &mut entries, &CancelFlag::default())
+            .unwrap()
+            .unwrap();
+        assert!(report.contains(&format!("for {} entries", count - 2)));
+        assert!(report.contains("gone 1:"), "{report}");
+        assert_eq!(entries[0].metadata.unwrap().size, 5);
+        assert_eq!(entries[count - 1].metadata.unwrap().size, 4);
+
+        let cancelled = CancelFlag::new(true);
+        assert!(matches!(
+            populate_with_report(dir.path(), &mut entries, &cancelled),
+            Err(FsError::Cancelled)
+        ));
     }
 
     #[test]
