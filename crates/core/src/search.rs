@@ -1,7 +1,8 @@
 //! Ranking for recursive folder search. `file-explorer-fs` walks the tree and yields
 //! candidates; this module orders them for a query.
 
-use crate::fuzzy_score;
+use crate::fuzzy::Matcher;
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::path::PathBuf;
 
@@ -53,16 +54,51 @@ const FUZZY_PATH: i32 = BAND;
 /// score 0 in path order.
 pub fn rank_hits(query: &str, candidates: &[SearchCandidate]) -> Vec<SearchHit> {
     let needle = query.trim().to_lowercase();
-    let mut hits: Vec<SearchHit> = candidates
-        .iter()
-        .filter_map(|candidate| {
-            score(&needle, candidate).map(|score| SearchHit {
-                candidate: candidate.clone(),
-                score,
-            })
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(MAX_RANK_THREADS)
+        .min(candidates.len() / MIN_RANKED_PER_THREAD)
+        .max(1);
+    let mut chunks = candidates.chunks(candidates.len().div_ceil(threads).max(1));
+    let own = chunks.next().unwrap_or_default();
+    // Each thread returns a sorted run, which the final stable sort merges.
+    let mut hits = std::thread::scope(|scope| {
+        let others: Vec<_> = chunks
+            .map(|chunk| scope.spawn(|| rank_chunk(&needle, chunk)))
+            .collect();
+        let mut hits = rank_chunk(&needle, own);
+        for thread in others {
+            hits.extend(
+                thread
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            );
+        }
+        hits
+    });
+    hits.sort_by(|a, b| compare(*a, *b));
+    hits.into_iter()
+        .map(|(score, candidate)| SearchHit {
+            candidate: candidate.clone(),
+            score,
         })
+        .collect()
+}
+
+const MAX_RANK_THREADS: usize = 8;
+/// Below this many candidates per thread, starting threads costs more than it saves.
+const MIN_RANKED_PER_THREAD: usize = 4096;
+
+fn rank_chunk<'a>(
+    needle: &str,
+    candidates: &'a [SearchCandidate],
+) -> Vec<(i32, &'a SearchCandidate)> {
+    let mut matcher = Matcher::new(needle);
+    let mut hits: Vec<_> = candidates
+        .iter()
+        .filter_map(|candidate| Some((score(needle, &mut matcher, candidate)?, candidate)))
         .collect();
-    hits.sort_by(compare_hits);
+    hits.sort_by(|a, b| compare(*a, *b));
     hits
 }
 
@@ -70,6 +106,7 @@ pub fn rank_hits(query: &str, candidates: &[SearchCandidate]) -> Vec<SearchHit> 
 /// best distinct paths lets multiple, potentially overlapping roots merge.
 pub struct TopHits {
     needle: String,
+    matcher: Matcher,
     limit: usize,
     hits: Vec<SearchHit>,
     limited: bool,
@@ -77,8 +114,10 @@ pub struct TopHits {
 
 impl TopHits {
     pub fn new(query: &str, limit: usize) -> Self {
+        let needle = query.trim().to_lowercase();
         Self {
-            needle: query.trim().to_lowercase(),
+            matcher: Matcher::new(&needle),
+            needle,
             limit,
             hits: Vec::new(),
             limited: false,
@@ -86,7 +125,7 @@ impl TopHits {
     }
 
     pub fn consider(&mut self, candidate: SearchCandidate) {
-        if let Some(score) = score(&self.needle, &candidate) {
+        if let Some(score) = score(&self.needle, &mut self.matcher, &candidate) {
             if self.limit == 0 {
                 self.limited = true;
                 return;
@@ -131,11 +170,11 @@ impl TopHits {
     }
 }
 
-fn score(needle: &str, candidate: &SearchCandidate) -> Option<i32> {
+fn score(needle: &str, matcher: &mut Matcher, candidate: &SearchCandidate) -> Option<i32> {
     if needle.is_empty() {
         return Some(0);
     }
-    let name = candidate.file_name.to_lowercase();
+    let name = lowercase(&candidate.file_name);
     if name == needle {
         // Shallower exact matches first.
         let depth = candidate.rel_path.matches('/').count() as i64;
@@ -145,13 +184,27 @@ fn score(needle: &str, candidate: &SearchCandidate) -> Option<i32> {
         return Some(PREFIX + clamp(-(name.chars().count() as i64)));
     }
     if name.contains(needle) {
-        let fit = fuzzy_score(needle, &candidate.file_name).unwrap_or(0);
+        let fit = matcher.score(&candidate.file_name).unwrap_or(0);
         return Some(SUBSTRING + clamp(fit));
     }
-    if let Some(fit) = fuzzy_score(needle, &candidate.file_name) {
+    if let Some(fit) = matcher.score(&candidate.file_name) {
         return Some(FUZZY_NAME + clamp(fit));
     }
-    fuzzy_score(needle, &candidate.rel_path).map(|fit| FUZZY_PATH + clamp(fit))
+    matcher
+        .score(&candidate.rel_path)
+        .map(|fit| FUZZY_PATH + clamp(fit))
+}
+
+/// Most names are already lowercase ASCII and need no copy.
+fn lowercase(name: &str) -> Cow<'_, str> {
+    if name
+        .bytes()
+        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(name.to_lowercase())
+    }
 }
 
 fn clamp(value: i64) -> i32 {
@@ -160,15 +213,19 @@ fn clamp(value: i64) -> i32 {
 }
 
 fn compare_hits(a: &SearchHit, b: &SearchHit) -> Ordering {
-    b.score
-        .cmp(&a.score)
-        .then_with(|| a.candidate.rel_path.cmp(&b.candidate.rel_path))
-        .then_with(|| a.candidate.raw_path.cmp(&b.candidate.raw_path))
+    compare((a.score, &a.candidate), (b.score, &b.candidate))
+}
+
+fn compare(a: (i32, &SearchCandidate), b: (i32, &SearchCandidate)) -> Ordering {
+    b.0.cmp(&a.0)
+        .then_with(|| a.1.rel_path.cmp(&b.1.rel_path))
+        .then_with(|| a.1.raw_path.cmp(&b.1.raw_path))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fuzzy_score;
 
     #[test]
     fn zero_limit_and_incompatible_merges_preserve_the_result_contract() {
@@ -222,6 +279,18 @@ mod tests {
                 "mai/n.txt",
             ]
         );
+    }
+
+    #[test]
+    fn ranking_on_several_threads_gives_one_order() {
+        let mut candidates: Vec<_> = (0..2 * MIN_RANKED_PER_THREAD)
+            .map(|n| candidate(&format!("{:05}/report.txt", n * 7919 % 100_003)))
+            .collect();
+        candidates.push(candidate("report"));
+        let hits = rank_hits("report", &candidates);
+        assert_eq!(hits.len(), candidates.len());
+        assert_eq!(hits[0].candidate.rel_path, "report");
+        assert!(hits.is_sorted_by(|a, b| compare_hits(a, b).is_lt()));
     }
 
     #[test]
