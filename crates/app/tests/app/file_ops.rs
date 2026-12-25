@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 
-#[path = "../../fs/tests/support/mod.rs"]
+#[path = "../../../fs/tests/support/mod.rs"]
 mod fixture;
 
 use file_explorer::{NativeClipboard, Workspace, pane::LiveRefresh};
@@ -458,7 +458,7 @@ async fn cancel_wakes_the_conflict_worker_and_starts_the_next_job(cx: &mut TestA
 
 #[gpui_kit::test]
 async fn delete_uses_the_queue_and_refreshes_the_cursor(cx: &mut TestAppContext) {
-    const TEST: &str = "delete_uses_the_queue_and_refreshes_the_cursor";
+    const TEST: &str = "file_ops::delete_uses_the_queue_and_refreshes_the_cursor";
     if let Some(root) = fixture::child(TEST) {
         let source = root.join("source");
         let (workspace, cx) = open(cx, &source);
@@ -493,7 +493,7 @@ async fn delete_uses_the_queue_and_refreshes_the_cursor(cx: &mut TestAppContext)
 
 #[gpui_kit::test]
 async fn conflict_replace_then_keyboard_undo_and_trash_restore(cx: &mut TestAppContext) {
-    const TEST: &str = "conflict_replace_then_keyboard_undo_and_trash_restore";
+    const TEST: &str = "file_ops::conflict_replace_then_keyboard_undo_and_trash_restore";
     if let Some(root) = fixture::child(TEST) {
         let source = root.join("source");
         let dest = root.join("destination");
@@ -640,7 +640,7 @@ async fn wayland_clipboard_interoperability(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn keyboard_undo_applies_to_the_latest_inline_or_archive_operation(cx: &mut TestAppContext) {
     use std::os::unix::fs::PermissionsExt;
-    const TEST: &str = "keyboard_undo_applies_to_the_latest_inline_or_archive_operation";
+    const TEST: &str = "file_ops::keyboard_undo_applies_to_the_latest_inline_or_archive_operation";
     if let Some(root) = fixture::child(TEST) {
         let dir = root.join("source");
         let original = dir.join("a");

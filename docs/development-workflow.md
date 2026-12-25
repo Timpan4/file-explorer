@@ -58,6 +58,7 @@ If the latest stable version conflicts with a project constraint, choose the new
 Tests prove behavior, contracts, or invariants. Avoid tests that only mirror implementation branches.
 
 - Unit tests sit in `#[cfg(test)]` modules next to the code. `crates/fs` tests use `tempfile` for real directories.
+- `crates/app` integration tests are modules of one binary, `crates/app/tests/app/main.rs`. Add a module there instead of a new file in `tests/`, because each test target links its own copy of GPUI. Run one module with `cargo test -p file-explorer --test app rename::`.
 - `crates/core` tests cover projection order, selection math, history, and natural ordering. These are pure, so they run fast and need no fixtures.
 - `crates/fs` tests cover listing kinds, metadata, folder creation collisions, rename validation, and the user-dir and mount parsing in places.
 - Use focused examples for regressions and user-visible behavior.

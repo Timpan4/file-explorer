@@ -101,13 +101,13 @@ Goal: reach any folder from the keyboard in a few keystrokes.
 
 Goal: find files across the drive from one input.
 
-- [x] Recursive folder search (Ctrl+Shift+F). It searches below the active folder and streams results while the walk runs. Ranking reruns as results arrive. Enter reveals the highlighted entry selected in its own folder. The Ignored and Hidden toggles apply. Covered by `crates/app/tests/search.rs`.
+- [x] Recursive folder search (Ctrl+Shift+F). It searches below the active folder and streams results while the walk runs. Ranking reruns as results arrive. Enter reveals the highlighted entry selected in its own folder. The Ignored and Hidden toggles apply. Covered by `crates/app/tests/app/search.rs`.
 - [x] Local SQLite indexes over user-chosen roots, cancellable updates and cross-root search ([ADR 0011](docs/decisions/0011-index-preview-and-preferences.md)).
 
 ## Phase 4: extras
 
-- [x] Preview inspector. Ctrl+I toggles the dock, and Space toggles it from the file list. The dock shows text and image previews and the properties of the cursor row. Image previews fit the dock by default and zoom in 50% steps from 100% to 200%. Text previews wrap long lines by default, with a toggle. Previews load in the background, and a superseded load never shows. Image files up to 16 MiB and decoded images up to 25 million pixels are previewed. Covered by `crates/app/tests/inspector.rs`.
-- [x] Batch rename ([ADR 0007](docs/decisions/0007-batch-rename.md)). F2 with two or more rows selected, or the context menu, opens a dialog with a name template, find and replace (literal or regex), a counter, and a case change. The live preview marks invalid and conflicting names, and Apply stays disabled until none remain. Renames publish with `NOREPLACE` in dependency order, roll back on failure, and Ctrl+Z undoes the last batch. Covered by `crates/app/tests/batch_rename.rs`.
+- [x] Preview inspector. Ctrl+I toggles the dock, and Space toggles it from the file list. The dock shows text and image previews and the properties of the cursor row. Image previews fit the dock by default and zoom in 50% steps from 100% to 200%. Text previews wrap long lines by default, with a toggle. Previews load in the background, and a superseded load never shows. Image files up to 16 MiB and decoded images up to 25 million pixels are previewed. Covered by `crates/app/tests/app/inspector.rs`.
+- [x] Batch rename ([ADR 0007](docs/decisions/0007-batch-rename.md)). F2 with two or more rows selected, or the context menu, opens a dialog with a name template, find and replace (literal or regex), a counter, and a case change. The live preview marks invalid and conflicting names, and Apply stays disabled until none remain. Renames publish with `NOREPLACE` in dependency order, roll back on failure, and Ctrl+Z undoes the last batch. Covered by `crates/app/tests/app/batch_rename.rs`.
 - [x] Named layouts, persistent folder views, custom shortcuts and tab locks.
 - [ ] Themes. The app follows the system light or dark appearance at launch and while it runs. Custom themes are not built.
 
@@ -116,7 +116,7 @@ Goal: find files across the drive from one input.
 Safety and file operations:
 
 - [x] File operations run in `crates/fs` on background tasks.
-- [x] Queued copy, cut, paste, duplicate, and move to trash ([ADR 0003](docs/decisions/0003-queued-file-operations.md) is accepted). The shared application queue runs the jobs with progress and cancel. Conflict choices include Skip, Keep Both, Replace for regular files and Merge for folders. Each file is published with a no-overwrite rename (`NOREPLACE`) from a private staging directory. A close guard checks the queue before the window closes. Covered by `crates/app/tests/file_ops.rs` and the transfer tests in `crates/fs`.
+- [x] Queued copy, cut, paste, duplicate, and move to trash ([ADR 0003](docs/decisions/0003-queued-file-operations.md) is accepted). The shared application queue runs the jobs with progress and cancel. Conflict choices include Skip, Keep Both, Replace for regular files and Merge for folders. Each file is published with a no-overwrite rename (`NOREPLACE`) from a private staging directory. A close guard checks the queue before the window closes. Covered by `crates/app/tests/app/file_ops.rs` and the transfer tests in `crates/fs`.
 - [x] Native clipboard formats ([ADR 0006](docs/decisions/0006-native-file-clipboard.md)). Copy and Cut offer `x-special/gnome-copied-files`, `text/uri-list`, the KDE cut marker, and plain-text paths through an in-process Wayland data-control client. Paste reads them from other apps. GNOME Mutter and X11 sessions keep in-app copy and paste only.
 - [x] Undo Delete, restore from Trash and confirm emptying the displayed Trash records.
 - [x] Open With and Open in Terminal ([ADR 0004](docs/decisions/0004-desktop-process-launch.md) is accepted). Open With lists the GIO handlers for a file and launches the one picked. Open in Terminal runs `xdg-terminal-exec --dir=<path>` and falls back to a fixed list of terminals. Both are in the context menu.

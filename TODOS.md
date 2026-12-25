@@ -70,7 +70,7 @@ Design: [ADR 0005](docs/decisions/0005-persistent-bookmarks-and-session.md). Boo
 ## Search and preview
 
 - [x] Preview inspector (ROADMAP Phase 4). Text and image previews and properties.
-- [x] Recursive folder search with flattened results and Reveal (ROADMAP Phase 3). Covered by `crates/app/tests/search.rs`.
+- [x] Recursive folder search with flattened results and Reveal (ROADMAP Phase 3). Covered by `crates/app/tests/app/search.rs`.
 - [x] Cross-root SQLite search and explicit refresh ([ADR 0011](docs/decisions/0011-index-preview-and-preferences.md)).
 - [x] PDF, audio, video and office previews, bounded thumbnail cache and SHA-256.
 
