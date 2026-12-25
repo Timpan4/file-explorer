@@ -569,21 +569,11 @@ mod linux {
         }
 
         fn file(&mut self, input: File, staged: &Path, metadata: &Metadata) -> Result<(), FsError> {
-            let mut input = BufReader::new(input);
             let mut output = File::create_new(staged)?;
-            loop {
-                check_cancel(self.cancel)?;
-                let bytes = match input.fill_buf() {
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    result => result?,
-                };
-                if bytes.is_empty() {
-                    break;
-                }
-                output.write_all(bytes)?;
-                let len = bytes.len();
-                input.consume(len);
-                (self.copied)(len as u64);
+            if share_extents(&input, &output)? {
+                (self.copied)(output.metadata()?.len());
+            } else {
+                self.bytes(input, &mut output)?;
             }
             if self.verify {
                 let staged = output.metadata()?;
@@ -592,6 +582,24 @@ mod linux {
                 }
             }
             self.finish(&output, metadata)
+        }
+
+        fn bytes(&mut self, input: File, output: &mut File) -> Result<(), FsError> {
+            let mut input = BufReader::new(input);
+            loop {
+                check_cancel(self.cancel)?;
+                let bytes = match input.fill_buf() {
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    result => result?,
+                };
+                if bytes.is_empty() {
+                    return Ok(());
+                }
+                output.write_all(bytes)?;
+                let len = bytes.len();
+                input.consume(len);
+                (self.copied)(len as u64);
+            }
         }
 
         fn finish(&self, output: &File, metadata: &Metadata) -> Result<(), FsError> {
@@ -618,6 +626,18 @@ mod linux {
             }
             Ok(())
         }
+    }
+
+    /// Makes `output` a copy-on-write clone of `input` where the filesystem can (Btrfs,
+    /// XFS, bcachefs), so a local copy moves no file data. Returns false, with `output`
+    /// still empty, when the bytes have to be copied.
+    pub(super) fn share_extents(input: &File, output: &File) -> io::Result<bool> {
+        if rustix::fs::ioctl_ficlone(output, input).is_ok() {
+            return Ok(true);
+        }
+        // A clone can fail after sharing part of the file.
+        output.set_len(0)?;
+        Ok(false)
     }
 
     #[derive(Eq, PartialEq)]

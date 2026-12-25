@@ -451,3 +451,15 @@ fn publication_refuses_an_arrival_before_the_first_verification() {
     ));
     assert_eq!(fs::read(path).unwrap(), b"arrival");
 }
+
+#[test]
+fn a_failed_clone_leaves_an_empty_file_for_the_byte_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("staged");
+    std::fs::write(&path, b"shared before the failure").unwrap();
+    let output = std::fs::File::options().write(true).open(&path).unwrap();
+    // A folder can never be cloned into a file.
+    let input = std::fs::File::open(dir.path()).unwrap();
+    assert!(!super::linux::share_extents(&input, &output).unwrap());
+    assert_eq!(output.metadata().unwrap().len(), 0);
+}
