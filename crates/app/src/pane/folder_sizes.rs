@@ -9,9 +9,11 @@ use futures::{
 use gpui_kit::{AppContext as _, Context, Task};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+/// Bounds the disk load and how many threads a stalled drive can hold.
+const MAX_WALK_THREADS: usize = 8;
 const BATCH_INTERVAL: Duration = Duration::from_millis(100);
 type FolderSize = (usize, DirSize);
 
@@ -186,32 +188,55 @@ impl Pane {
     }
 }
 
+/// Walks the subfolders on several threads and sends each size as it is known.
 fn walk_folders(
     dir: &Path,
     entries: &[Entry],
     cancel: &CancelFlag,
     sender: mpsc::UnboundedSender<FolderSize>,
-    mut walk: impl FnMut(&Path, &CancelFlag) -> Result<DirSize, FsError>,
+    walk: impl Fn(&Path, &CancelFlag) -> Result<DirSize, FsError> + Sync,
 ) {
-    for (index, entry) in entries.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            return;
+    let folders: Vec<usize> = (0..entries.len())
+        .filter(|&index| entries[index].kind == EntryKind::Directory)
+        .collect();
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(MAX_WALK_THREADS)
+        .min(folders.len());
+    let next = AtomicUsize::new(0);
+    let (finished, sizes) = std::sync::mpsc::channel();
+    let work = |finished: std::sync::mpsc::Sender<FolderSize>| {
+        while let Some(&index) = folders.get(next.fetch_add(1, Ordering::Relaxed)) {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let size = match walk(&dir.join(&entries[index].raw_name), cancel) {
+                Ok(size) => size,
+                Err(FsError::Cancelled) => return,
+                Err(_) => DirSize {
+                    bytes: 0,
+                    partial: true,
+                },
+            };
+            if finished.send((index, size)).is_err() {
+                return;
+            }
         }
-        if entry.kind != EntryKind::Directory {
-            continue;
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            let finished = finished.clone();
+            scope.spawn(|| work(finished));
         }
-        let size = match walk(&dir.join(&entry.raw_name), cancel) {
-            Ok(size) => size,
-            Err(FsError::Cancelled) => return,
-            Err(_) => DirSize {
-                bytes: 0,
-                partial: true,
-            },
-        };
-        if sender.unbounded_send((index, size)).is_err() {
-            return;
+        drop(finished);
+        // Only this thread wakes the pane, because GPUI tasks expect one of its workers.
+        for size in sizes {
+            if sender.unbounded_send(size).is_err() {
+                cancel.store(true, Ordering::Relaxed);
+                return;
+            }
         }
-    }
+    });
 }
 
 #[cfg(test)]
@@ -219,9 +244,10 @@ mod tests {
     use super::*;
     use crate::pane::LiveRefresh;
     use gpui_kit::TestAppContext;
+    use std::sync::Mutex;
 
     #[test]
-    fn publishes_finished_sizes_before_starting_the_next_walk() {
+    fn publishes_a_finished_size_while_another_walk_runs() {
         let (sender, mut receiver) = mpsc::unbounded();
         let short = DirSize {
             bytes: 42,
@@ -232,13 +258,11 @@ mod tests {
             Entry::new("second", EntryKind::Directory),
         ];
         let cancel = CancelFlag::default();
+        let received = Mutex::new(&mut receiver);
         walk_folders(Path::new(""), &entries, &cancel, sender, |path, _| {
             if path == Path::new("second") {
-                assert_eq!(
-                    receiver.try_recv().ok(),
-                    Some((0, short)),
-                    "the first size must be available as the second walk starts"
-                );
+                let first = futures::executor::block_on(received.lock().unwrap().next());
+                assert_eq!(first, Some((0, short)));
             }
             Ok(short)
         });
