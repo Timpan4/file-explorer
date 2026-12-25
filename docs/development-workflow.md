@@ -42,7 +42,7 @@ Before hand-off, run the three checks above. They match the Ubuntu job in CI. Fo
 
 - Ubuntu: installs the system libraries, then runs `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo test --workspace --locked`. A last step runs the ignored cross-mount test from that same build. It filters by test name only, because `-p` or `--test` can recompile the dependencies.
 - Windows: runs `cargo test -p file-explorer-core -p file-explorer-fs --locked`. The GPUI app is Linux-first, so the job only checks the portable crates.
-- Both jobs build against the committed `Cargo.lock`, restore a Cargo cache keyed by OS, toolchain, and lockfile, and stop at an explicit timeout.
+- Both jobs build against the committed `Cargo.lock`, restore a Cargo cache keyed by OS, toolchain, manifests (including the root build profiles), and lockfile, and stop at an explicit timeout.
 
 ## Dependency policy
 

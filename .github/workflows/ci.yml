@@ -43,6 +43,10 @@ jobs:
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # The action hashes member manifests, not the root one that holds the build profiles.
+          # Without this, a profile change keeps an exact hit on a stale cache that is never saved again.
+          key: ${{ hashFiles('Cargo.toml') }}
 
       - name: Format
         run: cargo fmt --all --check
@@ -81,6 +85,8 @@ jobs:
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ hashFiles('Cargo.toml') }} # See the Linux job.
 
       - name: Test portable crates
         run: cargo test -p file-explorer-core -p file-explorer-fs --locked
